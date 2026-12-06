@@ -418,9 +418,10 @@ const RES_HANDLE = 16; // *mut c_void (8)
 const RES_INT_VALUE = 24; // i64         (8)
 
 // MUST match `FffCreateOptions` in ffi_types.rs.
-const FFF_CREATE_OPTIONS_VERSION = 3;
+const BINARY_EXTENSIONS_CREATE_OPTIONS_VERSION = 4;
+const IGNORE_CREATE_OPTIONS_VERSION = 3;
 const LEGACY_CREATE_OPTIONS_VERSION = 1;
-const FFF_CREATE_OPTIONS_SIZE = 104;
+const FFF_CREATE_OPTIONS_SIZE = 112;
 const FCO_VERSION = 0;
 const FCO_BASE_PATH = 8;
 const FCO_FRECENCY_DB_PATH = 16;
@@ -439,6 +440,7 @@ const FCO_ENABLE_HOME_DIR_SCANNING = 81;
 const FCO_EXTRA_IGNORE = 88;
 const FCO_DISABLE_GIT = 96;
 const FCO_DISABLE_IGNORE_FILES = 97;
+const FCO_BINARY_EXTENSIONS = 104;
 
 function readResultEnvelope(
   resultPtr: Pointer | null,
@@ -546,8 +548,12 @@ export function ffiCreate(
   extraIgnore: string,
   disableGit = false,
   disableIgnoreFiles = false,
+  binaryExtensions: readonly string[] = [],
 ): Result<NativeHandle> {
   if (extraIgnore.includes("\0")) return err("extraIgnore cannot contain NUL bytes");
+  if (binaryExtensions.some((ext) => !/^\.?[a-z0-9][a-z0-9_-]*$/i.test(ext))) {
+    return err("binaryExtensions must contain only file extensions");
+  }
   const library = loadLibrary();
 
   // Keep cstring buffers alive across the FFI call. Bun's `ptr()` returns
@@ -558,10 +564,12 @@ export function ffiCreate(
   const logFileCStr = encodeCStringBuf(logFilePath);
   const logLevelCStr = encodeCStringBuf(logLevel);
   const extraIgnoreCStr = encodeCStringBuf(extraIgnore);
+  const binaryExtensionsCStr = encodeCStringBuf(binaryExtensions.join("\n"));
 
-  const version =
-    extraIgnoreCStr || disableGit || disableIgnoreFiles
-      ? FFF_CREATE_OPTIONS_VERSION
+  const version = binaryExtensionsCStr
+    ? BINARY_EXTENSIONS_CREATE_OPTIONS_VERSION
+    : extraIgnoreCStr || disableGit || disableIgnoreFiles
+      ? IGNORE_CREATE_OPTIONS_VERSION
       : LEGACY_CREATE_OPTIONS_VERSION;
 
   const opts = Buffer.alloc(FFF_CREATE_OPTIONS_SIZE);
@@ -583,6 +591,7 @@ export function ffiCreate(
   writePtrLE(opts, FCO_EXTRA_IGNORE, extraIgnoreCStr);
   opts.writeUInt8(disableGit ? 1 : 0, FCO_DISABLE_GIT);
   opts.writeUInt8(disableIgnoreFiles ? 1 : 0, FCO_DISABLE_IGNORE_FILES);
+  writePtrLE(opts, FCO_BINARY_EXTENSIONS, binaryExtensionsCStr);
 
   const resultPtr = library.symbols.fff_create_instance_with(ptr(opts));
 

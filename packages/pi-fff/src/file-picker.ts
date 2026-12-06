@@ -14,15 +14,21 @@ export class FilePickerFactory {
   private dbDisabled = false;
   private readonly frecencyDbPath: string;
   private readonly historyDbPath: string;
+  private readonly binaryExtensions?: readonly string[];
+  private readonly extraIgnore?: readonly string[];
   private readonly onDbFailure?: (error: string) => void;
 
   constructor(opts: {
     frecencyDbPath: string;
     historyDbPath: string;
+    binaryExtensions?: readonly string[];
+    extraIgnore?: readonly string[];
     onDbFailure?: (error: string) => void;
   }) {
     this.frecencyDbPath = opts.frecencyDbPath;
     this.historyDbPath = opts.historyDbPath;
+    this.binaryExtensions = opts.binaryExtensions;
+    this.extraIgnore = opts.extraIgnore;
     this.onDbFailure = opts.onDbFailure;
   }
 
@@ -52,7 +58,12 @@ export class FilePickerFactory {
     FileFinder: FileFinderStatic,
     options: PickerOptions,
   ): Result<FileFinderApi> {
-    const init: InitOptions = { ...options, aiMode: true };
+    const init: InitOptions = {
+      ...options,
+      aiMode: true,
+      ...(this.binaryExtensions ? { binaryExtensions: this.binaryExtensions } : {}),
+      ...(this.extraIgnore ? { extraIgnore: this.extraIgnore } : {}),
+    };
     if (this.dbDisabled) return FileFinder.create(init);
 
     const result = FileFinder.create({

@@ -1,10 +1,9 @@
 use crate::file_picker::{
-    FilePickerIgnoreOptions, is_ambiguous_binary_name, is_known_binary_extension_basename,
-    starts_with_binary_content,
+    is_ambiguous_binary_name, is_known_binary_extension_basename, starts_with_binary_content,
 };
 use crate::ignore::IGNORED_DIRS;
 use crate::types::FileItem;
-use crate::walk::{WalkIgnoreRules, WalkOutput};
+use crate::walk::{WalkIgnoreRules, WalkOptions, WalkOutput};
 use parking_lot::Mutex;
 use std::borrow::Cow;
 use std::path::Path;
@@ -30,9 +29,10 @@ pub(crate) fn walk_collect_files(
     follow_symlinks: bool,
     threads: usize,
     synced_files_count: &Arc<AtomicUsize>,
-    ignore_options: &FilePickerIgnoreOptions,
+    options: &WalkOptions,
     scope: Option<&Path>,
 ) -> crate::Result<WalkOutput> {
+    let ignore_options = &options.ignore;
     let use_non_git_defaults = backend.is_none() && !ignore_options.disable_git;
     let mut flags = WalkFlags::GITIGNORE;
     if ignore_options.disable_git {
@@ -151,8 +151,10 @@ pub(crate) fn walk_collect_files(
         if basename == ".git" {
             return WalkState::Continue;
         }
-        let is_binary = is_known_binary_extension_basename(basename)
-            && (!is_ambiguous_binary_name(basename) || starts_with_binary_content(entry.path()));
+        let is_binary = options.is_configured_binary(entry.path())
+            || (is_known_binary_extension_basename(basename)
+                && (!is_ambiguous_binary_name(basename)
+                    || starts_with_binary_content(entry.path())));
 
         let (size, modified) = match target {
             Some(meta) => (

@@ -529,20 +529,26 @@ impl FileItem {
         git_status: Option<Status>,
         metadata: Option<&std::fs::Metadata>,
     ) -> (Self, String) {
-        let (size, modified) = match metadata {
-            Some(metadata) => {
-                let size = metadata.len();
-                let modified = metadata
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
-                    .map_or(0, |d| d.as_secs());
-                (size, modified)
-            }
-            None => (0, 0),
-        };
+        Self::new_from_walk_with_binary(path, base_path, git_status, metadata, false)
+    }
 
-        Self::new_from_walk_parts(path, base_path, git_status, size, modified)
+    pub(crate) fn new_from_walk_with_binary(
+        path: &Path,
+        base_path: &Path,
+        git_status: Option<Status>,
+        metadata: Option<&std::fs::Metadata>,
+        configured_binary: bool,
+    ) -> (Self, String) {
+        let (size, modified) = metadata.map_or((0, 0), |m| {
+            let modified = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_secs());
+            (m.len(), modified)
+        });
+        let binary = configured_binary || is_binary_file(path);
+        Self::new_from_walk_classified(path, base_path, git_status, size, modified, binary)
     }
 
     /// Like [`Self::new_from_walk`] but takes already-extracted size and
@@ -555,8 +561,24 @@ impl FileItem {
         size: u64,
         modified: u64,
     ) -> (Self, String) {
-        let is_binary = is_binary_file(path);
+        Self::new_from_walk_classified(
+            path,
+            base_path,
+            git_status,
+            size,
+            modified,
+            is_binary_file(path),
+        )
+    }
 
+    fn new_from_walk_classified(
+        path: &Path,
+        base_path: &Path,
+        git_status: Option<Status>,
+        size: u64,
+        modified: u64,
+        is_binary: bool,
+    ) -> (Self, String) {
         let rel = pathdiff::diff_paths(path, base_path).unwrap_or_else(|| path.to_path_buf());
         // The index is '/'-canonical on every platform; fold native separators.
         let rel_str = crate::path_utils::to_canonical_slashes(&rel.to_string_lossy()).into_owned();
@@ -703,7 +725,7 @@ pub struct FilePicker {
     enable_content_indexing: bool,
     watch: bool,
     follow_symlinks: bool,
-    ignore_options: FilePickerIgnoreOptions,
+    walk_options: crate::walk::WalkOptions,
     enable_fs_root_scanning: bool,
     enable_home_dir_scanning: bool,
     git_recency_config: GitRecencyConfig,
@@ -784,7 +806,16 @@ impl FilePicker {
 
     /// Returns the ignore options for this picker.
     pub fn ignore_options(&self) -> &FilePickerIgnoreOptions {
-        &self.ignore_options
+        &self.walk_options.ignore
+    }
+
+    /// Additional binary extensions configured for this picker, without dots.
+    pub fn binary_extensions(&self) -> &[String] {
+        &self.walk_options.binary_extensions
+    }
+
+    pub(crate) fn walk_options(&self) -> &crate::walk::WalkOptions {
+        &self.walk_options
     }
 
     pub fn fs_root_scanning_enabled(&self) -> bool {
@@ -1001,12 +1032,12 @@ impl FilePicker {
     /// Always prefer new_with_shared_state for the consumer application, use this only if you know
     /// what you are doing. This won't spawn the backgraound watcher and won't walk the file tree.
     pub fn new(options: FilePickerOptions) -> Result<Self, Error> {
-        Self::with_scm_pause(options, FilePickerIgnoreOptions::default(), Arc::default())
+        Self::with_scm_pause(options, Default::default(), Arc::default())
     }
 
     fn with_scm_pause(
         options: FilePickerOptions,
-        ignore_options: FilePickerIgnoreOptions,
+        walk_options: crate::walk::WalkOptions,
         paused: Arc<AtomicBool>,
     ) -> Result<Self, Error> {
         let path = PathBuf::from(&options.base_path);
@@ -1063,7 +1094,7 @@ impl FilePicker {
             enable_content_indexing: options.enable_content_indexing,
             watch: options.watch,
             follow_symlinks: options.follow_symlinks,
-            ignore_options,
+            walk_options,
             enable_fs_root_scanning: options.enable_fs_root_scanning,
             enable_home_dir_scanning: options.enable_home_dir_scanning,
             git_recency_config: options.git_recency,
@@ -1093,6 +1124,23 @@ impl FilePicker {
         options: FilePickerOptions,
         ignore_options: FilePickerIgnoreOptions,
     ) -> Result<(), Error> {
+        Self::new_with_shared_state_and_scan_options(
+            shared_picker,
+            shared_frecency,
+            options,
+            ignore_options,
+            &[],
+        )
+    }
+
+    /// Starts background indexing with custom ignore rules and binary extensions.
+    pub fn new_with_shared_state_and_scan_options(
+        shared_picker: SharedFilePicker,
+        shared_frecency: SharedFrecency,
+        options: FilePickerOptions,
+        ignore_options: FilePickerIgnoreOptions,
+        binary_extensions: &[String],
+    ) -> Result<(), Error> {
         let extra_ignore = &ignore_options.extra_ignore;
         if !cfg!(feature = "zlob") && !extra_ignore.is_empty() {
             return Err(Error::WalkFailed(
@@ -1112,9 +1160,32 @@ impl FilePicker {
             ));
         }
 
+        let mut extensions = Vec::with_capacity(binary_extensions.len());
+        for extension in binary_extensions {
+            let ext = extension.strip_prefix('.').unwrap_or(extension);
+            if !ext
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphanumeric)
+                || !ext
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            {
+                return Err(Error::WalkFailed(format!(
+                    "invalid binary extension: {extension:?}"
+                )));
+            }
+            extensions.push(ext.to_ascii_lowercase());
+        }
+        extensions.sort_unstable();
+        extensions.dedup();
+        let walk_options = crate::walk::WalkOptions {
+            ignore: ignore_options,
+            binary_extensions: extensions.into(),
+        };
         let picker = Self::with_scm_pause(
             options,
-            ignore_options.clone(),
+            walk_options.clone(),
             shared_picker.git_status_pause_flag(),
         )?;
         let backend = picker.scm_backend;
@@ -1175,7 +1246,7 @@ impl FilePicker {
                 auto_cache_budget: true,
                 install_watcher: true,
                 follow_symlinks,
-                ignore_options,
+                walk_options,
                 enable_fs_root_scanning,
                 enable_home_dir_scanning,
             },
@@ -1200,7 +1271,7 @@ impl FilePicker {
         let git = FileSync::discover_scm(
             self.scm_backend,
             &self.base_path,
-            self.ignore_options.disable_git,
+            self.ignore_options().disable_git,
         );
         let git_handle = git
             .as_ref()
@@ -1214,7 +1285,7 @@ impl FilePicker {
             &empty_frecency,
             self.mode,
             self.follow_symlinks,
-            &self.ignore_options,
+            &self.walk_options,
         )?;
 
         self.sync_data = sync;
@@ -1896,7 +1967,8 @@ impl FilePicker {
         }
 
         // Indexable base-region files feed fresh content to the bigram overlay.
-        if matches!(slot, FileSlot::Base(_))
+        if !file.is_binary()
+            && matches!(slot, FileSlot::Base(_))
             && let Some(ref overlay) = overlay
         {
             let in_indexable = {
@@ -1938,8 +2010,14 @@ impl FilePicker {
         #[cfg(not(windows))]
         let path_for_index: &Path = path;
 
-        let (mut file_item, rel_path) =
-            FileItem::new(path_for_index.to_path_buf(), &self.base_path, None);
+        let metadata = std::fs::metadata(path_for_index).ok();
+        let (mut file_item, rel_path) = FileItem::new_from_walk_with_binary(
+            path_for_index,
+            &self.base_path,
+            None,
+            metadata.as_ref(),
+            self.walk_options.is_configured_binary(path_for_index),
+        );
 
         // we have to perform manual classification for every new file this will be
         // batched during the scan, this is the path when the file is ad-hoc added to the sync
@@ -2282,7 +2360,7 @@ impl FileSync {
         shared_frecency: &SharedFrecency,
         mode: FFFMode,
         follow_symlinks: bool,
-        ignore_options: &FilePickerIgnoreOptions,
+        walk_options: &crate::walk::WalkOptions,
     ) -> Result<FileSync, Error> {
         let scan_start = std::time::Instant::now();
         info!("SCAN: Starting filesystem walk and git status (async)");
@@ -2308,7 +2386,7 @@ impl FileSync {
             follow_symlinks,
             walk_threads,
             synced_files_count,
-            ignore_options,
+            walk_options,
             None,
         )?;
         let ignore_rules = ignore_rules.map(Arc::new);

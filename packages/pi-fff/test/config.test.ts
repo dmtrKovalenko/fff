@@ -33,6 +33,8 @@ describe("loadConfig", () => {
       enableHomeDirScanning: false,
       warnOnHomeDirScan: false,
       followSymlinks: true,
+      binaryExtensions: [".PAF", "short", "asset-v2"],
+      extraIgnore: ["/abc/*", "!/abc/de/"],
     };
     writeConfig(config);
 
@@ -70,7 +72,26 @@ describe("loadConfig", () => {
       [{ enableHomeDirScanning: "false" }, '"enableHomeDirScanning" must be a boolean'],
       [{ warnOnHomeDirScan: "false" }, '"warnOnHomeDirScan" must be a boolean'],
       [{ followSymlinks: "true" }, '"followSymlinks" must be a boolean'],
+      ...["paf", null, [42], [""], ["*.paf"], ["a/b"], [".a.b"], ["a\nb"], ["a\0b"]].map(
+        (binaryExtensions): [Record<string, unknown>, string] => [
+          { binaryExtensions },
+          '"binaryExtensions" must be an array of file extensions',
+        ],
+      ),
     ];
+
+    for (const extraIgnore of [
+      "/abc/",
+      [false],
+      [""],
+      ["  "],
+      ["x\ny"],
+      ["x\ry"],
+      ["x\0y"],
+    ]) {
+      writeConfig({ extraIgnore });
+      expect(() => loadConfig(agentDir)).toThrow('"extraIgnore" must be an array');
+    }
 
     for (const [config, message] of cases) {
       writeConfig(config);
