@@ -387,7 +387,10 @@ function mappedLibrary() {
 }
 
 function libraryPath(): string {
-  const isEmbedded = embeddedLibPath?.includes("$bunfs") ?? false;
+  const isEmbedded =
+    (embeddedLibPath?.includes("$bunfs") ?? false) &&
+    // FFF_C_LIB overrides the embedded copy on FreeBSD, even when set after import.
+    !(process.platform === "freebsd" && process.env.FFF_C_LIB);
   const binaryPath = isEmbedded ? embeddedLibPath : (findBinary() ?? embeddedLibPath);
   if (!binaryPath) {
     throw new Error(libNotFoundMessage());
