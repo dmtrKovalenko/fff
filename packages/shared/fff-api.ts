@@ -62,6 +62,8 @@ export interface InitOptions {
    * Content indexing enables faster content-aware filtering during grep.
    */
   disableContentIndexing?: boolean;
+  /** Extra case-insensitive binary extensions (optional leading dot). Files remain name-searchable. */
+  binaryExtensions?: readonly string[];
   /**
    * Disable the background file-system watcher. When the watcher is
    * disabled, files are scanned once but not monitored for changes.

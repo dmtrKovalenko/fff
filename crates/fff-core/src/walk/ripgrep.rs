@@ -1,8 +1,7 @@
-use crate::file_picker::FilePickerIgnoreOptions;
 use crate::ignore::non_git_repo_overrides;
 use crate::scm::is_metadata_path;
 use crate::types::FileItem;
-use crate::walk::{WalkIgnoreRules, WalkOutput};
+use crate::walk::{WalkIgnoreRules, WalkOptions, WalkOutput};
 use ignore::WalkBuilder;
 use std::path::Path;
 use std::sync::{
@@ -17,7 +16,7 @@ pub(crate) fn walk_collect_files(
     follow_symlinks: bool,
     threads: usize,
     synced_files_count: &Arc<AtomicUsize>,
-    _ignore_options: &FilePickerIgnoreOptions,
+    options: &WalkOptions,
     _scope: Option<&Path>,
 ) -> crate::Result<WalkOutput> {
     let mut walk_builder = WalkBuilder::new(base_path);
@@ -63,8 +62,13 @@ pub(crate) fn walk_collect_files(
                 }
 
                 let metadata = entry.metadata().ok();
-                let (file_item, rel_path) =
-                    FileItem::new_from_walk(path, &base_path, None, metadata.as_ref());
+                let (file_item, rel_path) = FileItem::new_from_walk_with_binary(
+                    path,
+                    &base_path,
+                    None,
+                    metadata.as_ref(),
+                    options.is_configured_binary(path),
+                );
 
                 collected.lock().0.push((file_item, rel_path));
                 counter.fetch_add(1, Ordering::Relaxed);

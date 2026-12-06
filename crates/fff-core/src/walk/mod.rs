@@ -5,8 +5,10 @@
 //! Both expose [`walk_collect_files`] with identical semantics so the rest of
 //! the crate stays backend-agnostic.
 
+use crate::file_picker::FilePickerIgnoreOptions;
 use crate::types::FileItem;
 use std::path::Path;
+use std::sync::Arc;
 
 #[cfg(feature = "zlob")]
 mod zlob;
@@ -17,6 +19,26 @@ pub(crate) use zlob::walk_collect_files;
 mod ripgrep;
 #[cfg(all(not(feature = "zlob"), feature = "ripgrep"))]
 pub(crate) use ripgrep::walk_collect_files;
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct WalkOptions {
+    pub(crate) ignore: FilePickerIgnoreOptions,
+    pub(crate) binary_extensions: Arc<[String]>,
+}
+
+impl WalkOptions {
+    pub(crate) fn is_configured_binary(&self, path: &Path) -> bool {
+        !self.binary_extensions.is_empty()
+            && path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| {
+                    self.binary_extensions
+                        .iter()
+                        .any(|rule| rule.eq_ignore_ascii_case(ext))
+                })
+    }
+}
 
 pub(crate) struct WalkOutput {
     pub(crate) pairs: Vec<(FileItem, String)>,
@@ -427,8 +449,11 @@ mod tests {
         fs::write(root.join(".git/info/exclude"), "from-exclude\n").unwrap();
 
         let walk = |disable_git| -> Vec<String> {
-            let options = FilePickerIgnoreOptions {
-                disable_git,
+            let options = super::WalkOptions {
+                ignore: FilePickerIgnoreOptions {
+                    disable_git,
+                    ..Default::default()
+                },
                 ..Default::default()
             };
             let counter = Arc::new(AtomicUsize::new(0));
