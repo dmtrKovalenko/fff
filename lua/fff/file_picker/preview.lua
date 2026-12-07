@@ -790,7 +790,7 @@ function M.update_file_info_buffer(file, bufnr, file_index, preview_win)
     return false
   end
 
-  local info = M.get_file_info(file.relative_path)
+  local info = M.get_file_info(utils.canonicalize_fff_path(file.relative_path))
   if not info then
     set_buffer_lines(bufnr, { 'File info unavailable' })
     return false
