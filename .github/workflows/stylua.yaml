@@ -27,7 +27,7 @@ concurrency:
 jobs:
   stylua:
     name: Check lua files using Stylua
-    runs-on: ubuntu-latest
+    runs-on: groundbox-4vcpu
     steps:
       - uses: actions/checkout@v5
         with:

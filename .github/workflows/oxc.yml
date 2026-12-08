@@ -25,7 +25,7 @@ concurrency:
 jobs:
   oxc:
     name: Check packages with oxfmt and oxlint
-    runs-on: ubuntu-latest
+    runs-on: groundbox-4vcpu
     defaults:
       run:
         working-directory: packages

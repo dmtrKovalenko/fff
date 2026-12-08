@@ -30,7 +30,7 @@ concurrency:
 jobs:
   test:
     name: Test
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.os == 'macos-latest' && 'groundbox-macos' || matrix.os == 'ubuntu-latest' && 'groundbox-4vcpu' || matrix.os }}
     strategy:
       fail-fast: false
       matrix:
@@ -38,6 +38,8 @@ jobs:
     # Guard against deadlocks in the shared-picker / watcher teardown
     # path: a stuck test would otherwise consume a full 6h CI slot.
     timeout-minutes: 15
+    env:
+      SCCACHE_GHA_ENABLED: ${{ matrix.os == 'macos-latest' && 'false' || 'true' }}
     steps:
       - uses: actions/checkout@v5
       
@@ -88,7 +90,7 @@ jobs:
 
   stress-test:
     name: Fuzz Tests
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.os == 'macos-latest' && 'groundbox-macos' || matrix.os == 'ubuntu-latest' && 'groundbox-4vcpu' || matrix.os }}
     strategy:
       # Keep going after one OS fails so we can see whether a bug
       # reproduces everywhere or is platform-specific.
@@ -99,6 +101,7 @@ jobs:
     # timeout. Two scenarios should finish well under this limit.
     timeout-minutes: 20
     env:
+      SCCACHE_GHA_ENABLED: ${{ matrix.os == 'macos-latest' && 'false' || 'true' }}
       FFF_STRESS_CASES: "5"
       FFF_STRESS_MIN_OPS: "30"
       FFF_STRESS_MAX_OPS: "60"
@@ -146,7 +149,7 @@ jobs:
 
   build-i686:
     name: Build i686-unknown-linux-gnu
-    runs-on: ubuntu-latest
+    runs-on: groundbox-4vcpu
     # Verifies that fff-search compiles on 32-bit x86, where std::arch::x86_64
     # is unavailable. SIMD paths are disabled on this target; only the scalar
     # fallback should build. See issue #656.
@@ -179,7 +182,7 @@ jobs:
 
   fmt:
     name: cargo fmt
-    runs-on: ubuntu-latest
+    runs-on: groundbox-4vcpu
     steps:
       - uses: actions/checkout@v5
       - name: Install Rust
@@ -192,7 +195,7 @@ jobs:
 
   clippy:
     name: cargo clippy (${{ matrix.backend }})
-    runs-on: ubuntu-latest
+    runs-on: groundbox-4vcpu
     strategy:
       matrix:
         backend: [ripgrep, zlob]
