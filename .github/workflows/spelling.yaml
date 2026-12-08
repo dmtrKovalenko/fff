@@ -19,7 +19,7 @@ concurrency:
 jobs:
   spelling:
     name: Spell Check with Typos
-    runs-on: ubuntu-latest
+    runs-on: groundbox-4vcpu
     steps:
       - uses: actions/checkout@v5
         with:
