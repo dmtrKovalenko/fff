@@ -602,6 +602,10 @@ fn needs_globset(pattern: &str) -> bool {
     {
         return true;
     }
+    // zlob segfaults on empty brace groups like `{}` (#1032).
+    if pattern.contains("{}") {
+        return true;
+    }
     // zlob expands braces inside classes and rewrites class backslashes on Windows.
     pattern
         .as_bytes()
@@ -1207,5 +1211,20 @@ mod tests {
                 .collect();
         // Like `rg -g`, a pattern without `/` sees only the file name.
         assert_eq!(got, vec!["src/libx.rs"]);
+    }
+
+    #[test]
+    fn test_empty_brace_glob_does_not_crash() {
+        let arena_ptr = ArenaPtr::null();
+        let items = vec![TestItem {
+            relative_path: "main.tf",
+            file_name: "main.tf",
+        }];
+        for pattern in ["{}", "{{}}", "{}{}"] {
+            let glob = Constraint::Glob(pattern);
+            let _ = apply_constraints(&items, std::slice::from_ref(&glob), arena_ptr, arena_ptr);
+            let text = Constraint::Not(Box::new(Constraint::Text("-lock.")));
+            let _ = apply_constraints(&items, &[text, glob], arena_ptr, arena_ptr);
+        }
     }
 }
