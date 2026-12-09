@@ -160,6 +160,13 @@ pub(crate) fn multi_grep_search<'a>(
         &mut files_to_search,
         options,
         &GrepContext {
+            content_probe: crate::index::ContentProbe::literals(
+                files,
+                bigram_index,
+                bigram_overlay,
+                patterns,
+            )
+            .as_ref(),
             total_files,
             filtered_file_count,
             budget,

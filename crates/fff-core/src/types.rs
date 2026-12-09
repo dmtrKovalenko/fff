@@ -455,99 +455,21 @@ impl FileItem {
         self.access_frecency_score > 0 || self.git_status.is_some()
     }
 
-    /// Reads a fixed bytes count from the file optimized for quick speed of opening
-    #[inline]
-    pub(crate) fn read_trimmed_into_buf(
-        &self,
-        base_fd: i32,
-        base_path: &Path,
-        arena: ArenaPtr,
-        path_buf: &mut [u8; PATH_BUF_SIZE],
-        buf: &mut [u8],
-    ) -> usize {
-        #[cfg(unix)]
-        {
-            self.read_into_buf_unix(base_fd, base_path, arena, path_buf, buf)
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = base_fd;
-            self.read_into_buf_std(base_path, arena, path_buf, buf)
-        }
-    }
-
-    #[cfg(unix)]
-    fn read_into_buf_unix(
-        &self,
-        base_fd: libc::c_int,
-        base_path: &Path,
-        arena: ArenaPtr,
-        path_buf: &mut [u8; PATH_BUF_SIZE],
-        buf: &mut [u8],
-    ) -> usize {
-        let fd = if base_fd >= 0 {
-            let relative_path = self.write_relative_cstr(arena, path_buf);
-            // SAFETY: `relative_path` is NUL-terminated, `base_fd` is a
-            // valid directory descriptor owned by the caller.
-            unsafe { libc::openat(base_fd, relative_path.as_ptr(), libc::O_RDONLY) }
-        } else {
-            use std::os::unix::io::IntoRawFd;
-            let abs = self.write_absolute_path(arena, base_path, path_buf);
-            match std::fs::File::open(abs) {
-                Ok(f) => f.into_raw_fd(),
-                Err(e) => {
-                    tracing::error!(?e, "Failed to fopen file");
-                    return 0;
-                }
-            }
-        };
-        if fd < 0 {
-            return 0;
-        }
-
-        let mut filled = 0usize;
-        while filled < buf.len() {
-            // SAFETY: `fd` is an owned descriptor, `buf[filled..]` is a
-            // valid writable slice for `buf.len() - filled` bytes.
-            let n = unsafe {
-                libc::read(
-                    fd,
-                    buf[filled..].as_mut_ptr() as *mut libc::c_void,
-                    (buf.len() - filled) as libc::size_t,
-                )
-            };
-            if n <= 0 {
-                break;
-            }
-            filled += n as usize;
-        }
-
-        // SAFETY: matching close for the owned descriptor.
-        unsafe { libc::close(fd) };
-        filled
-    }
-
-    #[cfg(not(unix))]
-    fn read_into_buf_std(
+    // On an incomplete read, return the current size for the unfiltered search path.
+    pub(crate) fn read_for_index(
         &self,
         base_path: &Path,
         arena: ArenaPtr,
-        path_buf: &mut [u8; PATH_BUF_SIZE],
+        base_dir: Option<&std::fs::File>,
         buf: &mut [u8],
-    ) -> usize {
-        let abs = self.write_absolute_path(arena, base_path, path_buf);
-        let Ok(mut f) = std::fs::File::open(abs) else {
-            return 0;
-        };
-        let mut filled = 0usize;
-        while filled < buf.len() {
-            match f.read(&mut buf[filled..]) {
-                Ok(0) => break,
-                Ok(n) => filled += n,
-                Err(_) => return 0,
-            }
+    ) -> Result<(), u64> {
+        let mut file = self
+            .open_for_search(arena, base_path, base_dir)
+            .ok_or(self.size)?;
+        if file.read_exact(buf).is_ok() && matches!(file.read(&mut [0]), Ok(0)) {
+            return Ok(());
         }
-        filled
+        Err(file.metadata().map_or(self.size, |m| m.len()))
     }
 
     pub(crate) fn mark_definition_language(&mut self, filename: &str) {

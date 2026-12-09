@@ -1639,11 +1639,29 @@ impl FilePicker {
     }
 
     pub(crate) fn set_bigram_index(&mut self, index: BigramFilter) {
+        self.ensure_bigram_overlay();
+        if !index.incomplete.is_empty()
+            && let Some(overlay) = &self.sync_data.bigram_overlay
+        {
+            let overlay = overlay.read();
+            for &(idx, size) in &index.incomplete {
+                if let Some(file) = self.sync_data.files.get_mut(idx)
+                    && !file.is_deleted()
+                    && !overlay.has_modified(idx)
+                {
+                    file.update_metadata(&self.cache_budget, None, Some(size));
+                }
+            }
+        }
         self.sync_data.bigram_index = Some(Arc::new(index));
-        // once the index is reset automatically reset the overaly
-        self.sync_data.bigram_overlay = Some(Arc::new(parking_lot::RwLock::new(
-            BigramOverlay::new(self.sync_data.indexable_count),
-        )));
+    }
+
+    fn ensure_bigram_overlay(&mut self) {
+        self.sync_data.bigram_overlay.get_or_insert_with(|| {
+            Arc::new(parking_lot::RwLock::new(BigramOverlay::new(
+                self.sync_data.indexable_count,
+            )))
+        });
     }
 
     pub(crate) fn scan_signals(&self) -> crate::scan::ScanSignals {
@@ -1702,7 +1720,12 @@ impl FilePicker {
     // Returns the replaced index so the caller can compare against it and drop it off the lock
     pub(crate) fn commit_new_sync(&mut self, sync: FileSync) -> FileSync {
         self.cache_budget.reset();
-        std::mem::replace(&mut self.sync_data, sync)
+        let previous = std::mem::replace(&mut self.sync_data, sync);
+        // Keep watcher edits made while the new files are indexed off-lock.
+        if self.enable_content_indexing {
+            self.ensure_bigram_overlay();
+        }
+        previous
     }
 
     #[inline]
@@ -1904,8 +1927,9 @@ impl FilePicker {
                 pos < guard.base_file_count()
             };
 
-            if in_indexable && let Ok(content) = std::fs::read(path) {
-                overlay.write().modify_file(pos, &content);
+            if in_indexable {
+                let bigrams = read_overlay_bigrams(path, size);
+                overlay.write().set_modified(pos, bigrams);
             }
         }
 
@@ -2705,9 +2729,156 @@ pub(crate) fn hint_allocator_collect(pool: &rayon::ThreadPool) {
     }
 }
 
+fn read_overlay_bigrams(path: &Path, size: u64) -> Option<Vec<u16>> {
+    use std::io::Read;
+
+    if size > crate::constants::MAX_INDEXABLE_FILE_SIZE as u64 {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let mut content = Vec::with_capacity(size as usize + 1);
+    file.take(size + 1).read_to_end(&mut content).ok()?;
+    if content.len() as u64 != size {
+        return None;
+    }
+    Some(crate::index::extract_bigrams(&content))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grep_grown_after_walk_agrees_with_scan() {
+        use crate::grep::{GrepMode, parse_grep_query};
+        use std::io::Write;
+
+        for size in [64, 1024 * 1024, crate::constants::MAX_INDEXABLE_FILE_SIZE] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("grown.txt");
+            // The prefix passes the bigram check for "abcdef" but lacks its four-grams.
+            let mut prefix = b"ab bc cd de ef a.c b.d c.e d.f\n".to_vec();
+            prefix.resize(size, b' ');
+            std::fs::write(&path, prefix).unwrap();
+            std::fs::write(dir.path().join("other.txt"), "marker").unwrap();
+            std::fs::write(dir.path().join("plain.txt"), "unrelated").unwrap();
+            let mut picker = FilePicker::new(FilePickerOptions {
+                base_path: dir.path().to_string_lossy().into_owned(),
+                watch: false,
+                ..Default::default()
+            })
+            .unwrap();
+            picker.collect_files().unwrap();
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap()
+                .write_all(b"\nabcdef marker\n")
+                .unwrap();
+
+            let opts = GrepSearchOptions::default();
+            let query = parse_grep_query("abcdef");
+            #[cfg(unix)]
+            if size as u64 >= crate::constants::FRESH_MMAP_THRESHOLD {
+                assert_eq!(picker.grep(&query, &opts).files_with_matches, 1);
+            }
+            let index = crate::index::build_bigram_index(
+                picker.get_files(),
+                picker.base_path(),
+                picker.arena_base_ptr(),
+                crate::parallelism::indexing_pool(),
+            );
+            picker.set_bigram_index(index);
+            assert_eq!(picker.grep(&query, &opts).files_with_matches, 1);
+            assert_eq!(
+                picker
+                    .multi_grep(&["marker"], &[], &opts)
+                    .files_with_matches,
+                2
+            );
+            let opts = GrepSearchOptions {
+                mode: GrepMode::Regex,
+                ..opts
+            };
+            assert_eq!(
+                picker
+                    .grep(&parse_grep_query("marker$"), &opts)
+                    .files_with_matches,
+                2
+            );
+        }
+    }
+
+    #[test]
+    fn watcher_edits_survive_content_index_installation() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "earlier").unwrap();
+        std::fs::write(dir.path().join("b.txt"), "changed").unwrap();
+        std::fs::write(dir.path().join("c.txt"), "initial").unwrap();
+        std::fs::write(dir.path().join("d.txt"), "changed").unwrap();
+        let mut picker = FilePicker::new(FilePickerOptions {
+            base_path: dir.path().to_string_lossy().into_owned(),
+            enable_content_indexing: true,
+            watch: false,
+            ..Default::default()
+        })
+        .unwrap();
+        let sync = FileSync::walk_filesystem(
+            picker.base_path(),
+            None,
+            &picker.scanned_files_count,
+            &SharedFrecency::default(),
+            picker.mode,
+            false,
+            &picker.ignore_options,
+        )
+        .unwrap();
+        picker.commit_new_sync(sync);
+        let resized = picker.base_path().join("c.txt");
+        let missing = picker.base_path().join("d.txt");
+        std::fs::write(&resized, "x").unwrap();
+        std::fs::remove_file(&missing).unwrap();
+        let index = crate::index::build_bigram_index(
+            picker.get_files(),
+            picker.base_path(),
+            picker.arena_base_ptr(),
+            crate::parallelism::indexing_pool(),
+        );
+        let path = picker.base_path().join("a.txt");
+        std::fs::write(&path, "changed").unwrap();
+        picker.handle_create_or_modify(&path).unwrap();
+        std::fs::write(&resized, "now changed").unwrap();
+        picker.handle_create_or_modify(&resized).unwrap();
+        std::fs::write(&missing, "changed").unwrap();
+        picker.set_bigram_index(index);
+        let matches = picker.grep(
+            &crate::grep::parse_grep_query("changed"),
+            &GrepSearchOptions::default(),
+        );
+        assert_eq!(matches.files_with_matches, 4);
+    }
+
+    #[test]
+    fn incomplete_overlay_reads_bypass_filtering_until_refreshed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        let mut overlay = BigramOverlay::new(1);
+        let needle = crate::index::extract_bigrams(b"needle");
+        overlay.modify_file(0, b"old");
+        overlay.set_modified(0, read_overlay_bigrams(&path, 3));
+        assert_eq!(overlay.query_modified(&needle), [0]);
+
+        std::fs::write(&path, b"new").unwrap();
+        for size in [2, 4, crate::constants::MAX_INDEXABLE_FILE_SIZE as u64 + 1] {
+            assert!(read_overlay_bigrams(&path, size).is_none());
+        }
+        overlay.set_modified(0, read_overlay_bigrams(&path, 3));
+        assert!(overlay.query_modified(&needle).is_empty());
+        assert_eq!(
+            overlay.query_modified(&crate::index::extract_bigrams(b"new")),
+            [0]
+        );
+    }
 
     #[test]
     fn blueprint_text_is_searchable_while_blp_textures_stay_binary() {
