@@ -1639,8 +1639,21 @@ impl FilePicker {
     }
 
     pub(crate) fn set_bigram_index(&mut self, index: BigramFilter) {
-        self.sync_data.bigram_index = Some(Arc::new(index));
         self.ensure_bigram_overlay();
+        if !index.incomplete.is_empty()
+            && let Some(overlay) = &self.sync_data.bigram_overlay
+        {
+            let overlay = overlay.read();
+            for &(idx, size) in &index.incomplete {
+                if let Some(file) = self.sync_data.files.get_mut(idx)
+                    && !file.is_deleted()
+                    && !overlay.has_modified(idx)
+                {
+                    file.update_metadata(&self.cache_budget, None, Some(size));
+                }
+            }
+        }
+        self.sync_data.bigram_index = Some(Arc::new(index));
     }
 
     fn ensure_bigram_overlay(&mut self) {
@@ -2736,10 +2749,73 @@ mod tests {
     use super::*;
 
     #[test]
+    fn grep_grown_after_walk_agrees_with_scan() {
+        use crate::grep::{GrepMode, parse_grep_query};
+        use std::io::Write;
+
+        for size in [64, 1024 * 1024, crate::constants::MAX_INDEXABLE_FILE_SIZE] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("grown.txt");
+            // The prefix passes the bigram check for "abcdef" but lacks its four-grams.
+            let mut prefix = b"ab bc cd de ef a.c b.d c.e d.f\n".to_vec();
+            prefix.resize(size, b' ');
+            std::fs::write(&path, prefix).unwrap();
+            std::fs::write(dir.path().join("other.txt"), "marker").unwrap();
+            std::fs::write(dir.path().join("plain.txt"), "unrelated").unwrap();
+            let mut picker = FilePicker::new(FilePickerOptions {
+                base_path: dir.path().to_string_lossy().into_owned(),
+                watch: false,
+                ..Default::default()
+            })
+            .unwrap();
+            picker.collect_files().unwrap();
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap()
+                .write_all(b"\nabcdef marker\n")
+                .unwrap();
+
+            let opts = GrepSearchOptions::default();
+            let query = parse_grep_query("abcdef");
+            #[cfg(unix)]
+            if size as u64 >= crate::constants::FRESH_MMAP_THRESHOLD {
+                assert_eq!(picker.grep(&query, &opts).files_with_matches, 1);
+            }
+            let index = crate::index::build_bigram_index(
+                picker.get_files(),
+                picker.base_path(),
+                picker.arena_base_ptr(),
+                crate::parallelism::indexing_pool(),
+            );
+            picker.set_bigram_index(index);
+            assert_eq!(picker.grep(&query, &opts).files_with_matches, 1);
+            assert_eq!(
+                picker
+                    .multi_grep(&["marker"], &[], &opts)
+                    .files_with_matches,
+                2
+            );
+            let opts = GrepSearchOptions {
+                mode: GrepMode::Regex,
+                ..opts
+            };
+            assert_eq!(
+                picker
+                    .grep(&parse_grep_query("marker$"), &opts)
+                    .files_with_matches,
+                2
+            );
+        }
+    }
+
+    #[test]
     fn watcher_edits_survive_content_index_installation() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.txt"), "earlier").unwrap();
         std::fs::write(dir.path().join("b.txt"), "changed").unwrap();
+        std::fs::write(dir.path().join("c.txt"), "initial").unwrap();
+        std::fs::write(dir.path().join("d.txt"), "changed").unwrap();
         let mut picker = FilePicker::new(FilePickerOptions {
             base_path: dir.path().to_string_lossy().into_owned(),
             enable_content_indexing: true,
@@ -2758,6 +2834,10 @@ mod tests {
         )
         .unwrap();
         picker.commit_new_sync(sync);
+        let resized = picker.base_path().join("c.txt");
+        let missing = picker.base_path().join("d.txt");
+        std::fs::write(&resized, "x").unwrap();
+        std::fs::remove_file(&missing).unwrap();
         let index = crate::index::build_bigram_index(
             picker.get_files(),
             picker.base_path(),
@@ -2767,12 +2847,15 @@ mod tests {
         let path = picker.base_path().join("a.txt");
         std::fs::write(&path, "changed").unwrap();
         picker.handle_create_or_modify(&path).unwrap();
+        std::fs::write(&resized, "now changed").unwrap();
+        picker.handle_create_or_modify(&resized).unwrap();
+        std::fs::write(&missing, "changed").unwrap();
         picker.set_bigram_index(index);
         let matches = picker.grep(
             &crate::grep::parse_grep_query("changed"),
             &GrepSearchOptions::default(),
         );
-        assert_eq!(matches.files_with_matches, 2);
+        assert_eq!(matches.files_with_matches, 4);
     }
 
     #[test]

@@ -595,6 +595,7 @@ impl BigramIndexBuilder {
             skip_index: None,
             signatures: Vec::new(),
             signature_bytes: 0,
+            incomplete: Box::default(),
         }
     }
 }
@@ -688,6 +689,7 @@ pub struct BigramFilter {
     skip_index: Option<Box<BigramFilter>>,
     pub(super) signatures: Vec<SignatureBlock>,
     signature_bytes: usize,
+    pub(crate) incomplete: Box<[(usize, u64)]>,
 }
 
 /// SIMD-friendly bitwise AND of two equal-length bitsets.
@@ -732,7 +734,17 @@ impl BigramFilter {
             has_filter |= skip.query_skip_into(pattern, &mut result);
         }
 
-        has_filter.then_some(result)
+        if !has_filter {
+            return None;
+        }
+        self.include_incomplete(&mut result);
+        Some(result)
+    }
+
+    pub(super) fn include_incomplete(&self, candidates: &mut [u64]) {
+        for &(idx, _) in &self.incomplete {
+            candidates[idx / 64] |= 1u64 << (idx % 64);
+        }
     }
 
     /// Query using stride-2 bigrams from the pattern.
@@ -862,6 +874,7 @@ impl BigramFilter {
             + self.sparse_bytes()
             + skip_bytes
             + self.signature_bytes
+            + std::mem::size_of_val(self.incomplete.as_ref())
     }
 
     /// Check whether a bigram key is present in this index.
@@ -937,6 +950,7 @@ impl BigramFilter {
             skip_index: None,
             signatures: Vec::new(),
             signature_bytes: 0,
+            incomplete: Box::default(),
         }
     }
 }
@@ -1105,7 +1119,7 @@ impl BigramOverlay {
         }
     }
 
-    pub(super) fn has_modified(&self, idx: usize) -> bool {
+    pub(crate) fn has_modified(&self, idx: usize) -> bool {
         self.modified.contains_key(&idx)
     }
 
@@ -1183,9 +1197,10 @@ pub(crate) fn build_bigram_index(
     let skip_builder = BigramIndexBuilder::new(files.len());
 
     #[cfg(unix)]
-    let base_fd: libc::c_int = open_base_dir_fd(base_path);
+    let base_dir = std::fs::File::open(base_path).ok();
     #[cfg(not(unix))]
-    let base_fd: i32 = -1;
+    let base_dir = None;
+    let incomplete = parking_lot::Mutex::new(Vec::new());
 
     // Use thread-local buffers because the watcher can invalidate cached mappings.
     let signatures = pool.install(|| {
@@ -1221,20 +1236,14 @@ pub(crate) fn build_bigram_index(
                             if buf.len() < want {
                                 buf.resize(want, 0);
                             }
-                            let mut path_buf = [0u8; crate::simd_path::PATH_BUF_SIZE];
-
-                            let filled = file.read_trimmed_into_buf(
-                                base_fd,
-                                base_path,
-                                arena,
-                                &mut path_buf,
-                                &mut buf[..want],
-                            );
-                            if filled == 0 {
+                            let bytes = &mut buf[..want];
+                            if let Err(size) =
+                                file.read_for_index(base_path, arena, base_dir.as_ref(), bytes)
+                            {
+                                incomplete.lock().push((base_idx + offset, size));
                                 block.push(None);
                                 return;
                             }
-                            let bytes = &buf[..filled];
                             let binary = crate::types::detect_binary_content(bytes);
                             file.set_binary(binary);
                             if !binary
@@ -1242,8 +1251,7 @@ pub(crate) fn build_bigram_index(
                             {
                                 populated += 1;
                             }
-                            let complete = !binary && filled as u64 == file.size;
-                            block.push(complete.then_some(bytes));
+                            block.push((!binary).then_some(bytes));
                         });
                     }
                     if populated > 0
@@ -1263,10 +1271,7 @@ pub(crate) fn build_bigram_index(
             .collect::<Vec<_>>()
     });
 
-    #[cfg(unix)]
-    if base_fd >= 0 {
-        unsafe { libc::close(base_fd) };
-    }
+    drop(base_dir);
 
     let mut index = builder.compress_in_pool(None, pool);
     let skip_index = skip_builder.compress_in_pool(Some(SKIP_INDEX_MIN_DENSITY_PCT), pool);
@@ -1277,6 +1282,7 @@ pub(crate) fn build_bigram_index(
             .map(SignatureBlock::heap_bytes)
             .sum::<usize>();
     index.signatures = signatures;
+    index.incomplete = incomplete.into_inner().into_boxed_slice();
 
     index
 }
@@ -1327,28 +1333,6 @@ pub(crate) fn release_thread_buffers(pool: &rayon::ThreadPool) {
     }
     pool.broadcast(|_| release());
     release();
-}
-
-/// Open the base directory for the `openat` fast path. Returns `-1` on
-/// failure — callers interpret a negative fd as "fall back to absolute
-/// paths".
-#[cfg(unix)]
-fn open_base_dir_fd(base_path: &std::path::Path) -> libc::c_int {
-    use std::os::unix::ffi::OsStrExt;
-    let mut cstr = [0u8; crate::simd_path::PATH_BUF_SIZE];
-    let bytes = base_path.as_os_str().as_bytes();
-    if bytes.len() >= cstr.len() {
-        return -1;
-    }
-    cstr[..bytes.len()].copy_from_slice(bytes);
-    // SAFETY: `cstr` is NUL-terminated by construction (zero-initialised,
-    // and we only filled up to `bytes.len() < cstr.len()`).
-    unsafe {
-        libc::open(
-            cstr.as_ptr() as *const std::os::raw::c_char,
-            libc::O_RDONLY | libc::O_DIRECTORY,
-        )
-    }
 }
 
 #[cfg(test)]

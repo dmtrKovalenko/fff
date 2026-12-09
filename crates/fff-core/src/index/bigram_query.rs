@@ -85,7 +85,9 @@ impl BigramQuery {
     }
 
     pub(crate) fn evaluate(&self, index: &BigramFilter) -> Option<Vec<u64>> {
-        self.evaluate_cow(index).map(Cow::into_owned)
+        let mut candidates = self.evaluate_cow(index)?.into_owned();
+        index.include_incomplete(&mut candidates);
+        Some(candidates)
     }
 
     fn evaluate_cow<'a>(&self, index: &'a BigramFilter) -> Option<Cow<'a, [u64]>> {
