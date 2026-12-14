@@ -395,12 +395,20 @@ fn grep_search_parsed<'a>(
     let finder = NeedleFinder::new(&finder_pattern, case_insensitive);
     let pattern_len = finder_pattern.len() as u32;
 
-    // PlainText (or regex-fallback-to-plain): literal bigram query.
-    // Regex: decompose the pattern HIR into an AND/OR bigram query tree.
-    let bigram_candidates = if regex.is_none() {
-        literal_candidates(bigram_index, bigram_overlay, &[&effective_pattern])
+    let (bigram_candidates, content_probe) = if let Some(re) = &regex {
+        regex_candidates(
+            files,
+            bigram_index,
+            bigram_overlay,
+            re.as_str(),
+            case_insensitive,
+        )
     } else {
-        regex_candidates(bigram_index, bigram_overlay, &effective_pattern)
+        let patterns = [effective_pattern.as_ref()];
+        (
+            literal_candidates(bigram_index, bigram_overlay, &patterns),
+            crate::index::ContentProbe::literals(files, bigram_index, bigram_overlay, &patterns),
+        )
     };
 
     let (mut files_to_search, filtered_file_count) = prefilter_with_filepath_retry(
@@ -436,6 +444,7 @@ fn grep_search_parsed<'a>(
         &mut files_to_search,
         options,
         &GrepContext {
+            content_probe: content_probe.as_ref(),
             total_files,
             filtered_file_count,
             budget,
@@ -562,6 +571,7 @@ pub(super) struct GrepContext<'a, 'b> {
     pub(super) base_path: &'a Path,
     pub(super) arena: crate::simd_path::ArenaPtr,
     pub(super) overflow_arena: crate::simd_path::ArenaPtr,
+    pub(super) content_probe: Option<&'a crate::index::ContentProbe<'a>>,
     pub(super) prefilter: Option<&'a NeedleFinder<'b>>,
     pub(super) abort_signal: &'a AtomicBool,
 }
@@ -653,6 +663,10 @@ where
                     }
                     if *aborted {
                         first_skipped.fetch_min(idx, Ordering::Relaxed);
+                        return None;
+                    }
+
+                    if ctx.content_probe.is_some_and(|probe| probe.rejects(file)) {
                         return None;
                     }
 

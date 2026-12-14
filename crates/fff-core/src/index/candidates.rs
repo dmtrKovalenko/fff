@@ -1,5 +1,6 @@
-use super::{BigramFilter, BigramOverlay, extract_bigrams};
-use super::{fuzzy_to_bigram_query, regex_to_bigram_query};
+use super::{BigramFilter, BigramOverlay, ContentProbe, extract_bigrams};
+use super::{fuzzy_to_bigram_query, hir_to_bigram_query, regex_filter_hir};
+use crate::FileItem;
 
 /// Number of evenly-spaced probe bigrams used by the fuzzy candidate query.
 const FUZZY_PROBE_COUNT: usize = 7;
@@ -65,24 +66,24 @@ pub(crate) fn literal_candidates(
     Some(candidates)
 }
 
-/// Candidate bitset for a regex pattern: the regex HIR is decomposed into an
-/// AND/OR bigram query tree (supports alternation, optional groups, character
-/// classes, and sparse-1 bigrams across single-byte wildcards). Since modified
-/// file contents can't be re-checked against a regex cheaply, all
-/// overlay-modified files are conservatively added.
-pub(crate) fn regex_candidates(
-    index: Option<&BigramFilter>,
-    overlay: Option<&BigramOverlay>,
+pub(crate) fn regex_candidates<'a>(
+    files: &'a [FileItem],
+    index: Option<&'a BigramFilter>,
+    overlay: Option<&'a BigramOverlay>,
     pattern: &str,
-) -> Option<Vec<u64>> {
-    let index = ready_index(index)?;
-
-    let bq = regex_to_bigram_query(pattern);
-    if bq.is_any() {
-        return None;
-    }
-    let candidates = bq.evaluate(index)?;
-    Some(add_all_modified(candidates, overlay))
+    case_insensitive: bool,
+) -> (Option<Vec<u64>>, Option<ContentProbe<'a>>) {
+    let Some(index) = ready_index(index) else {
+        return (None, None);
+    };
+    let Some(hir) = regex_filter_hir(pattern, case_insensitive) else {
+        return (None, None);
+    };
+    let candidates = hir_to_bigram_query(&hir)
+        .evaluate(index)
+        .map(|bits| add_all_modified(bits, overlay));
+    let probe = ContentProbe::regex(files, index, overlay, &hir);
+    (candidates, probe)
 }
 
 /// Candidate bitset for a fuzzy pattern: evenly-spaced probe bigrams with a

@@ -48,6 +48,71 @@ fn invalid_regex_error_survives_empty_literal_prefilter() {
 }
 
 #[test]
+fn content_signatures_preserve_grep_pages_and_watcher_updates() {
+    let root = tempfile::tempdir().unwrap();
+    // The decoy has every consecutive and skip bigram of "abcdef".
+    for (name, text) in [
+        ("a.rs", "ab bc cd de ef a.c b.d c.e d.f"),
+        ("b.rs", "ABCDEF"),
+        ("c.rs", "uvwxyz"),
+    ] {
+        std::fs::write(root.path().join(name), text).unwrap();
+    }
+    let mut picker = FilePicker::new(FilePickerOptions {
+        base_path: root.path().to_string_lossy().into_owned(),
+        watch: false,
+        ..Default::default()
+    })
+    .unwrap();
+    picker.collect_files().unwrap();
+
+    let pages = |picker: &FilePicker| {
+        let mut options = GrepSearchOptions {
+            page_limit: 1,
+            ..Default::default()
+        };
+        let mut hits = Vec::new();
+        loop {
+            let page = picker.multi_grep(&["abcdef", "uvwxyz"], &[], &options);
+            assert_eq!(page.filtered_file_count, 3);
+            for m in page.matches {
+                hits.push((m.line_content, page.next_file_offset));
+            }
+            if page.next_file_offset == 0 {
+                break;
+            }
+            assert!(page.next_file_offset > options.file_offset);
+            options.file_offset = page.next_file_offset;
+        }
+        hits
+    };
+    let expected = pages(&picker);
+    assert_eq!(expected.len(), 2);
+    let index = crate::index::build_bigram_index(
+        picker.get_files(),
+        picker.base_path(),
+        picker.arena_base_ptr(),
+        crate::parallelism::indexing_pool(),
+    );
+    picker.set_bigram_index(index);
+    assert_eq!(pages(&picker), expected);
+
+    for name in ["a.rs", "new.rs"] {
+        let path = picker.base_path().join(name);
+        std::fs::write(&path, "abcdef").unwrap();
+        picker.handle_create_or_modify(&path).unwrap();
+    }
+    let result = picker.grep(&parse_grep_query("abcdef"), &GrepSearchOptions::default());
+    let mut names: Vec<_> = result
+        .files
+        .iter()
+        .map(|f| f.relative_path(&picker))
+        .collect();
+    names.sort();
+    assert_eq!(names, ["a.rs", "b.rs", "new.rs"]);
+}
+
+#[test]
 fn sparse_matches_after_empty_batches_preserve_pagination() {
     let root = tempfile::tempdir().unwrap();
     for index in 0..1536 {
