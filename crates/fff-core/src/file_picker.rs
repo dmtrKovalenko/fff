@@ -42,7 +42,9 @@ use crate::scan::{ScanConfig, ScanJob, ScanSignals};
 use crate::scm::ScmWorkspace;
 use crate::scm::{ScmBackend, ScmStatusWorker};
 use crate::scm::{ScmStatusCache, StatusMap};
-use crate::score::{fuzzy_match_and_score_files, fuzzy_match_byte_offsets_for_page};
+use crate::score::{
+    FuzzyMatchCache, fuzzy_match_and_score_files, fuzzy_match_byte_offsets_for_page,
+};
 use crate::shared::{SharedFilePicker, SharedFrecency};
 use crate::simd_path::ArenaPtr;
 use crate::stable_vec::StableVec;
@@ -772,6 +774,8 @@ pub struct FilePicker {
     enable_fs_root_scanning: bool,
     enable_home_dir_scanning: bool,
     git_recency_config: GitRecencyConfig,
+    // Cleared whenever files are added, restored or replaced.
+    fuzzy_cache: parking_lot::Mutex<Option<FuzzyMatchCache>>,
     trace_span: tracing::Span,
     trace_id: String,
 }
@@ -926,6 +930,7 @@ impl FilePicker {
 
     pub fn get_file_mut(&mut self, index: usize) -> Option<(ArenaPtr, &mut FileItem)> {
         self.sync_data.detached_files = Default::default();
+        *self.fuzzy_cache.get_mut() = None;
         self.sync_data.get_file_mut(index)
     }
 
@@ -1171,6 +1176,7 @@ impl FilePicker {
             enable_fs_root_scanning: options.enable_fs_root_scanning,
             enable_home_dir_scanning: options.enable_home_dir_scanning,
             git_recency_config: options.git_recency,
+            fuzzy_cache: parking_lot::Mutex::new(None),
             trace_span,
             trace_id,
         })
@@ -1422,13 +1428,16 @@ impl FilePicker {
         let arenas = self.sync_data.layer_arenas();
         let overlay_ranges = self.sync_data.layers.file_ranges(files.len());
 
+        let mut cache = self.fuzzy_cache.lock().take();
         let (items, scores, total_matched) = fuzzy_match_and_score_files(
             files,
             &context,
             self.sync_data.base_count,
             arenas,
             &overlay_ranges,
+            &mut cache,
         );
+        *self.fuzzy_cache.lock() = cache;
         let match_byte_offsets =
             fuzzy_match_byte_offsets_for_page(query, &items, max_typos, arenas);
 
@@ -1813,6 +1822,7 @@ impl FilePicker {
         let mut previous = std::mem::replace(&mut self.sync_data, sync);
         self.sync_data.adopt_overlays(&mut previous);
         self.replay_restore_changes(restore_changes);
+        *self.fuzzy_cache.get_mut() = None;
         previous
     }
 
@@ -2099,6 +2109,8 @@ impl FilePicker {
     ) -> Option<&FileItem> {
         let dir_rel = &rel_path[..file_item.path.filename_offset as usize];
         let parent_dir = self.sync_data.find_or_add_dir(dir_rel)?;
+
+        *self.fuzzy_cache.get_mut() = None;
 
         let chunked = self
             .sync_data
