@@ -765,7 +765,7 @@ checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
 name = "fff-c"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "fff-query-parser",
  "fff-search",
@@ -775,7 +775,7 @@ dependencies = [
 
 [[package]]
 name = "fff-grep"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "bstr",
  "memchr",
@@ -783,7 +783,7 @@ dependencies = [
 
 [[package]]
 name = "fff-mcp"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "clap",
  "fff-query-parser",
@@ -805,7 +805,7 @@ dependencies = [
 
 [[package]]
 name = "fff-nvim"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "ahash",
  "chrono",
@@ -826,7 +826,7 @@ dependencies = [
 
 [[package]]
 name = "fff-python"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "fff-query-parser",
  "fff-search",
@@ -836,7 +836,7 @@ dependencies = [
 
 [[package]]
 name = "fff-query-parser"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "criterion",
  "zlob",
@@ -844,7 +844,7 @@ dependencies = [
 
 [[package]]
 name = "fff-search"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "ahash",
  "aho-corasick",

@@ -1,6 +1,6 @@
 [package]
 name = "fff-nvim"
-version = "0.12.0"
+version = "0.12.1"
 edition = "2024"
 
 [lints]
@@ -26,11 +26,11 @@ ahash = { workspace = true }
 tracing = { workspace = true }
 
 # Local crates
-fff = { package = "fff-search", path = "../fff-core", version = "0.12.0", default-features = false, features = [
+fff = { package = "fff-search", path = "../fff-core", version = "0.12.1", default-features = false, features = [
 	"mimalloc-collect",
 	"definitions",
 ] }
-fff-query-parser = { path = "../fff-query-parser", version = "0.12.0", default-features = false }
+fff-query-parser = { path = "../fff-query-parser", version = "0.12.1", default-features = false }
 chrono.workspace = true
 ctrlc.workspace = true
 git2 = { workspace = true, optional = true }
