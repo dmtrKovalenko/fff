@@ -1,19 +1,50 @@
+use rkyv::{
+    Archive, Serialize,
+    rancor::Error as ArchiveError,
+    ser::{Positional, writer::IoWriter},
+    with::InlineAsBox,
+};
 use std::io::{self, Write};
-use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
 use crate::constants::PATH_BUF_SIZE;
 use crate::error::Error;
 use crate::file_picker::is_indexable;
-use crate::simd_path::{ChunkedPathStore, ChunkedString, SIMD_CHUNK_BYTES, SimdChunk};
+use crate::simd_path::{ChunkedPathStore, ChunkedString, SimdChunk};
 use crate::types::{DirItem, FileItem};
 
-const MAGIC: &[u8; 8] = b"FFFLAYER";
-const FORMAT_VERSION: u32 = 1;
-const HEADER_BYTES: usize = 32;
-const MIN_DIR_RECORD: usize = 8;
-const MIN_FILE_RECORD: usize = 29;
+const FORMAT: [u8; 8] = *b"FFFRKYV2";
+
+#[derive(Archive, Serialize)]
+struct DiskSnapshot<'a> {
+    format: [u8; 8],
+    layout: u8,
+    #[rkyv(with = InlineAsBox)]
+    chunks: &'a [SimdChunk],
+    #[rkyv(with = InlineAsBox)]
+    indices: &'a [u32],
+    #[rkyv(with = InlineAsBox)]
+    label: &'a str,
+    dirs: Vec<DiskPath>,
+    files: Vec<DiskFile>,
+}
+
+#[derive(Archive, Serialize)]
+struct DiskPath {
+    index: u32,
+    len: u16,
+    last_segment: u16,
+}
+
+#[derive(Archive, Serialize)]
+struct DiskFile {
+    size: u64,
+    modified: u64,
+    parent: u32,
+    path: DiskPath,
+    binary: bool,
+}
 
 /// How the files of a snapshot are ordered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -171,102 +202,60 @@ impl LayerSnapshot {
         }
         // SAFETY: the caller keeps this file immutable for the lifetime of the mapping.
         let map = Arc::new(unsafe { memmap2::Mmap::map(&file) }.map_err(io_err)?);
-        Self::decode(&map, |chunks, words| ChunkedPathStore::Mapped {
-            map: Arc::clone(&map),
-            chunks,
-            words,
-        })
+        Self::decode(&map, Some(Arc::clone(&map)))
     }
 
-    // Little-endian: 32 B header, label padded to 16 B, raw chunk arena, raw
-    // chunk index table, then dir and file records (see `write_chunked`).
-    pub fn write_to<W: Write>(&self, mut w: W) -> io::Result<u64> {
-        let label = self.label.as_deref().unwrap_or("").as_bytes();
+    pub fn write_to<W: Write>(&self, w: W) -> io::Result<u64> {
+        let label = self.label.as_deref().unwrap_or_default();
+        if label.len() > u16::MAX as usize {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "snapshot label too long",
+            ));
+        }
         let packed = self.compact_paths_for_write()?;
         let store = packed.as_ref().unwrap_or(&self.store);
-        let mut next_offset = packed.as_ref().map(|_| 0u32);
-        let chunks = store.chunks();
-        let indices = store.indices();
-
-        let overflow = |_| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "snapshot exceeds format limits",
-            )
-        };
-        let mut header = [0u8; HEADER_BYTES];
-        header[..8].copy_from_slice(MAGIC);
-        header[8..12].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
-        header[12] = self.layout as u8;
-        header[14..16]
-            .copy_from_slice(&u16::try_from(label.len()).map_err(overflow)?.to_le_bytes());
-        header[16..20].copy_from_slice(
-            &u32::try_from(self.files.len())
-                .map_err(overflow)?
-                .to_le_bytes(),
-        );
-        header[20..24].copy_from_slice(
-            &u32::try_from(self.dirs.len())
-                .map_err(overflow)?
-                .to_le_bytes(),
-        );
-        header[24..28]
-            .copy_from_slice(&u32::try_from(chunks.len()).map_err(overflow)?.to_le_bytes());
-        header[28..32].copy_from_slice(
-            &u32::try_from(indices.len())
-                .map_err(overflow)?
-                .to_le_bytes(),
-        );
-        w.write_all(&header)?;
-        w.write_all(label)?;
-
-        let pad = label.len().next_multiple_of(SIMD_CHUNK_BYTES) - label.len();
-        w.write_all(&[0u8; SIMD_CHUNK_BYTES][..pad])?;
-        let mut written = (HEADER_BYTES + label.len() + pad) as u64;
-
-        // SAFETY: SimdChunk is repr(C, align(16)) over [u8; 16] with no padding.
-        let arena_bytes = unsafe {
-            std::slice::from_raw_parts(
-                chunks.as_ptr() as *const u8,
-                chunks.len() * SIMD_CHUNK_BYTES,
-            )
-        };
-        w.write_all(arena_bytes)?;
-        written += arena_bytes.len() as u64;
-
-        // Encode the table in batches to keep write_to efficient for unbuffered writers.
-        let mut words = [[0u8; 4]; 1024];
-        for batch in indices.chunks(words.len()) {
-            for (slot, index) in words.iter_mut().zip(batch) {
-                *slot = index.to_le_bytes();
+        let mut next = 0;
+        let mut path = |p: &ChunkedString, last_segment| {
+            let index = if packed.is_some() {
+                let start = next;
+                next += p.chunk_count() as u32;
+                start
+            } else {
+                p.index_offset()
+            };
+            DiskPath {
+                index,
+                len: p.byte_len,
+                last_segment,
             }
-            let bytes = words[..batch.len()].as_flattened();
-            w.write_all(bytes)?;
-            written += bytes.len() as u64;
-        }
-
-        let mut buf = Vec::with_capacity(64);
-        for dir in &self.dirs {
-            buf.clear();
-            buf.extend_from_slice(&dir.last_segment_offset().to_le_bytes());
-            write_chunked(&mut buf, &dir.path, &mut next_offset);
-            w.write_all(&buf)?;
-            written += buf.len() as u64;
-        }
-
-        for file in &self.files {
-            buf.clear();
-            buf.extend_from_slice(&file.size.to_le_bytes());
-            buf.extend_from_slice(&file.modified.to_le_bytes());
-            buf.push(file.is_binary() as u8);
-            buf.extend_from_slice(&file.path.filename_offset.to_le_bytes());
-            buf.extend_from_slice(&file.parent_dir_index.to_le_bytes());
-            write_chunked(&mut buf, &file.path, &mut next_offset);
-            w.write_all(&buf)?;
-            written += buf.len() as u64;
-        }
-
-        Ok(written)
+        };
+        let snapshot = DiskSnapshot {
+            format: FORMAT,
+            layout: self.layout as u8,
+            chunks: store.chunks(),
+            indices: store.indices(),
+            label,
+            dirs: self
+                .dirs
+                .iter()
+                .map(|d| path(&d.path, d.last_segment_offset()))
+                .collect(),
+            files: self
+                .files
+                .iter()
+                .map(|f| DiskFile {
+                    size: f.size,
+                    modified: f.modified,
+                    parent: f.parent_dir_index,
+                    path: path(&f.path, f.path.filename_offset),
+                    binary: f.is_binary(),
+                })
+                .collect(),
+        };
+        let out = rkyv::api::high::to_bytes_in::<_, ArchiveError>(&snapshot, IoWriter::new(w))
+            .map_err(io::Error::other)?;
+        Ok(out.pos() as u64)
     }
 
     fn compact_paths_for_write(&self) -> io::Result<Option<ChunkedPathStore>> {
@@ -310,83 +299,62 @@ impl LayerSnapshot {
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
-        Self::decode(bytes, |chunks, words| {
-            let (chunks, _) = bytes[chunks].as_chunks::<SIMD_CHUNK_BYTES>();
-            let (words, _) = bytes[words].as_chunks::<4>();
-            ChunkedPathStore::from_parts(
-                chunks.iter().copied().map(SimdChunk).collect(),
-                words.iter().copied().map(u32::from_le_bytes).collect(),
-            )
-        })
+        if bytes.as_ptr().align_offset(16) == 0 {
+            return Self::decode(bytes, None);
+        }
+        let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(bytes.len());
+        aligned.extend_from_slice(bytes);
+        Self::decode(&aligned, None)
     }
 
-    fn decode(
-        bytes: &[u8],
-        make_store: impl FnOnce(Range<usize>, Range<usize>) -> ChunkedPathStore,
-    ) -> Result<Self, Error> {
-        let mut cur = Cursor { bytes, pos: 0 };
-        if cur.take(8)? != MAGIC {
-            return Err(Error::LayerFormat("bad magic"));
+    fn decode(bytes: &[u8], map: Option<Arc<memmap2::Mmap>>) -> Result<Self, Error> {
+        let data = rkyv::access::<ArchivedDiskSnapshot, ArchiveError>(bytes)
+            .map_err(|_| Error::LayerFormat("invalid or obsolete snapshot, rebuild the index"))?;
+        if data.format != FORMAT || data.label.len() > u16::MAX as usize {
+            return Err(Error::LayerFormat("invalid snapshot header"));
         }
-
-        let version = cur.u32()?;
-        if version != FORMAT_VERSION {
-            return Err(Error::LayerFormat("unsupported version"));
-        }
-
-        let layout = match cur.u8()? {
+        let layout = match data.layout {
             0 => SnapshotLayout::BasePartitioned,
             1 => SnapshotLayout::Sorted,
             2 => SnapshotLayout::Unsorted,
             _ => return Err(Error::LayerFormat("bad layout")),
         };
-        if cur.u8()? != 0 {
-            return Err(Error::LayerFormat("unsupported header flags"));
-        }
-        let label_len = cur.u16()? as usize;
-        let file_count = cur.u32()? as usize;
-        let dir_count = cur.u32()? as usize;
-        let chunk_count = cur.u32()? as usize;
-        let index_count = cur.u32()? as usize;
-
-        let label = std::str::from_utf8(cur.take(label_len)?)
-            .map_err(|_| Error::LayerFormat("label is not utf-8"))?;
-        let label = (!label.is_empty()).then(|| Box::from(label));
-        cur.take(label_len.next_multiple_of(SIMD_CHUNK_BYTES) - label_len)?;
-
-        let byte_count = |count: usize, width: usize| {
-            count
-                .checked_mul(width)
-                .ok_or(Error::LayerFormat("section too large"))
+        let label = (!data.label.is_empty()).then(|| Box::from(data.label.get()));
+        let store = if let Some(map) = map {
+            let range = |ptr: *const u8, len| {
+                let start = ptr as usize - bytes.as_ptr() as usize;
+                start..start + len
+            };
+            ChunkedPathStore::Mapped {
+                map,
+                chunks: range(data.chunks.as_ptr().cast(), size_of_val(data.chunks.get())),
+                words: range(
+                    data.indices.as_ptr().cast(),
+                    size_of_val(data.indices.get()),
+                ),
+            }
+        } else {
+            ChunkedPathStore::from_parts(
+                data.chunks.iter().map(|c| SimdChunk(c.0)).collect(),
+                data.indices.iter().map(|i| i.to_native()).collect(),
+            )
         };
-        let chunks = cur.pos;
-        cur.take(byte_count(chunk_count, SIMD_CHUNK_BYTES)?)?;
-        let words = cur.pos;
-        cur.take(byte_count(index_count, 4)?)?;
-        if cur
-            .remaining()
-            .checked_sub(byte_count(dir_count, MIN_DIR_RECORD)?)
-            != Some(byte_count(file_count, MIN_FILE_RECORD)?)
-        {
-            return Err(Error::LayerFormat("inconsistent record counts"));
-        }
-        let store = make_store(chunks..words, words..cur.pos);
         let indices = store.indices();
         let chunks = store.chunks();
         let arena = store.as_arena_ptr();
-        if indices.iter().any(|&idx| idx as usize >= chunk_count) {
+        if indices.iter().any(|&idx| idx as usize >= chunks.len()) {
             return Err(Error::LayerFormat("chunk index out of range"));
         }
 
         let mut dirs: Vec<DirItem> = Vec::new();
-        dirs.try_reserve_exact(dir_count)
+        dirs.try_reserve_exact(data.dirs.len())
             .map_err(|_| Error::LayerFormat("directory table too large"))?;
         // Rotate the buffers so comparisons can reuse the preceding record's bytes.
         let (mut path_buf, mut previous_buf) =
             (&mut [0u8; PATH_BUF_SIZE], &mut [0u8; PATH_BUF_SIZE]);
-        for _ in 0..dir_count {
-            let last_segment = cur.u16()?;
-            let (mut path, text) = read_chunked(&mut cur, chunks, indices, path_buf)?;
+        for dir in data.dirs.iter() {
+            let last_segment = dir.last_segment.to_native();
+            let (mut path, text) = read_chunked(dir, chunks, indices, path_buf)?;
             if !(text.is_empty() || text.strip_suffix('/').is_some_and(is_relative_file_path))
                 || last_segment != last_segment_offset(text)
             {
@@ -407,22 +375,18 @@ impl LayerSnapshot {
         let mut partitioned = true;
         let mut files: Vec<FileItem> = Vec::new();
         files
-            .try_reserve_exact(file_count)
+            .try_reserve_exact(data.files.len())
             .map_err(|_| Error::LayerFormat("file table too large"))?;
-        for _ in 0..file_count {
-            let size = cur.u64()?;
-            let modified = cur.u64()?;
-            let binary = match cur.u8()? {
-                0 => false,
-                1 => true,
-                _ => return Err(Error::LayerFormat("invalid binary flag")),
-            };
-            let offset = cur.u16()?;
-            let parent_dir_index = cur.u32()?;
+        for record in data.files.iter() {
+            let size = record.size.to_native();
+            let modified = record.modified.to_native();
+            let binary = record.binary;
+            let offset = record.path.last_segment.to_native();
+            let parent_dir_index = record.parent.to_native();
             let parent = dirs
                 .get(parent_dir_index as usize)
                 .ok_or(Error::LayerFormat("parent dir out of range"))?;
-            let (mut path, text) = read_chunked(&mut cur, chunks, indices, path_buf)?;
+            let (mut path, text) = read_chunked(&record.path, chunks, indices, path_buf)?;
             let (prefix, name) = text
                 .split_at_checked(offset as usize)
                 .ok_or(Error::LayerFormat("invalid filename offset"))?;
@@ -485,74 +449,15 @@ impl LayerSnapshot {
     }
 }
 
-struct Cursor<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> Cursor<'a> {
-    fn remaining(&self) -> usize {
-        self.bytes.len().saturating_sub(self.pos)
-    }
-
-    fn take(&mut self, n: usize) -> Result<&'a [u8], Error> {
-        let end = self
-            .pos
-            .checked_add(n)
-            .filter(|&end| end <= self.bytes.len())
-            .ok_or(Error::LayerFormat("truncated"))?;
-        let out = &self.bytes[self.pos..end];
-        self.pos = end;
-        Ok(out)
-    }
-
-    fn u8(&mut self) -> Result<u8, Error> {
-        Ok(self.take(1)?[0])
-    }
-
-    fn u16(&mut self) -> Result<u16, Error> {
-        Ok(u16::from_le_bytes(
-            self.take(2)?.try_into().expect("2 bytes"),
-        ))
-    }
-
-    fn u32(&mut self) -> Result<u32, Error> {
-        Ok(u32::from_le_bytes(
-            self.take(4)?.try_into().expect("4 bytes"),
-        ))
-    }
-
-    fn u64(&mut self) -> Result<u64, Error> {
-        Ok(u64::from_le_bytes(
-            self.take(8)?.try_into().expect("8 bytes"),
-        ))
-    }
-}
-
-// Path record: index_offset u32 into the store's chunk index table, byte_len u16.
-fn write_chunked(buf: &mut Vec<u8>, path: &ChunkedString, next: &mut Option<u32>) {
-    let offset = if let Some(pos) = next {
-        let start = *pos;
-        *pos += path.chunk_count() as u32;
-        start
-    } else {
-        path.index_offset()
-    };
-    buf.extend_from_slice(&offset.to_le_bytes());
-    buf.extend_from_slice(&path.byte_len.to_le_bytes());
-}
-
 // Only checked UTF-8 may enter the path store exposed to search. Normal path
 // readers assume that invariant, so they cannot be used on unvalidated bytes.
 fn read_chunked<'a>(
-    cur: &mut Cursor<'_>,
+    record: &ArchivedDiskPath,
     chunks: &[SimdChunk],
     indices: &[u32],
     buf: &'a mut [u8; PATH_BUF_SIZE],
 ) -> Result<(ChunkedString, &'a str), Error> {
-    let index_offset = cur.u32()?;
-    let byte_len = cur.u16()?;
-    let path = ChunkedString::new(index_offset, byte_len, 0);
+    let path = ChunkedString::new(record.index.to_native(), record.len.to_native(), 0);
     let text = path
         .checked_str(chunks, indices, &mut buf[..PATH_BUF_SIZE - 1])
         .ok_or(Error::LayerFormat("invalid path record or UTF-8"))?;
@@ -722,35 +627,24 @@ pub(crate) mod tests {
         assert!(LayerSnapshot::from_bytes(&bytes[..bytes.len() - 3]).is_err());
         assert!(LayerSnapshot::from_bytes(b"nope").is_err());
 
-        let mut bad = bytes.clone();
-        bad[8] = 99;
-        assert!(LayerSnapshot::from_bytes(&bad).is_err());
+        let data = archived(&bytes);
+        for field in [
+            offset(&bytes, &data.format),
+            offset(&bytes, &data.files),
+            offset(&bytes, &data.layout),
+            offset(&bytes, &data.files[0].binary),
+            offset(&bytes, &data.indices[0]),
+            offset(&bytes, &data.files[0].path.index),
+            offset(&bytes, &data.chunks[0]),
+        ] {
+            let mut bad = bytes.clone();
+            bad[field..field + 4].fill(0xff);
+            assert!(LayerSnapshot::from_bytes(&bad).is_err());
+        }
 
-        // Point the first chunk index past the arena.
-        let arena_start = HEADER_BYTES + "test".len().next_multiple_of(SIMD_CHUNK_BYTES);
-        let indices_start = arena_start + snap.store.chunks().len() * SIMD_CHUNK_BYTES;
-        let mut bad = bytes.clone();
-        bad[indices_start..indices_start + 4].copy_from_slice(&u32::MAX.to_le_bytes());
-        assert!(LayerSnapshot::from_bytes(&bad).is_err());
-
-        // Point a path's index run past the index table.
-        let mut bad = bytes.clone();
-        let offset_pos = bytes.len() - 6;
-        bad[offset_pos..offset_pos + 4].copy_from_slice(&u32::MAX.to_le_bytes());
-        assert!(LayerSnapshot::from_bytes(&bad).is_err());
-
-        // Huge counts in the header must not allocate before failing.
-        let mut bad = bytes.clone();
-        bad[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
-        assert!(LayerSnapshot::from_bytes(&bad).is_err());
-        let mut bad = bytes.clone();
-        bad[24..28].copy_from_slice(&u32::MAX.to_le_bytes());
-        assert!(LayerSnapshot::from_bytes(&bad).is_err());
-
-        // Arena bytes that are not UTF-8.
-        let mut bad = bytes.clone();
-        bad[arena_start] = 0xff;
-        assert!(LayerSnapshot::from_bytes(&bad).is_err());
+        let mut unaligned = vec![0];
+        unaligned.extend_from_slice(&bytes);
+        assert!(LayerSnapshot::from_bytes(&unaligned[1..]).is_ok());
     }
 
     #[test]
@@ -758,38 +652,37 @@ pub(crate) mod tests {
         let snap = snapshot(&["root", "ab/file"]);
         let mut bytes = Vec::new();
         snap.write_to(&mut bytes).unwrap();
-        let files_start = bytes.len() - 2 * MIN_FILE_RECORD;
-        let dirs_start = files_start - 2 * MIN_DIR_RECORD;
-
+        let data = archived(&bytes);
+        let parent = offset(&bytes, &data.files[1].parent);
         let mut bad = bytes.clone();
-        bad[files_start + MIN_FILE_RECORD + 19..files_start + MIN_FILE_RECORD + 23]
-            .copy_from_slice(&0u32.to_le_bytes());
+        bad[parent..parent + 4].fill(0);
         assert!(LayerSnapshot::from_bytes(&bad).is_err());
 
         let mut bad = bytes.clone();
-        bad[dirs_start..files_start].rotate_left(MIN_DIR_RECORD);
+        bad[offset(&bytes, &data.dirs[1].last_segment)] = 1;
         assert!(LayerSnapshot::from_bytes(&bad).is_err());
 
-        let arena_start = HEADER_BYTES + SIMD_CHUNK_BYTES;
-        let arena_end = arena_start + snap.store.chunks().len() * SIMD_CHUNK_BYTES;
         let mut bad_prefixes = vec![b"../", b"/x/", b"x//"];
         if cfg!(windows) {
             bad_prefixes.extend([b"C:/", b"x\\/"]);
         }
         for bad_prefix in bad_prefixes {
             let mut bad = bytes.clone();
-            let (chunks, _) = bad[arena_start..arena_end].as_chunks_mut::<SIMD_CHUNK_BYTES>();
-            for chunk in chunks {
-                if chunk.starts_with(b"ab/") {
-                    chunk[..3].copy_from_slice(bad_prefix);
-                }
+            for chunk in data.chunks.iter().filter(|c| c.0.starts_with(b"ab/")) {
+                let start = offset(&bytes, chunk);
+                bad[start..start + 3].copy_from_slice(bad_prefix);
             }
             assert!(LayerSnapshot::from_bytes(&bad).is_err(), "{bad_prefix:?}");
         }
 
-        let mut bad = bytes.clone();
-        bad[dirs_start + MIN_DIR_RECORD] = 1;
-        assert!(LayerSnapshot::from_bytes(&bad).is_err());
+        let mut unordered = snap;
+        unordered.dirs.swap(0, 1);
+        let mut bad = Vec::new();
+        unordered.write_to(&mut bad).unwrap();
+        assert!(matches!(
+            LayerSnapshot::from_bytes(&bad),
+            Err(Error::LayerFormat("directory table out of order"))
+        ));
 
         let mut bad = bytes;
         bad.push(0);
@@ -801,28 +694,26 @@ pub(crate) mod tests {
         // A changed size can move the first file out of the indexable partition.
         let mut snap = snapshot(&["a", "b", "c"]);
         snap.files[0].size = 0;
+        snap.layout = SnapshotLayout::BasePartitioned;
         let mut bytes = Vec::new();
         snap.write_to(&mut bytes).unwrap();
-        bytes[12] = SnapshotLayout::BasePartitioned as u8;
         assert_eq!(
             LayerSnapshot::from_bytes(&bytes).unwrap().layout(),
             SnapshotLayout::Unsorted
         );
 
-        let records = bytes.len() - 3 * MIN_FILE_RECORD;
-        bytes[12] = SnapshotLayout::Sorted as u8;
-        bytes[records..].rotate_right(MIN_FILE_RECORD);
+        snap.layout = SnapshotLayout::Sorted;
+        snap.files.rotate_right(1);
+        bytes.clear();
+        snap.write_to(&mut bytes).unwrap();
         assert_eq!(
             LayerSnapshot::from_bytes(&bytes).unwrap().layout(),
             SnapshotLayout::Unsorted
         );
 
-        // Copy the first path record over the nonadjacent final one.
-        let end = bytes.len();
-        bytes.copy_within(
-            records + MIN_FILE_RECORD - 6..records + MIN_FILE_RECORD,
-            end - 6,
-        );
+        snap.files[2].path = snap.files[0].path.clone();
+        bytes.clear();
+        snap.write_to(&mut bytes).unwrap();
         assert!(LayerSnapshot::from_bytes(&bytes).is_err());
     }
 
@@ -839,7 +730,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn label_length_must_fit_the_header() {
+    fn oversized_label_is_rejected_before_writing() {
         let mut snap = snapshot(&[]);
         snap.label = Some("a".repeat(u16::MAX as usize + 1).into());
         let mut bytes = Vec::new();
@@ -853,14 +744,7 @@ pub(crate) mod tests {
         let mut bytes = Vec::new();
         snap.write_to(&mut bytes).unwrap();
 
-        // The file record ends the buffer; its filename_offset sits right
-        // after size + modified + binary.
-        let record_len = 8 + 8 + 1 + 2 + 4 + 4 + 2;
-        let offset_pos = bytes.len() - record_len + 17;
-        assert_eq!(
-            u16::from_le_bytes([bytes[offset_pos], bytes[offset_pos + 1]]),
-            3
-        );
+        let offset_pos = offset(&bytes, &archived(&bytes).files[0].path.last_segment);
         bytes[offset_pos] = 1;
         assert!(LayerSnapshot::from_bytes(&bytes).is_err());
     }
@@ -959,8 +843,7 @@ pub(crate) mod tests {
         let file = dir.path().join("broken.fff");
         let mut bytes = Vec::new();
         snapshot(&["é.rs"]).write_to(&mut bytes).unwrap();
-        let chunks = u32::from_le_bytes(bytes[24..28].try_into().unwrap()) as usize;
-        let words = HEADER_BYTES + SIMD_CHUNK_BYTES + chunks * SIMD_CHUNK_BYTES;
+        let words = offset(&bytes, &archived(&bytes).indices[0]);
         bytes[words..words + 4].copy_from_slice(&u32::MAX.to_le_bytes());
         std::fs::write(&file, bytes).unwrap();
         // SAFETY: the test owns the file and leaves it unchanged.
@@ -981,5 +864,13 @@ pub(crate) mod tests {
         let back = LayerSnapshot::load(&path).unwrap();
         assert_eq!(back.relative_paths().collect::<Vec<_>>(), ["x/y/z.rs"]);
         assert!(LayerSnapshot::load(dir.path().join("missing")).is_err());
+    }
+
+    fn archived(bytes: &[u8]) -> &ArchivedDiskSnapshot<'_> {
+        rkyv::access::<ArchivedDiskSnapshot, ArchiveError>(bytes).unwrap()
+    }
+
+    fn offset<T>(bytes: &[u8], field: &T) -> usize {
+        std::ptr::from_ref(field) as usize - bytes.as_ptr() as usize
     }
 }

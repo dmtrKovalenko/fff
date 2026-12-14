@@ -51,7 +51,8 @@ impl std::fmt::Debug for ArenaPtr {
 }
 
 #[repr(C, align(16))]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, rkyv::Archive, rkyv::Serialize)]
+#[rkyv(attr(repr(align(16))))]
 pub(crate) struct SimdChunk(pub(crate) [u8; SIMD_CHUNK_BYTES]);
 
 impl Default for SimdChunk {
@@ -379,7 +380,7 @@ impl ChunkedPathStore {
     pub fn chunks(&self) -> &[SimdChunk] {
         match self {
             Self::Owned { arena, .. } => arena,
-            // SAFETY: SimdChunk accepts all bit patterns. The snapshot header aligns this section to 16.
+            // SAFETY: SimdChunk accepts all bit patterns. rkyv validates 16-byte alignment.
             Self::Mapped { map, chunks, .. } => unsafe {
                 map[chunks.clone()].align_to::<SimdChunk>().1
             },
@@ -389,7 +390,7 @@ impl ChunkedPathStore {
     pub fn indices(&self) -> &[u32] {
         match self {
             Self::Owned { indices, .. } => indices,
-            // SAFETY: all u32 bit patterns are valid. The index section follows whole aligned chunks.
+            // SAFETY: all u32 bit patterns are valid. rkyv validates index alignment.
             Self::Mapped { map, words, .. } => unsafe { map[words.clone()].align_to::<u32>().1 },
         }
     }

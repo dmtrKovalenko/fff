@@ -72,6 +72,7 @@ zlob = ["dep:zlob", "dep:globset", "fff-query-parser/zlob"]
 sharded-slab = "0.1.7"
 tempfile = "3.8"
 memmap2 = { workspace = true }
+rkyv = { version = "0.8.18", features = ["little_endian", "pointer_width_64"] }
 ahash = { workspace = true }
 rayon = { workspace = true }
 smallvec = { workspace = true }
