@@ -803,6 +803,36 @@ impl FilePicker {
         !self.sync_data.shadowed_base_files.is_empty()
     }
 
+    /// Opens a searchable snapshot without a directory walk, watcher, or background content index.
+    pub fn new_from_snapshot(
+        shared: crate::SharedFilePicker,
+        frecency: &crate::SharedFrecency,
+        options: super::FilePickerOptions,
+        snapshot: LayerSnapshot,
+    ) -> Result<(), Error> {
+        let mut picker = Self::with_scm_pause(
+            super::FilePickerOptions {
+                watch: false,
+                enable_mmap_cache: false,
+                enable_content_indexing: false,
+                ..options
+            },
+            Default::default(),
+            shared.git_status_pause_flag(),
+        )?;
+        if !picker.base_path().is_dir() {
+            return Err(Error::InvalidPath(picker.base_path().to_owned()));
+        }
+        let file_count = snapshot.file_count();
+        picker.import_base(snapshot, frecency.read()?.as_ref())?;
+        picker
+            .scanned_files_count
+            .store(file_count, Ordering::Relaxed);
+        shared.rebase_watches(picker.base_path());
+        *shared.write()? = Some(picker);
+        Ok(())
+    }
+
     /// Replaces the base scan with `snapshot`, keeping explicit overlay layers.
     /// Frecency is applied when a tracker is given; git status stays unset
     /// until the next status refresh. A snapshot contains root-relative names
