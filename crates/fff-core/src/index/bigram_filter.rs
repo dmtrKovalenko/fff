@@ -1,4 +1,3 @@
-use super::content_signature::SignatureBlock;
 use crate::constants::MAX_INDEXABLE_FILE_SIZE;
 use ahash::AHashMap;
 use rayon::iter::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator};
@@ -593,8 +592,6 @@ impl BigramIndexBuilder {
             file_count,
             populated,
             skip_index: None,
-            signatures: Vec::new(),
-            signature_bytes: 0,
             incomplete: Box::default(),
         }
     }
@@ -687,8 +684,6 @@ pub struct BigramFilter {
     /// consecutive bigram candidates during query to dramatically reduce
     /// false positives.
     skip_index: Option<Box<BigramFilter>>,
-    pub(super) signatures: Vec<SignatureBlock>,
-    signature_bytes: usize,
     pub(crate) incomplete: Box<[(usize, u64)]>,
 }
 
@@ -873,7 +868,6 @@ impl BigramFilter {
             + dense_bytes
             + self.sparse_bytes()
             + skip_bytes
-            + self.signature_bytes
             + std::mem::size_of_val(self.incomplete.as_ref())
     }
 
@@ -948,8 +942,6 @@ impl BigramFilter {
             file_count,
             populated,
             skip_index: None,
-            signatures: Vec::new(),
-            signature_bytes: 0,
             incomplete: Box::default(),
         }
     }
@@ -1204,12 +1196,11 @@ pub(crate) fn build_bigram_index(
     let incomplete = parking_lot::Mutex::new(Vec::new());
 
     // Use thread-local buffers because the watcher can invalidate cached mappings.
-    let signatures = pool.install(|| {
+    pool.install(|| {
         files
             .par_chunks(BIGRAM_CHUNK_FILES)
             .enumerate()
-            .map(|(chunk_idx, chunk)| {
-                let mut block = SignatureBlock::new(chunk.len());
+            .for_each(|(chunk_idx, chunk)| {
                 let base_idx = chunk_idx * BIGRAM_CHUNK_FILES;
                 CHUNK_BUF.with_borrow_mut(|buffers| {
                     let [consec, skip] = buffers;
@@ -1227,7 +1218,6 @@ pub(crate) fn build_bigram_index(
                     let mut populated = 0;
                     for (offset, file) in chunk.iter().enumerate() {
                         if file.is_binary() || file.size == 0 {
-                            block.push(None);
                             continue;
                         }
 
@@ -1257,7 +1247,6 @@ pub(crate) fn build_bigram_index(
                                 Ok(bytes) => bytes,
                                 Err(size) => {
                                     incomplete.lock().push((base_idx + offset, size));
-                                    block.push(None);
                                     return;
                                 }
                             };
@@ -1268,7 +1257,6 @@ pub(crate) fn build_bigram_index(
                             {
                                 populated += 1;
                             }
-                            block.push((!binary).then_some(bytes));
                         });
                     }
                     if populated > 0
@@ -1283,9 +1271,7 @@ pub(crate) fn build_bigram_index(
                             .fetch_add(populated, Ordering::Relaxed);
                     }
                 });
-                block.finish()
-            })
-            .collect::<Vec<_>>()
+            });
     });
 
     drop(base_dir);
@@ -1293,12 +1279,6 @@ pub(crate) fn build_bigram_index(
     let mut index = builder.compress_in_pool(None, pool);
     let skip_index = skip_builder.compress_in_pool(Some(SKIP_INDEX_MIN_DENSITY_PCT), pool);
     index.set_skip_index(skip_index);
-    index.signature_bytes = std::mem::size_of_val(signatures.as_slice())
-        + signatures
-            .iter()
-            .map(SignatureBlock::heap_bytes)
-            .sum::<usize>();
-    index.signatures = signatures;
     index.incomplete = incomplete.into_inner().into_boxed_slice();
 
     index

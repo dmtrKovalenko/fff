@@ -30,9 +30,7 @@ concurrency:
 jobs:
   test:
     name: Python bindings (${{ matrix.os }})
-    runs-on: ${{ matrix.os == 'macos-latest' && 'groundbox-macos' || matrix.os == 'ubuntu-latest' && 'groundbox-4vcpu' || matrix.os }}
-    env:
-      SCCACHE_GHA_ENABLED: ${{ matrix.os == 'macos-latest' && 'false' || 'true' }}
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
