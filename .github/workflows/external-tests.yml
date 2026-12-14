@@ -30,12 +30,12 @@ concurrency:
 jobs:
   lua-tests:
     name: e2e (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.os == 'macos-latest' && 'groundbox-macos' || matrix.os == 'ubuntu-latest' && 'groundbox-4vcpu' || matrix.os }}
     # e2e tests could be flaky on CI so we do not block release creation if they failed
     continue-on-error: ${{ github.ref == 'refs/heads/main' && github.event_name == 'push' }}
     # alpine-musl installs rust via apk and has no sccache, so keep this scoped.
     env:
-      SCCACHE_GHA_ENABLED: "true"
+      SCCACHE_GHA_ENABLED: ${{ matrix.os == 'macos-latest' && 'false' || 'true' }}
       RUSTC_WRAPPER: sccache
       # fff-search alone exceeds the 600s default on windows, and the server
       # sees no new requests while it compiles, so it would idle out mid-unit.
@@ -160,7 +160,7 @@ jobs:
   # actually runs.
   alpine-musl:
     name: e2e (alpine-musl)
-    runs-on: ubuntu-latest
+    runs-on: groundbox-4vcpu
     container: node:22-alpine
     continue-on-error: ${{ github.ref == 'refs/heads/main' && github.event_name == 'push' }}
     defaults:

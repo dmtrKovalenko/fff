@@ -77,13 +77,6 @@ impl FilePicker {
             target.update_metadata(&self.cache_budget, None, Some(source.size));
             target.modified = source.modified;
             target.set_binary(source.is_binary());
-            if self.enable_content_indexing
-                && index < self.sync_data.indexable_count
-                && source.size > crate::constants::MAX_INDEXABLE_FILE_SIZE as u64
-            {
-                // This slot's bigrams cover only the prefix after the file grew.
-                self.restored_unindexed.push(index);
-            }
         } else {
             if self.sync_data.ensure_capacity(1, 0) {
                 self.cache_budget.reset();
