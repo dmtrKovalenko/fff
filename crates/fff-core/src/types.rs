@@ -374,7 +374,14 @@ impl FileItem {
         base_path.join(rel)
     }
 
-    pub(crate) fn reset_worktree_metadata(&mut self) {
+    pub(crate) fn prepare_for_restore(&mut self, arena: ArenaPtr, scratch: &mut String) {
+        // Content may differ between worktrees. Grep checks the current bytes on demand.
+        self.size_needs_stat = true;
+        self.pending_binary = false;
+        if self.is_binary() {
+            let name = self.path.filename_str(arena, scratch);
+            self.set_binary(crate::file_picker::is_known_binary_extension_basename(name));
+        }
         self.git_status = None;
         self.git_recency_score = 0;
         self.access_frecency_score = 0;

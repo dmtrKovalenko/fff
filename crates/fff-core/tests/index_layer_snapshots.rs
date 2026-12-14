@@ -53,6 +53,12 @@ fn deleted_directories_stay_absent_after_snapshot_round_trip() {
     for (snapshot, is_base) in [(base, true), (overlay, false)] {
         let mut bytes = Vec::new();
         snapshot.write_to(&mut bytes).unwrap();
+        let removed = if is_base { "aaa/" } else { "gone/" };
+        assert!(
+            !bytes
+                .windows(removed.len())
+                .any(|w| w == removed.as_bytes())
+        );
         let snapshot = LayerSnapshot::from_bytes(&bytes).unwrap();
         if is_base {
             restored.import_base(snapshot, None).unwrap();
@@ -318,13 +324,13 @@ fn imported_entry_refreshes_tombstoned_base_metadata() {
     assert!(
         builder.push(
             &IndexEntry::new("before.rs")
-                .with_metadata(7, 1)
+                .with_metadata(0, 1)
                 .with_binary(true)
         )
     );
     picker.import_layer(builder.finish()).unwrap();
     let file = picker.get_file_by_path(path).unwrap();
-    assert_eq!((file.size, file.modified, file.is_binary()), (7, 1, true));
+    assert_eq!((file.size, file.modified, file.is_binary()), (0, 1, false));
     assert_eq!(
         picker.export_layer(0).unwrap().layout(),
         SnapshotLayout::Unsorted
@@ -795,4 +801,105 @@ fn fresh_and_restored_grep_counts(
         fresh.grep(&query, &options).matches.len(),
         restored.grep(&query, &options).matches.len(),
     )
+}
+
+#[test]
+fn restored_binary_hints_do_not_hide_current_text() {
+    use fff_search::{
+        AiGrepConfig, FFFQuery,
+        grep::{GrepMode, GrepSearchOptions},
+    };
+    let root = TempDir::new().unwrap();
+    let out = TempDir::new().unwrap();
+    let path = out.path().join("saved.fff");
+    let mut builder = LayerBuilder::new(None);
+    for name in ["changed.rs", "still.png", "actual.rs"] {
+        assert!(builder.push(&IndexEntry::new(name).with_metadata(7, 1).with_binary(true)));
+    }
+    builder.finish().save(&path).unwrap();
+    fs::write(root.path().join("changed.rs"), "needle").unwrap();
+    fs::write(root.path().join("still.png"), "needle").unwrap();
+    fs::write(root.path().join("actual.rs"), b"needle\0").unwrap();
+    let query = FFFQuery::parse("needle", AiGrepConfig);
+    let opts = GrepSearchOptions {
+        mode: GrepMode::PlainText,
+        ..Default::default()
+    };
+    for snap in restored_snapshots(&path) {
+        for base in [false, true] {
+            let mut p = unscanned(root.path());
+            if base {
+                p.import_base(snap.clone(), None).unwrap();
+            } else {
+                p.import_layer(snap.clone()).unwrap();
+            }
+            let changed = p.get_file_by_path(root.path().join("changed.rs")).unwrap();
+            assert!(!changed.is_binary());
+            assert!(
+                p.get_file_by_path(root.path().join("still.png"))
+                    .unwrap()
+                    .is_binary()
+            );
+            let result = p.grep(&query, &opts);
+            assert_eq!(result.matches.len(), 1);
+            assert_eq!(
+                result.files[result.matches[0].file_index].relative_path(&p),
+                "changed.rs"
+            );
+        }
+    }
+}
+
+#[test]
+fn serialized_paths_exclude_deleted_and_skipped_records() {
+    let root = TempDir::new().unwrap();
+    let out = TempDir::new().unwrap();
+    let marker = "private-marker01";
+    let gone = format!("{marker}.rs");
+    let kept = "shared/found.rs";
+    fs::create_dir(root.path().join("shared")).unwrap();
+    for name in [gone.as_str(), kept] {
+        fs::write(root.path().join(name), "hello").unwrap();
+    }
+    let mut p = picker(root.path());
+    let saved = out.path().join("original.fff");
+    p.save_layer(0, &saved).unwrap();
+    let check = |snapshot: LayerSnapshot, expected: &[&str]| {
+        let mut bytes = Vec::new();
+        snapshot.write_to(&mut bytes).unwrap();
+        assert!(!bytes.windows(marker.len()).any(|w| w == marker.as_bytes()));
+        assert_eq!(
+            bytes.windows(kept.len()).any(|w| w == kept.as_bytes()),
+            expected.contains(&kept)
+        );
+        let loaded = LayerSnapshot::from_bytes(&bytes).unwrap();
+        assert_eq!(loaded.relative_paths().collect::<Vec<_>>(), expected);
+    };
+    for snap in restored_snapshots(&saved) {
+        for base in [false, true] {
+            let mut target = unscanned(root.path());
+            let id = if base {
+                target.import_base(snap.clone(), None).unwrap();
+                0
+            } else {
+                target.import_layer(snap.clone()).unwrap()
+            };
+            assert!(target.remove_file_by_path(root.path().join(&gone)));
+            check(target.export_layer(id).unwrap(), &[kept]);
+            assert!(target.remove_file_by_path(root.path().join(kept)));
+            check(target.export_layer(id).unwrap(), &[]);
+        }
+    }
+    let id = p
+        .import_layer(LayerSnapshot::load(&saved).unwrap())
+        .unwrap();
+    check(p.export_layer(id).unwrap(), &[]);
+}
+
+fn restored_snapshots(path: &std::path::Path) -> impl Iterator<Item = LayerSnapshot> {
+    let copied = LayerSnapshot::load(path).unwrap();
+    // SAFETY: both tests keep their private snapshot file immutable.
+    let mapped =
+        cfg!(target_endian = "little").then(|| unsafe { LayerSnapshot::map(path) }.unwrap());
+    std::iter::once(copied).chain(mapped)
 }

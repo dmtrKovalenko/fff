@@ -300,10 +300,10 @@ impl FileSync {
 
         let mut added = 0;
         let mut path_buf = [0u8; PATH_BUF_SIZE];
+        let mut name = String::new();
         for mut file in files {
             if attach == Attach::Import {
-                file.reset_worktree_metadata();
-                file.size_needs_stat = true;
+                file.prepare_for_restore(arena, &mut name);
             }
             let path = file.path.read_to_buf(arena, &mut path_buf);
             // A rescan leaves out the parents the index already has.
@@ -535,13 +535,7 @@ impl FileSync {
         // An in-memory snapshot carries the source worktree's status and ranking.
         let mut name = String::new();
         for file in &mut files {
-            file.reset_worktree_metadata();
-            file.size_needs_stat = true;
-            if file.is_binary() {
-                name.clear();
-                file.write_file_name_from_arena(arena, &mut name);
-                file.set_binary(super::is_known_binary_extension_basename(&name));
-            }
+            file.prepare_for_restore(arena, &mut name);
         }
         for dir in &dirs {
             dir.reset_frecency();

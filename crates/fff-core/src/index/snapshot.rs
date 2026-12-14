@@ -358,8 +358,11 @@ impl LayerSnapshot {
     // chunk index table, then dir and file records (see `write_chunked`).
     pub fn write_to<W: Write>(&self, mut w: W) -> io::Result<u64> {
         let label = self.label.as_deref().unwrap_or("").as_bytes();
-        let chunks = self.store.chunks();
-        let indices = self.store.indices();
+        let packed = self.compact_paths_for_write()?;
+        let store = packed.as_ref().unwrap_or(&self.store);
+        let mut next_offset = packed.as_ref().map(|_| 0u32);
+        let chunks = store.chunks();
+        let indices = store.indices();
 
         let overflow = |_| {
             io::Error::new(
@@ -422,7 +425,7 @@ impl LayerSnapshot {
         for dir in &self.dirs {
             buf.clear();
             buf.extend_from_slice(&dir.last_segment_offset().to_le_bytes());
-            write_chunked(&mut buf, &dir.path);
+            write_chunked(&mut buf, &dir.path, &mut next_offset);
             w.write_all(&buf)?;
             written += buf.len() as u64;
         }
@@ -434,12 +437,52 @@ impl LayerSnapshot {
             buf.push(file.is_binary() as u8);
             buf.extend_from_slice(&file.path.filename_offset.to_le_bytes());
             buf.extend_from_slice(&file.parent_dir_index.to_le_bytes());
-            write_chunked(&mut buf, &file.path);
+            write_chunked(&mut buf, &file.path, &mut next_offset);
             w.write_all(&buf)?;
             written += buf.len() as u64;
         }
 
         Ok(written)
+    }
+
+    fn compact_paths_for_write(&self) -> io::Result<Option<ChunkedPathStore>> {
+        let paths = self
+            .dirs
+            .iter()
+            .map(|d| &d.path)
+            .chain(self.files.iter().map(|f| &f.path));
+        // Chunks are shared, but each path appends its own run of indices.
+        let words = paths.clone().map(|p| p.chunk_count() as u64).sum::<u64>();
+        if words == self.store.indices().len() as u64 {
+            return Ok(None);
+        }
+        if words == 0 {
+            return Ok(Some(ChunkedPathStore::empty()));
+        }
+        let words = u32::try_from(words).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "snapshot exceeds format limits",
+            )
+        })?;
+        // Copy only referenced chunks in record order, without decoding or rehashing paths.
+        let chunks = self.store.chunks();
+        let indices = self.store.indices();
+        let mut remap = vec![u32::MAX; chunks.len()];
+        let mut live = Vec::with_capacity(chunks.len().min(words as usize));
+        let mut packed = Vec::with_capacity(words as usize);
+        for path in paths {
+            let start = path.index_offset() as usize;
+            for &index in &indices[start..start + path.chunk_count()] {
+                let slot = &mut remap[index as usize];
+                if *slot == u32::MAX {
+                    *slot = live.len() as u32;
+                    live.push(chunks[index as usize]);
+                }
+                packed.push(*slot);
+            }
+        }
+        Ok(Some(ChunkedPathStore::from_parts(live, packed)))
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
@@ -663,8 +706,15 @@ impl<'a> Cursor<'a> {
 }
 
 // Path record: index_offset u32 into the store's chunk index table, byte_len u16.
-fn write_chunked(buf: &mut Vec<u8>, path: &ChunkedString) {
-    buf.extend_from_slice(&path.index_offset().to_le_bytes());
+fn write_chunked(buf: &mut Vec<u8>, path: &ChunkedString, next: &mut Option<u32>) {
+    let offset = if let Some(pos) = next {
+        let start = *pos;
+        *pos += path.chunk_count() as u32;
+        start
+    } else {
+        path.index_offset()
+    };
+    buf.extend_from_slice(&offset.to_le_bytes());
     buf.extend_from_slice(&path.byte_len.to_le_bytes());
 }
 
@@ -910,6 +960,31 @@ mod tests {
             back.files.iter().any(|f| f.is_binary()),
             "png is binary by extension"
         );
+    }
+
+    #[test]
+    fn sparse_snapshot_keeps_shared_chunks_and_writes_only_live_paths() {
+        let original = snapshot(&[
+            "shared-prefix-01/alpha.rs",
+            "shared-prefix-01/private-marker01.rs",
+            "shared-prefix-01/δ.rs",
+        ]);
+        assert!(original.compact_paths_for_write().unwrap().is_none());
+        let mut filtered = original.clone();
+        filtered.files.remove(1);
+        let mut bytes = Vec::new();
+        let written = filtered.write_to(&mut bytes).unwrap();
+        assert_eq!(written as usize, bytes.len());
+        assert!(!bytes.windows(16).any(|w| w == b"private-marker01"));
+        let decoded = LayerSnapshot::from_bytes(&bytes).unwrap();
+        assert!(decoded.relative_paths().eq(filtered.relative_paths()));
+        assert!(decoded.dir_paths().eq(original.dir_paths()));
+        assert!(decoded.compact_paths_for_write().unwrap().is_none());
+        assert_eq!(original.file_count(), 3);
+        assert!(Arc::ptr_eq(&original.store, &filtered.store));
+        let mut again = Vec::new();
+        decoded.write_to(&mut again).unwrap();
+        assert_eq!(again, bytes);
     }
 
     #[test]
