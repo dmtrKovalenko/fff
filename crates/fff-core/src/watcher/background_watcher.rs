@@ -198,7 +198,7 @@ impl BackgroundWatcher {
         watch_tx: mpsc::Sender<WatchTask>,
         scm_status_worker: Arc<dyn ScmStatusWorker>,
     ) -> Result<Debouncer, Error> {
-        let config = Config::default()
+        let notify_config = Config::default()
             .with_follow_symlinks(false)
             // only the actual modification events, ignore the open syscals that we can generate by
             // our own grep calls and preview window rendering
@@ -209,8 +209,10 @@ impl BackgroundWatcher {
         let shared_picker_for_watching = shared_picker.clone();
         let file_picker = shared_picker.weaken();
         let mut debouncer = new_debouncer_opt(
-            DEBOUNCE_TIMEOUT,
-            Some(DEBOUNCE_TIMEOUT / 2), // tick rate for the event span
+            notify_debouncer_full::Config::default()
+                .with_timeout(DEBOUNCE_TIMEOUT)
+                .with_tick_rate(DEBOUNCE_TIMEOUT / 2)
+                .with_notify_config(notify_config),
             {
                 move |result: DebounceEventResult| match result {
                     Ok(events) => {
@@ -245,7 +247,6 @@ impl BackgroundWatcher {
             // for us because any rename to the file will anyway require the removing from the
             // ordedred index and adding it back with the new name
             NoCache::new(),
-            config,
         )?;
 
         if use_recursive {
