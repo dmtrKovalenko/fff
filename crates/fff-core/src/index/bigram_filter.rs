@@ -1,4 +1,3 @@
-use super::content_signature::SignatureBlock;
 use crate::constants::MAX_INDEXABLE_FILE_SIZE;
 use ahash::AHashMap;
 use rayon::iter::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator};
@@ -593,9 +592,6 @@ impl BigramIndexBuilder {
             file_count,
             populated,
             skip_index: None,
-            signatures: Vec::new(),
-            signature_bytes: 0,
-            incomplete: Box::default(),
         }
     }
 }
@@ -687,9 +683,6 @@ pub struct BigramFilter {
     /// consecutive bigram candidates during query to dramatically reduce
     /// false positives.
     skip_index: Option<Box<BigramFilter>>,
-    pub(super) signatures: Vec<SignatureBlock>,
-    signature_bytes: usize,
-    pub(crate) incomplete: Box<[(usize, u64)]>,
 }
 
 /// SIMD-friendly bitwise AND of two equal-length bitsets.
@@ -734,17 +727,7 @@ impl BigramFilter {
             has_filter |= skip.query_skip_into(pattern, &mut result);
         }
 
-        if !has_filter {
-            return None;
-        }
-        self.include_incomplete(&mut result);
-        Some(result)
-    }
-
-    pub(super) fn include_incomplete(&self, candidates: &mut [u64]) {
-        for &(idx, _) in &self.incomplete {
-            candidates[idx / 64] |= 1u64 << (idx % 64);
-        }
+        has_filter.then_some(result)
     }
 
     /// Query using stride-2 bigrams from the pattern.
@@ -868,13 +851,7 @@ impl BigramFilter {
         let lookup_bytes = self.lookup.len() * std::mem::size_of::<u16>();
         let dense_bytes = self.dense_data.len() * std::mem::size_of::<u64>();
         let skip_bytes = self.skip_index.as_ref().map_or(0, |s| s.heap_bytes());
-        lookup_bytes
-            + self.rare_keys.len() * 8
-            + dense_bytes
-            + self.sparse_bytes()
-            + skip_bytes
-            + self.signature_bytes
-            + std::mem::size_of_val(self.incomplete.as_ref())
+        lookup_bytes + self.rare_keys.len() * 8 + dense_bytes + self.sparse_bytes() + skip_bytes
     }
 
     /// Check whether a bigram key is present in this index.
@@ -948,9 +925,6 @@ impl BigramFilter {
             file_count,
             populated,
             skip_index: None,
-            signatures: Vec::new(),
-            signature_bytes: 0,
-            incomplete: Box::default(),
         }
     }
 }
@@ -1098,7 +1072,8 @@ pub fn extract_bigrams(content: &[u8]) -> Vec<u16> {
 /// and cleared when the base index is rebuilt.
 #[derive(Debug)]
 pub struct BigramOverlay {
-    // None bypasses filtering when a changed file could not be indexed in full.
+    /// Per-file bigram sets for files modified since the base was built.
+    /// Key = file index in the base `Vec<FileItem>`.
     modified: AHashMap<usize, Option<Vec<u16>>>,
 
     /// Tombstone bitset — one bit per base file. Set bits are excluded
@@ -1119,17 +1094,14 @@ impl BigramOverlay {
         }
     }
 
-    pub(crate) fn has_modified(&self, idx: usize) -> bool {
-        self.modified.contains_key(&idx)
-    }
-
-    pub(crate) fn set_modified(&mut self, file_idx: usize, bigrams: Option<Vec<u16>>) {
-        self.modified.insert(file_idx, bigrams);
-    }
-
-    #[cfg(test)]
     pub(crate) fn modify_file(&mut self, file_idx: usize, content: &[u8]) {
-        self.set_modified(file_idx, Some(extract_bigrams(content)));
+        self.modified
+            .insert(file_idx, Some(extract_bigrams(content)));
+    }
+
+    // Metadata-only imports have no content to index. Keep this slot in every candidate set.
+    pub(crate) fn invalidate_file(&mut self, file_idx: usize) {
+        self.modified.insert(file_idx, None);
     }
 
     pub(crate) fn delete_file(&mut self, file_idx: usize) {
@@ -1140,6 +1112,8 @@ impl BigramOverlay {
         self.modified.remove(&file_idx);
     }
 
+    /// Return base file indices of modified files whose bigrams match ALL
+    /// of the given `pattern_bigrams`.
     pub(crate) fn query_modified(&self, pattern_bigrams: &[u16]) -> Vec<usize> {
         if pattern_bigrams.is_empty() {
             return self.modified.keys().copied().collect();
@@ -1149,7 +1123,7 @@ impl BigramOverlay {
             .filter_map(|(&file_idx, bigrams)| {
                 bigrams
                     .as_ref()
-                    .is_none_or(|keys| pattern_bigrams.iter().all(|pb| keys.contains(pb)))
+                    .is_none_or(|bigrams| pattern_bigrams.iter().all(|pb| bigrams.contains(pb)))
                     .then_some(file_idx)
             })
             .collect()
@@ -1172,7 +1146,7 @@ impl BigramOverlay {
     }
 }
 
-pub(super) const BIGRAM_CHUNK_FILES: usize = 4 * 64;
+const BIGRAM_CHUNK_FILES: usize = 4 * 64;
 
 /// Sparse-column cutoff for the skip-1 sub-index. Rare skip columns add
 /// little filtering power but ~25-30% of index memory, so we drop
@@ -1186,30 +1160,68 @@ thread_local! {
         const { std::cell::RefCell::new([Vec::new(), Vec::new()]) };
 }
 
+/// Reads bigram chunk, we *SHOULD NOT* use mmap cache here because bigram is built off-lock
+/// if the watcher thread tries to invalidate mmap during the borrow from it - UAB or segfaut
+///
+/// mmap should only be used by the locked version of grep which absolutely minimizes any riscs
+#[inline]
+fn read_bigram_chunk<'a>(
+    file: &FileItem,
+    base_fd: libc::c_int,
+    base_path: &std::path::Path,
+    arena: crate::simd_path::ArenaPtr,
+    buf: &'a mut [u8],
+    path_buf: &mut [u8; crate::simd_path::PATH_BUF_SIZE],
+) -> Option<&'a [u8]> {
+    let want = (file.size as usize).min(MAX_INDEXABLE_FILE_SIZE);
+    let filled = file.read_trimmed_into_buf(base_fd, base_path, arena, path_buf, &mut buf[..want]);
+    if filled == 0 {
+        return None;
+    }
+
+    let data = &buf[..filled];
+
+    Some(data)
+}
+
 #[tracing::instrument(skip_all, name = "Building Bigram Index", level = tracing::Level::DEBUG)]
 pub(crate) fn build_bigram_index(
-    files: &[FileItem],
+    files: &[crate::types::FileItem],
     base_path: &std::path::Path,
     arena: crate::simd_path::ArenaPtr,
     pool: &rayon::ThreadPool,
     follow_symlinks: bool,
-) -> BigramFilter {
+) -> (BigramFilter, Vec<usize>) {
+    let skipped = parking_lot::Mutex::new(Vec::new());
     let builder = BigramIndexBuilder::new(files.len());
     let skip_builder = BigramIndexBuilder::new(files.len());
 
     #[cfg(unix)]
-    let base_dir = std::fs::File::open(base_path).ok();
+    let root = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY)
+            .open(base_path)
+            .ok()
+    };
+    #[cfg(unix)]
+    let base_fd = root.as_ref().map_or(-1, std::os::fd::AsRawFd::as_raw_fd);
     #[cfg(not(unix))]
-    let base_dir = None;
-    let incomplete = parking_lot::Mutex::new(Vec::new());
+    let root: Option<std::fs::File> = None;
+    #[cfg(not(unix))]
+    let base_fd: i32 = -1;
 
-    // Use thread-local buffers because the watcher can invalidate cached mappings.
-    let signatures = pool.install(|| {
+    // Always reads each file into the thread-local READ_BUF — never aliases the
+    // persistent mmap cache. See `read_bigram_chunk` for the rationale: this
+    // pass runs detached on the background pool without holding the picker
+    // read lock, so a watcher event mutating a `FileItem` would race any
+    // borrow we took from a cached `Mmap`.
+    pool.install(|| {
         files
             .par_chunks(BIGRAM_CHUNK_FILES)
             .enumerate()
-            .map(|(chunk_idx, chunk)| {
-                let mut block = SignatureBlock::new(chunk.len());
+            .for_each(|(chunk_idx, chunk)| {
                 let base_idx = chunk_idx * BIGRAM_CHUNK_FILES;
                 CHUNK_BUF.with_borrow_mut(|buffers| {
                     let [consec, skip] = buffers;
@@ -1227,48 +1239,57 @@ pub(crate) fn build_bigram_index(
                     let mut populated = 0;
                     for (offset, file) in chunk.iter().enumerate() {
                         if file.is_binary() || file.size == 0 {
-                            block.push(None);
                             continue;
                         }
 
                         READ_BUF.with(|read_cell| {
                             let mut buf = read_cell.borrow_mut();
-                            let result = if file.size_needs_stat {
-                                file.read_current_file(
-                                    arena,
-                                    base_path,
-                                    base_dir.as_ref(),
-                                    follow_symlinks,
-                                    MAX_INDEXABLE_FILE_SIZE as u64,
-                                    &mut buf,
-                                )
-                                .map(|()| buf.as_slice())
-                                .ok_or(file.size)
-                            } else {
-                                let want = (file.size as usize).min(MAX_INDEXABLE_FILE_SIZE);
-                                if buf.len() < want {
-                                    buf.resize(want, 0);
-                                }
-                                let bytes = &mut buf[..want];
-                                file.read_for_index(base_path, arena, base_dir.as_ref(), bytes)
-                                    .map(|()| &*bytes)
-                            };
-                            let bytes = match result {
-                                Ok(bytes) => bytes,
-                                Err(size) => {
-                                    incomplete.lock().push((base_idx + offset, size));
-                                    block.push(None);
+                            let want = (file.size as usize).min(MAX_INDEXABLE_FILE_SIZE);
+                            if buf.len() < want {
+                                buf.resize(want, 0);
+                            }
+                            let mut path_buf = [0u8; crate::simd_path::PATH_BUF_SIZE];
+
+                            let content = if file.size_needs_stat {
+                                if file
+                                    .read_current_file(
+                                        arena,
+                                        base_path,
+                                        root.as_ref(),
+                                        follow_symlinks,
+                                        MAX_INDEXABLE_FILE_SIZE as u64,
+                                        &mut buf,
+                                    )
+                                    .is_none()
+                                {
+                                    skipped.lock().push(base_idx + offset);
                                     return;
                                 }
+                                Some(buf.as_slice())
+                            } else {
+                                read_bigram_chunk(
+                                    file,
+                                    base_fd,
+                                    base_path,
+                                    arena,
+                                    &mut buf[..want],
+                                    &mut path_buf,
+                                )
                             };
-                            let binary = crate::types::detect_binary_content(bytes);
-                            file.set_binary(binary);
-                            if !binary
-                                && builder.add_file_content_to(&skip_builder, offset, bytes, bases)
-                            {
-                                populated += 1;
+                            if let Some(content) = content {
+                                let is_binary = crate::types::detect_binary_content(content);
+                                file.set_binary(is_binary);
+                                if !is_binary
+                                    && builder.add_file_content_to(
+                                        &skip_builder,
+                                        offset,
+                                        content,
+                                        bases,
+                                    )
+                                {
+                                    populated += 1;
+                                }
                             }
-                            block.push((!binary).then_some(bytes));
                         });
                     }
                     if populated > 0
@@ -1283,25 +1304,14 @@ pub(crate) fn build_bigram_index(
                             .fetch_add(populated, Ordering::Relaxed);
                     }
                 });
-                block.finish()
-            })
-            .collect::<Vec<_>>()
+            });
     });
-
-    drop(base_dir);
 
     let mut index = builder.compress_in_pool(None, pool);
     let skip_index = skip_builder.compress_in_pool(Some(SKIP_INDEX_MIN_DENSITY_PCT), pool);
     index.set_skip_index(skip_index);
-    index.signature_bytes = std::mem::size_of_val(signatures.as_slice())
-        + signatures
-            .iter()
-            .map(SignatureBlock::heap_bytes)
-            .sum::<usize>();
-    index.signatures = signatures;
-    index.incomplete = incomplete.into_inner().into_boxed_slice();
 
-    index
+    (index, skipped.into_inner())
 }
 
 #[tracing::instrument(skip_all, name = "Sniffing Large Files Binary", level = tracing::Level::DEBUG)]
@@ -1845,7 +1855,7 @@ mod tests {
             file.set_path(path);
         }
 
-        let index = build_bigram_index(
+        let (index, _) = build_bigram_index(
             &files,
             base,
             store.as_arena_ptr(),

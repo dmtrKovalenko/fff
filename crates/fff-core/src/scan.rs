@@ -400,7 +400,7 @@ impl ScanJob {
             let indexable_count = unsafe_snapshot.indexable_count.min(files.len());
             let (indexable_files, non_indexable_files) = files.split_at(indexable_count);
             let pool = indexing_pool();
-            let index = build_bigram_index(
+            let (index, skipped) = build_bigram_index(
                 indexable_files,
                 &unsafe_snapshot.base_path,
                 arena,
@@ -414,6 +414,7 @@ impl ScanJob {
                 && signals.owns(picker)
                 && picker.base_path() == unsafe_snapshot.base_path
             {
+                picker.restored_unindexed.extend(skipped);
                 picker.set_bigram_index(index);
             }
             crate::index::release_thread_buffers(pool);

@@ -126,7 +126,7 @@ impl FileSync {
         if index < self.indexable_count
             && let Some(overlay) = &self.bigram_overlay
         {
-            overlay.write().set_modified(index, None);
+            overlay.write().invalidate_file(index);
         }
         true
     }
