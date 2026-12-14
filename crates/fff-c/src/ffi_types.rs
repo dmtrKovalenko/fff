@@ -13,7 +13,7 @@ use fff::{
 };
 
 /// Current used version of [`FffCreateOptions`].
-pub const FFF_CREATE_OPTIONS_VERSION: u32 = 3;
+pub const FFF_CREATE_OPTIONS_VERSION: u32 = 4;
 
 /// Append-only options for `fff_create_instance_with`.
 #[repr(C)]
@@ -62,6 +62,9 @@ pub struct FffCreateOptions {
     pub disable_git: bool,
     /// Skip rules from `.ignore` files. Requires zlob.
     pub disable_ignore_files: bool,
+    // ----- v4 fields -----
+    /// Newline-separated additional binary extensions. NULL for none.
+    pub binary_extensions: *const c_char,
 }
 
 impl FffCreateOptions {
@@ -86,6 +89,7 @@ impl FffCreateOptions {
             extra_ignore: ptr::null(),
             disable_git: false,
             disable_ignore_files: false,
+            binary_extensions: ptr::null(),
         }
     }
 
@@ -93,6 +97,7 @@ impl FffCreateOptions {
         let prefix_len = match version {
             1 => offset_of!(Self, follow_symlinks),
             2 => offset_of!(Self, follow_symlinks) + size_of::<bool>(),
+            3 => offset_of!(Self, disable_ignore_files) + size_of::<bool>(),
             _ => return unsafe { opts.read() },
         };
 
@@ -814,7 +819,7 @@ mod options_layout_tests {
         assert_eq!(size_of::<crate::LegacyCreateOptions>(), 88);
         assert_eq!(align_of::<crate::LegacyCreateOptions>(), 8);
         assert_eq!(offset_of!(crate::LegacyCreateOptions, follow_symlinks), 82);
-        assert_eq!(size_of::<FffCreateOptions>(), 104);
+        assert_eq!(size_of::<FffCreateOptions>(), 112);
         assert_eq!(align_of::<FffCreateOptions>(), 8);
 
         assert_eq!(offset_of!(FffCreateOptions, version), 0);
@@ -836,5 +841,6 @@ mod options_layout_tests {
         assert_eq!(offset_of!(FffCreateOptions, extra_ignore), 88);
         assert_eq!(offset_of!(FffCreateOptions, disable_git), 96);
         assert_eq!(offset_of!(FffCreateOptions, disable_ignore_files), 97);
+        assert_eq!(offset_of!(FffCreateOptions, binary_extensions), 104);
     }
 }

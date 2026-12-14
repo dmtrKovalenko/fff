@@ -469,6 +469,8 @@ export default function fffExtension(pi: ExtensionAPI) {
     pickers = new FilePickerFactory({
       frecencyDbPath: resolvedDbPaths.frecency,
       historyDbPath: resolvedDbPaths.history,
+      binaryExtensions: config.binaryExtensions,
+      extraIgnore: config.extraIgnore,
       onDbFailure: (error) =>
         uiCtx?.ui.notify(
           `(fff): Failed to open frecency/history database (${error}). Continuing without frecency persistence.`,

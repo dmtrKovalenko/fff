@@ -1,6 +1,8 @@
 import { after, before, describe, it } from "node:test";
 import { strict as assert } from "node:assert";
-import { dirname, resolve } from "node:path";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { FileFinder } from "../dist/index.js";
 
@@ -10,6 +12,36 @@ const normalizePath = (p) => p.replace(/\\/g, "/");
 
 /** @type {import("../dist/finder.js").FileFinder | null} */
 let finder = null;
+
+it("passes configured binary extensions to the native finder", { timeout: 15_000 }, async () => {
+  const basePath = mkdtempSync(join(tmpdir(), "fff-node-binary-extensions-"));
+  let localFinder;
+  try {
+    const marker = "shared-content-marker";
+    writeFileSync(join(basePath, "asset.PAF"), marker);
+    writeFileSync(join(basePath, "readme.txt"), marker);
+    const created = FileFinder.create({ basePath, binaryExtensions: [".paf"], disableWatch: true });
+    assert.ok(created.ok, created.error);
+    localFinder = created.value;
+    assert.deepEqual(await localFinder.waitForIndexReady(10_000), { ok: true, value: true });
+    const files = localFinder.fileSearch("asset.PAF");
+    assert.ok(files.ok, files.error);
+    assert.ok(files.value.items.some((item) => item.relativePath === "asset.PAF"));
+    const assertGrepSkipsAsset = () => {
+      const grep = localFinder.grep(marker, { mode: "plain" });
+      assert.ok(grep.ok, grep.error);
+      assert.deepEqual(grep.value.items.map((item) => item.relativePath), ["readme.txt"]);
+    };
+    assertGrepSkipsAsset();
+    const restarted = localFinder.reindex(basePath);
+    assert.ok(restarted.ok, restarted.error);
+    assert.deepEqual(await localFinder.waitForIndexReady(10_000), { ok: true, value: true });
+    assertGrepSkipsAsset();
+  } finally {
+    localFinder?.destroy();
+    rmSync(basePath, { recursive: true, force: true });
+  }
+});
 
 describe("fff-node", { concurrency: 1 }, () => {
   before(async () => {

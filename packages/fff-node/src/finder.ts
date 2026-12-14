@@ -139,6 +139,7 @@ export class FileFinder implements FileFinderApi {
       options.extraIgnore?.join("\n") ?? "",
       options.disableGit ?? false,
       options.disableIgnoreFiles ?? false,
+      options.binaryExtensions,
     );
 
     if (!result.ok) {

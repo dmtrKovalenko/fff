@@ -202,6 +202,18 @@ pub unsafe extern "C" fn fff_create_instance_with(opts: *const FffCreateOptions)
         disable_ignore_files: opts.disable_ignore_files,
     };
 
+    let binary_extensions = if opts.binary_extensions.is_null() {
+        Vec::new()
+    } else {
+        let Some(extensions) = (unsafe { cstr_to_str(opts.binary_extensions) }) else {
+            return FffResult::err("binary_extensions is not valid UTF-8");
+        };
+        extensions
+            .split_terminator('\n')
+            .map(str::to_owned)
+            .collect()
+    };
+
     if let Some(log_path) = unsafe { optional_cstr(opts.log_file_path) } {
         let level = unsafe { optional_cstr(opts.log_level) };
         if let Err(e) = fff::log::init_tracing(log_path, level, None) {
@@ -258,7 +270,7 @@ pub unsafe extern "C" fn fff_create_instance_with(opts: *const FffCreateOptions)
         opts.cache_budget_max_file_size,
     );
 
-    if let Err(e) = FilePicker::new_with_shared_state_and_ignore_options(
+    if let Err(e) = FilePicker::new_with_shared_state_and_scan_options(
         shared_picker.clone(),
         shared_frecency.clone(),
         fff::FilePickerOptions {
@@ -274,6 +286,7 @@ pub unsafe extern "C" fn fff_create_instance_with(opts: *const FffCreateOptions)
             git_recency: Default::default(),
         },
         ignore_options,
+        &binary_extensions,
     ) {
         return FffResult::err(&format!("Failed to init file picker: {}", e));
     }
@@ -1060,9 +1073,14 @@ pub unsafe extern "C" fn fff_restart_index(
         .map(|picker| picker.ignore_options().clone())
         .unwrap_or_default();
 
+    let binary_extensions = guard
+        .as_ref()
+        .map(|picker| picker.binary_extensions().to_vec())
+        .unwrap_or_default();
+
     drop(guard);
 
-    match FilePicker::new_with_shared_state_and_ignore_options(
+    match FilePicker::new_with_shared_state_and_scan_options(
         inst.picker.clone(),
         inst.frecency.clone(),
         fff::FilePickerOptions {
@@ -1078,6 +1096,7 @@ pub unsafe extern "C" fn fff_restart_index(
             git_recency,
         },
         ignore_options,
+        &binary_extensions,
     ) {
         Ok(()) => FffResult::ok_empty(),
         Err(e) => FffResult::err(&format!("Failed to init file picker: {}", e)),

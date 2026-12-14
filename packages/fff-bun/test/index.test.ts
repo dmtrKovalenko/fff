@@ -88,6 +88,69 @@ test("create passes extraIgnore rules to the native finder", () => {
   }
 });
 
+test("extraIgnore excludes the contents of abc but keeps the de subtree", async () => {
+  const basePath = fs.mkdtempSync(path.join(os.tmpdir(), "fff-bun-ignore-exception-"));
+  let finder: FileFinder | undefined;
+  try {
+    for (const dir of ["abc/de/nested", "abc/drop", "xyz"]) {
+      fs.mkdirSync(path.join(basePath, dir), { recursive: true });
+    }
+    for (const file of [
+      "abc/direct.txt",
+      "abc/drop/file.txt",
+      "abc/de/nested/keep.txt",
+      "xyz/keep.txt",
+    ]) {
+      fs.writeFileSync(path.join(basePath, file), "shared-content-marker");
+    }
+    const created = FileFinder.create({
+      basePath,
+      extraIgnore: ["/abc/*", "!/abc/de/"],
+      disableWatch: true,
+    });
+    if (!created.ok) throw new Error(created.error);
+    finder = created.value;
+    expect(await finder.waitForIndexReady(10_000)).toEqual({ ok: true, value: true });
+    const expected = ["abc/de/nested/keep.txt", "xyz/keep.txt"];
+    const names = finder.glob("**/*.txt");
+    if (!names.ok) throw new Error(names.error);
+    expect(names.value.items.map((item) => item.relativePath).sort()).toEqual(expected);
+    const grep = finder.grep("shared-content-marker", { mode: "plain" });
+    if (!grep.ok) throw new Error(grep.error);
+    expect(grep.value.items.map((item) => item.relativePath).sort()).toEqual(expected);
+  } finally {
+    finder?.destroy();
+    fs.rmSync(basePath, { recursive: true, force: true });
+  }
+}, 15_000);
+
+test("configured binary extensions remain filename-searchable but are not grepped", async () => {
+  const basePath = fs.mkdtempSync(path.join(os.tmpdir(), "fff-bun-binary-extensions-"));
+  let finder: FileFinder | undefined;
+  try {
+    const marker = "shared-content-marker";
+    fs.writeFileSync(path.join(basePath, "asset.PAF"), marker);
+    fs.writeFileSync(path.join(basePath, "readme.txt"), marker);
+    const created = FileFinder.create({
+      basePath,
+      binaryExtensions: [".paf"],
+      disableWatch: true,
+    });
+    if (!created.ok) throw new Error(created.error);
+    finder = created.value;
+    expect(await finder.waitForIndexReady(10_000)).toEqual({ ok: true, value: true });
+    const files = finder.fileSearch("asset.PAF");
+    if (!files.ok) throw new Error(files.error);
+    expect(files.value.items.map((item) => item.relativePath)).toContain("asset.PAF");
+    const grep = finder.grep(marker, { mode: "plain" });
+    if (!grep.ok) throw new Error(grep.error);
+    expect(grep.value.items.map((item) => item.relativePath)).toEqual(["readme.txt"]);
+  } finally {
+    finder?.destroy();
+    fs.rmSync(basePath, { recursive: true, force: true });
+  }
+}, 15_000);
+
 test("Git and .ignore rules can be disabled independently", () => {
   const basePath = fs.mkdtempSync(path.join(os.tmpdir(), "fff-bun-ignore-controls-"));
   try {

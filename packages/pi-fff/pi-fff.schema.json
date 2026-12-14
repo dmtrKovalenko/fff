@@ -46,6 +46,18 @@
       "type": "boolean",
       "default": true,
       "description": "Indexes through directory symlinks, e.g. a git worktree or stow layout whose files live behind links. Set to false to keep the walk inside the real tree."
+    },
+    "binaryExtensions": {
+      "type": "array",
+      "items": { "type": "string", "pattern": "^\\.?[A-Za-z0-9][A-Za-z0-9_-]*$" },
+      "default": [],
+      "description": "Additional binary extensions, case-insensitive and with an optional leading dot. Files stay searchable by name, but their contents are not indexed or grepped."
+    },
+    "extraIgnore": {
+      "type": "array",
+      "items": { "type": "string", "pattern": "^(?=.*\\S)[^\\r\\n\\u0000]+$" },
+      "default": [],
+      "description": "Ordered .gitignore-style rules for each indexed root. Use ! to re-include paths; exclude a directory's contents, not the parent itself, to keep a nested exception."
     }
   }
 }

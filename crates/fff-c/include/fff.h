@@ -12,7 +12,7 @@
 /**
  * Current used version of [`FffCreateOptions`].
  */
-#define FFF_CREATE_OPTIONS_VERSION 3
+#define FFF_CREATE_OPTIONS_VERSION 4
 
 /**
  * Current version of [`FffWatchOptions`].
@@ -148,6 +148,10 @@ typedef struct FffCreateOptions {
    * Skip rules from `.ignore` files. Requires zlob.
    */
   bool disable_ignore_files;
+  /**
+   * Newline-separated additional binary extensions. NULL for none.
+   */
+  const char *binary_extensions;
 } FffCreateOptions;
 
 /**

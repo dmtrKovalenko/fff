@@ -296,6 +296,8 @@ describe("pi-fff global config", () => {
       enableFsRootScanning: true,
       enableHomeDirScanning: false,
       followSymlinks: false,
+      binaryExtensions: [".PAF", "short"],
+      extraIgnore: ["/abc/*", "!/abc/de/"],
     });
 
     const setup = await start();
@@ -315,6 +317,8 @@ describe("pi-fff global config", () => {
       enableHomeDirScanning: false,
       enableFsRootScanning: true,
       followSymlinks: false,
+      binaryExtensions: [".PAF", "short"],
+      extraIgnore: ["/abc/*", "!/abc/de/"],
     });
     await shutdown(setup);
   });

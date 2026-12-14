@@ -91,10 +91,12 @@ const FFF_CREATE_OPTIONS_STRUCT = {
   extra_ignore: DataType.String,
   disable_git: DataType.U8,
   disable_ignore_files: DataType.U8,
+  binary_extensions: DataType.String,
 };
 
 // ALWAYS KEEP IN SYNC WITH fff.h
-const FFF_CREATE_OPTIONS_VERSION = 3;
+const BINARY_EXTENSIONS_CREATE_OPTIONS_VERSION = 4;
+const IGNORE_CREATE_OPTIONS_VERSION = 3;
 const LEGACY_CREATE_OPTIONS_VERSION = 2;
 
 /** Grep mode constants matching the C API (u8). */
@@ -377,13 +379,18 @@ export function ffiCreate(
   extraIgnore: string,
   disableGit = false,
   disableIgnoreFiles = false,
+  binaryExtensions: readonly string[] = [],
 ): Result<NativeHandle> {
   if (extraIgnore.includes("\0")) return err("extraIgnore cannot contain NUL bytes");
+  if (binaryExtensions.some((ext) => !/^\.?[a-z0-9][a-z0-9_-]*$/i.test(ext))) {
+    return err("binaryExtensions must contain only file extensions");
+  }
   loadLibrary();
 
-  const version =
-    extraIgnore || disableGit || disableIgnoreFiles
-      ? FFF_CREATE_OPTIONS_VERSION
+  const version = binaryExtensions.length
+    ? BINARY_EXTENSIONS_CREATE_OPTIONS_VERSION
+    : extraIgnore || disableGit || disableIgnoreFiles
+      ? IGNORE_CREATE_OPTIONS_VERSION
       : LEGACY_CREATE_OPTIONS_VERSION;
 
   const optsValue = {
@@ -406,6 +413,7 @@ export function ffiCreate(
     extra_ignore: extraIgnore,
     disable_git: disableGit ? 1 : 0,
     disable_ignore_files: disableIgnoreFiles ? 1 : 0,
+    binary_extensions: binaryExtensions.join("\n"),
   };
 
   const rawPtr = load({

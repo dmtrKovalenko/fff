@@ -155,7 +155,9 @@ For persistent global configuration, create `pi-fff.json` in pi's agent director
   "enableFsRootScanning": false,
   "enableHomeDirScanning": true,
   "warnOnHomeDirScan": true,
-  "followSymlinks": true
+  "followSymlinks": true,
+  "binaryExtensions": [".cmf", ".paf", ".dnm", ".short"],
+  "extraIgnore": ["/abc/*", "!/abc/de/"]
 }
 ```
 
@@ -171,6 +173,12 @@ All fields are optional:
 | `enableHomeDirScanning` | boolean | `true` |
 | `warnOnHomeDirScan` | boolean | `true` |
 | `followSymlinks` | boolean | `true` |
+| `binaryExtensions` | array of file extensions | `[]` |
+| `extraIgnore` | array of `.gitignore`-style rules | `[]` |
+
+`extraIgnore` applies rules in order, relative to each picker's root. Matching paths are excluded from both name and content searches. To exclude all of `abc`, use `"/abc/"`. To exclude everything inside `abc` **except** the `de` subtree, use `["/abc/*", "!/abc/de/"]`: the parent must stay traversable for the exception to work. Use `/` as the separator on Windows too. This option requires the zlob native build used by the published FFF binaries.
+
+`binaryExtensions` adds to FFF's built-in binary types. Match is case-insensitive on the final extension, with or without the leading dot. Matching files remain searchable by name with `fffind` (and `@` autocomplete), but FFF does not read their contents during indexing or grep. Unlike `.ignore`, this does not remove paths from the filename index. Apply the change by reloading the extension or reopening the session.
 
 Starting a session in a directory the config opts out of indexing (`$HOME` with `enableHomeDirScanning: false`, `/` with `enableFsRootScanning: false`) disables FFF workspace search for that session: the extension reports it once as a warning and keeps the `ffgrep`/`fffind` names even in `override` mode, so pi's built-in `grep`/`find` stay reachable.
 

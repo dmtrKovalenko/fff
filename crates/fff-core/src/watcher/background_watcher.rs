@@ -1,12 +1,13 @@
 use crate::constants::MAX_OVERFLOW_FILES;
 use crate::error::Error;
-use crate::file_picker::{FFFMode, FilePickerIgnoreOptions};
+use crate::file_picker::FFFMode;
 use crate::parallelism::indexing_pool;
 use crate::rescan_stats::RescanReason;
 use crate::scm::ScmStatusWorker;
 use crate::scm::{ScmRepository, ScmWorkspace};
 use crate::shared::{SharedFilePicker, SharedFrecency};
 use crate::sort_buffer::sort_with_buffer;
+use crate::walk::WalkOptions;
 use crate::watch::{RawWatchEvent, WatchEventKind};
 use notify::event::{AccessKind, AccessMode, ModifyKind, RenameMode};
 use notify::{Config, EventKind, EventKindMask, PathOp, RecursiveMode};
@@ -33,7 +34,7 @@ pub struct BackgroundWatcher {
 pub(crate) struct WatcherOptions {
     pub(crate) mode: FFFMode,
     pub(crate) follow_symlinks: bool,
-    pub(crate) ignore_options: FilePickerIgnoreOptions,
+    pub(crate) walk_options: WalkOptions,
     pub(crate) enable_fs_root_scanning: bool,
     pub(crate) enable_home_dir_scanning: bool,
 }
@@ -385,7 +386,7 @@ pub(crate) fn handle_debounced_events(
     scm_status_worker: &Arc<dyn ScmStatusWorker>,
 ) -> Vec<PathBuf> {
     let repo = git_workdir.as_ref().and_then(|p| p.open().ok());
-    let ignore_options = &options.ignore_options;
+    let ignore_options = &options.walk_options.ignore;
     // Clone the latest walker's rules once per batch to release the lock before filtering.
     let walker_rules = shared_picker
         .read()
@@ -870,7 +871,7 @@ fn index_new_directory(
     else {
         return Vec::new();
     };
-    let ignore_options = &options.ignore_options;
+    let ignore_options = &options.walk_options.ignore;
 
     // Walk from the original root when caller patterns depend on that root.
     let (walk_base, scope) = if ignore_options.extra_ignore.is_empty() {
@@ -885,7 +886,7 @@ fn index_new_directory(
         options.follow_symlinks,
         1,
         &Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        ignore_options,
+        &options.walk_options,
         scope,
     ) {
         Ok(walk) => walk,

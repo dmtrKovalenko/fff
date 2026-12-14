@@ -16,6 +16,8 @@ export interface FffConfig {
   enableHomeDirScanning?: boolean;
   warnOnHomeDirScan?: boolean;
   followSymlinks?: boolean;
+  binaryExtensions?: string[];
+  extraIgnore?: string[];
 }
 
 const CONFIG_KEYS = new Set<keyof FffConfig>([
@@ -27,6 +29,8 @@ const CONFIG_KEYS = new Set<keyof FffConfig>([
   "enableHomeDirScanning",
   "warnOnHomeDirScan",
   "followSymlinks",
+  "binaryExtensions",
+  "extraIgnore",
 ]);
 
 export function loadConfig(agentDir = piDataDir()): FffConfig {
@@ -70,6 +74,39 @@ export function loadConfig(agentDir = piDataDir()): FffConfig {
   validateBoolean(configPath, parsed, "enableHomeDirScanning");
   validateBoolean(configPath, parsed, "warnOnHomeDirScan");
   validateBoolean(configPath, parsed, "followSymlinks");
+
+  const extensions = parsed.binaryExtensions;
+  if (
+    extensions !== undefined &&
+    (!Array.isArray(extensions) ||
+      extensions.some(
+        (ext) => typeof ext !== "string" || !/^\.?[a-z0-9][a-z0-9_-]*$/i.test(ext),
+      ))
+  ) {
+    throw invalidConfig(
+      configPath,
+      '"binaryExtensions" must be an array of file extensions, e.g. [".paf"]',
+    );
+  }
+
+  const ignore = parsed.extraIgnore;
+  if (
+    ignore !== undefined &&
+    (!Array.isArray(ignore) ||
+      ignore.some(
+        (rule) =>
+          typeof rule !== "string" ||
+          !rule.trim() ||
+          rule.includes("\n") ||
+          rule.includes("\r") ||
+          rule.includes("\0"),
+      ))
+  ) {
+    throw invalidConfig(
+      configPath,
+      '"extraIgnore" must be an array of non-empty, single-line ignore rules',
+    );
+  }
 
   return parsed as FffConfig;
 }
