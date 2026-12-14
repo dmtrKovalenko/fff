@@ -69,6 +69,7 @@ mimalloc-collect = ["dep:libmimalloc-sys"]
 zlob = ["dep:zlob", "dep:globset", "fff-query-parser/zlob"]
 
 [dependencies]
+sharded-slab = "0.1.7"
 tempfile = "3.8"
 memmap2 = { workspace = true }
 ahash = { workspace = true }

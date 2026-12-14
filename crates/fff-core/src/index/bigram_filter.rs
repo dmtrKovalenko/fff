@@ -1250,7 +1250,7 @@ pub(crate) fn build_bigram_index(
                             }
                             let mut path_buf = [0u8; crate::simd_path::PATH_BUF_SIZE];
 
-                            let content = if file.size_needs_stat {
+                            let content = if file.size_needs_stat() {
                                 if file
                                     .read_current_file(
                                         arena,
@@ -1337,7 +1337,7 @@ pub(crate) fn sniff_binary_for_non_indexable(
 
         let file_index = file_offset + i;
         // check only the files that we are able to grep
-        if file.size_needs_stat
+        if file.size_needs_stat()
             || file.size == 0
             || file.size > constants::MAX_FFFILE_SIZE
             || known_text

@@ -416,15 +416,12 @@ impl ChunkedPathStoreBuilder {
 
     // Reopens a sealed store: rebuilds the dedup table from its chunks so new
     // paths keep sharing prefixes with the existing ones.
-    pub fn from_store(store: ChunkedPathStore, extra_files: usize) -> Self {
-        let (mut arena, mut indices) = match store {
+    pub fn from_store(store: ChunkedPathStore) -> Self {
+        let (arena, indices) = match store {
             ChunkedPathStore::Owned { arena, indices } => (arena, indices),
             mapped => (mapped.chunks().to_vec(), mapped.indices().to_vec()),
         };
-        let extra = extra_files * EST_CHUNKS_PER_PATH;
-        arena.reserve(extra / 2);
-        indices.reserve(extra);
-        let mut chunk_dedup = AHashMap::with_capacity(arena.len() + extra / 2);
+        let mut chunk_dedup = AHashMap::with_capacity(arena.len());
         for (idx, chunk) in arena.iter().enumerate() {
             chunk_dedup.entry(chunk.0).or_insert(idx as u32);
         }

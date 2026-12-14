@@ -909,6 +909,7 @@ dependencies = [
  "regex",
  "regex-syntax",
  "serde",
+ "sharded-slab",
  "signal-hook-registry",
  "smallvec",
  "tempfile",

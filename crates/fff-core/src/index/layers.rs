@@ -64,43 +64,10 @@ pub struct LayerInfo {
     pub file_count: usize,
     pub live_file_count: usize,
     pub dir_count: usize,
-    /// Bytes held by the layer's path arena (excludes the dedup table).
+    /// Shared override bytes count once, against the open explicit ID or otherwise the session.
     pub arena_bytes: usize,
     /// `true` for the session layer and the layer `create_layer` opened last.
     pub is_open: bool,
-}
-
-#[derive(Clone)]
-enum LayerStore {
-    // Writable layer. `None` until the first path lands in it, so an
-    // untouched layer costs nothing.
-    Open(Option<ChunkedPathStoreBuilder>),
-    // Frozen: the chunk dedup table is dropped, only the arena survives.
-    Sealed(Arc<ChunkedPathStore>),
-}
-
-impl LayerStore {
-    #[inline]
-    fn arena_ptr(&self) -> ArenaPtr {
-        match self {
-            LayerStore::Open(Some(builder)) => builder.as_arena_ptr(),
-            LayerStore::Open(None) => ArenaPtr::null(),
-            LayerStore::Sealed(store) => store.as_arena_ptr(),
-        }
-    }
-
-    fn heap_bytes(&self) -> usize {
-        match self {
-            LayerStore::Open(Some(builder)) => builder.heap_bytes(),
-            LayerStore::Open(None) => 0,
-            LayerStore::Sealed(store) => store.arena_bytes(),
-        }
-    }
-
-    #[inline]
-    fn is_open(&self) -> bool {
-        matches!(self, LayerStore::Open(_))
-    }
 }
 
 #[derive(Clone)]
@@ -110,7 +77,7 @@ struct IndexLayer {
     // First `files` / `dirs` index owned by this layer.
     files_start: usize,
     dirs_start: usize,
-    store: LayerStore,
+    sealed: Option<Arc<ChunkedPathStore>>,
     // Files sorted by `(dir, name)`, so lookups can binary search. Unsorted
     // layers are looked up through `index`.
     sorted: bool,
@@ -118,12 +85,11 @@ struct IndexLayer {
     dir_index: PathIndex,
 }
 
-// Overlays above the base scan in storage order. Each owns a contiguous range
-// of `files`/`dirs` plus its own path arena. Ids never move between layers. The
-// open layer sits right below the session layer, so appends only move the session.
+// The session and current explicit ID share a single mutable path store.
 #[derive(Clone)]
 pub(crate) struct LayerStack {
     layers: Vec<IndexLayer>,
+    overrides: Option<ChunkedPathStoreBuilder>,
 }
 
 impl LayerStack {
@@ -134,13 +100,16 @@ impl LayerStack {
             label: Some(SESSION_LAYER_LABEL.into()),
             files_start,
             dirs_start,
-            store: LayerStore::Open(None),
+            sealed: None,
             sorted: false,
             index: PathIndex::default(),
             dir_index: PathIndex::default(),
         });
 
-        Self { layers }
+        Self {
+            layers,
+            overrides: None,
+        }
     }
 
     #[inline]
@@ -148,36 +117,35 @@ impl LayerStack {
         let mut arenas = LayerArenas::uniform(ArenaPtr::null());
         arenas.ptrs[0] = base;
         for layer in &self.layers {
-            arenas.ptrs[layer.id as usize] = layer.store.arena_ptr();
+            arenas.ptrs[layer.id as usize] = self.arena(layer);
         }
 
         arenas
     }
 
-    // Session arena, backing the legacy two-arena view exposed through
-    // `FFFStringStorage::overflow_arena`.
-    #[inline]
+    fn arena(&self, layer: &IndexLayer) -> ArenaPtr {
+        layer
+            .sealed
+            .as_ref()
+            .map_or_else(|| self.top_arena(), |store| store.as_arena_ptr())
+    }
+
     pub fn top_arena(&self) -> ArenaPtr {
-        self.layers
-            .last()
-            .map(|l| l.store.arena_ptr())
-            .unwrap_or(ArenaPtr::null())
+        self.overrides
+            .as_ref()
+            .map_or_else(ArenaPtr::null, ChunkedPathStoreBuilder::as_arena_ptr)
     }
 
-    pub fn session_builder(&mut self) -> &mut ChunkedPathStoreBuilder {
-        self.builder(SESSION_LAYER)
-            .expect("the session layer is always open")
-    }
-
-    // Path builder of an open layer, allocated on first use.
     pub fn builder(&mut self, id: LayerId) -> Option<&mut ChunkedPathStoreBuilder> {
         let layer = self.layer_mut(id)?;
-        let LayerStore::Open(slot) = &mut layer.store else {
+        if layer.sealed.is_some() {
             return None;
-        };
+        }
         layer.sorted = false;
-
-        Some(slot.get_or_insert_with(|| ChunkedPathStoreBuilder::new(MAX_OVERFLOW_FILES)))
+        Some(
+            self.overrides
+                .get_or_insert_with(|| ChunkedPathStoreBuilder::new(MAX_OVERFLOW_FILES)),
+        )
     }
 
     // Newest layer opened by `create_layer` that still accepts paths.
@@ -185,7 +153,7 @@ impl LayerStack {
         self.layers
             .iter()
             .rev()
-            .find(|l| l.id != SESSION_LAYER && l.store.is_open())
+            .find(|l| l.id != SESSION_LAYER && l.sealed.is_none())
             .map(|l| l.id)
     }
 
@@ -198,7 +166,7 @@ impl LayerStack {
     }
 
     pub fn insert_open(&mut self, id: LayerId, label: Option<&str>) {
-        self.insert(id, label.map(Box::from), LayerStore::Open(None), false);
+        self.insert(id, label.map(Box::from), None, false);
     }
 
     // The caller sorts the inserted range before any lookup reaches it when
@@ -210,17 +178,23 @@ impl LayerStack {
         store: Arc<ChunkedPathStore>,
         sorted: bool,
     ) {
-        self.insert(id, label, LayerStore::Sealed(store), sorted);
+        self.insert(id, label, Some(store), sorted);
     }
 
     // New layers start empty below the open layer, or below the session layer
     // when none is open.
-    fn insert(&mut self, id: LayerId, label: Option<Box<str>>, store: LayerStore, sorted: bool) {
+    fn insert(
+        &mut self,
+        id: LayerId,
+        label: Option<Box<str>>,
+        sealed: Option<Arc<ChunkedPathStore>>,
+        sorted: bool,
+    ) {
         debug_assert!(id != SESSION_LAYER && self.index_of(id).is_none());
         let at = self
             .layers
             .iter()
-            .position(|l| l.id != SESSION_LAYER && l.store.is_open())
+            .position(|l| l.id != SESSION_LAYER && l.sealed.is_none())
             .unwrap_or(self.layers.len() - 1);
         let next = &self.layers[at];
         let layer = IndexLayer {
@@ -228,7 +202,7 @@ impl LayerStack {
             label,
             files_start: next.files_start,
             dirs_start: next.dirs_start,
-            store,
+            sealed,
             sorted,
             index: PathIndex::default(),
             dir_index: PathIndex::default(),
@@ -274,7 +248,7 @@ impl LayerStack {
         let mut ranges = LayerRanges::new();
         for (i, layer) in self.layers.iter().enumerate() {
             let (start, end) = self.range_at(i, files_len, |l| l.files_start);
-            ranges.push((start, end, layer.id, layer.store.arena_ptr()));
+            ranges.push((start, end, layer.id, self.arena(layer)));
         }
 
         ranges
@@ -300,35 +274,30 @@ impl LayerStack {
         (start_of(&self.layers[idx]).min(end), end)
     }
 
-    pub fn seal(&mut self, id: LayerId) {
-        let Some(layer) = self.layer_mut(id) else {
-            return;
-        };
-
-        if let LayerStore::Open(slot) = &mut layer.store {
-            let sealed = slot
-                .take()
-                .map(|builder| builder.finish())
-                .unwrap_or_else(ChunkedPathStore::empty);
-
-            layer.store = LayerStore::Sealed(Arc::new(sealed));
-        }
+    pub fn seal(&mut self, id: LayerId, store: ChunkedPathStore) {
+        debug_assert_eq!(self.open_layer(), Some(id));
+        self.layer_mut(id).unwrap().sealed = Some(Arc::new(store));
     }
 
-    // Makes a sealed layer writable again; a shared arena is copied first.
-    pub fn reopen(&mut self, id: LayerId) {
-        let Some(layer) = self.layer_mut(id) else {
-            return;
-        };
+    pub fn replace_overrides(&mut self, builder: ChunkedPathStoreBuilder) {
+        self.overrides = Some(builder);
+    }
 
-        let store = std::mem::replace(&mut layer.store, LayerStore::Open(None));
-        layer.store = match store {
-            LayerStore::Sealed(store) => {
-                let owned = Arc::try_unwrap(store).unwrap_or_else(|arc| (*arc).clone());
-                LayerStore::Open(Some(ChunkedPathStoreBuilder::from_store(owned, 0)))
-            }
-            open => open,
-        };
+    pub fn take_overrides(&mut self) -> Option<ChunkedPathStoreBuilder> {
+        self.overrides.take()
+    }
+
+    pub fn restore_open(
+        &mut self,
+        id: LayerId,
+        label: Option<Box<str>>,
+        store: Arc<ChunkedPathStore>,
+    ) {
+        assert!(self.overrides.is_none());
+        self.overrides = Some(ChunkedPathStoreBuilder::from_store(Arc::unwrap_or_clone(
+            store,
+        )));
+        self.insert(id, label, None, false);
     }
 
     pub fn set_sorted(&mut self, id: LayerId, sorted: bool) {
@@ -347,38 +316,27 @@ impl LayerStack {
             .and_then(|idx| self.layers[idx].label.clone())
     }
 
-    // Arena of `id` as a shareable store; an open layer's arena is copied.
-    pub fn store_snapshot(&self, id: LayerId) -> Option<Arc<ChunkedPathStore>> {
-        let idx = self.index_of(id)?;
-        Some(match &self.layers[idx].store {
-            LayerStore::Sealed(store) => Arc::clone(store),
-            LayerStore::Open(Some(builder)) => Arc::new(builder.clone().finish()),
-            LayerStore::Open(None) => Arc::new(ChunkedPathStore::empty()),
-        })
+    pub fn sealed(&self, id: LayerId) -> Option<&Arc<ChunkedPathStore>> {
+        self.layers[self.index_of(id)?].sealed.as_ref()
     }
 
-    // Consumes the stack as `(id, arena, open)` in storage order. Each arena comes
-    // out uniquely owned unless a snapshot clone of it is still alive.
-    pub fn into_stores(self) -> Vec<(LayerId, Arc<ChunkedPathStore>, bool)> {
-        self.layers
-            .into_iter()
-            .map(|layer| {
-                let open = layer.store.is_open();
-                let store = match layer.store {
-                    LayerStore::Sealed(store) => store,
-                    LayerStore::Open(Some(builder)) => Arc::new(builder.finish()),
-                    LayerStore::Open(None) => Arc::new(ChunkedPathStore::empty()),
-                };
-                (layer.id, store, open)
-            })
-            .collect()
+    fn arena_bytes(&self, layer: &IndexLayer) -> usize {
+        if let Some(store) = &layer.sealed {
+            return store.arena_bytes();
+        }
+        // Count the shared allocation once, against the active explicit ID if present.
+        if layer.id == SESSION_LAYER && self.open_layer().is_some() {
+            return 0;
+        }
+        self.overrides
+            .as_ref()
+            .map_or(0, ChunkedPathStoreBuilder::heap_bytes)
     }
 
     pub fn overlay_arena_bytes(&self) -> usize {
-        self.layers.iter().map(|l| l.store.heap_bytes()).sum()
+        self.layers.iter().map(|l| self.arena_bytes(l)).sum()
     }
 
-    // Ordered by id, so the session layer comes first.
     pub fn info(&self, files: &[crate::types::FileItem], dirs_len: usize) -> Vec<LayerInfo> {
         let files_len = files.len();
         let mut info: Vec<LayerInfo> = self
@@ -394,8 +352,8 @@ impl LayerStack {
                     file_count: end - start,
                     live_file_count: files[start..end].iter().filter(|f| !f.is_deleted()).count(),
                     dir_count: dir_end - dir_start,
-                    arena_bytes: layer.store.heap_bytes(),
-                    is_open: layer.store.is_open(),
+                    arena_bytes: self.arena_bytes(layer),
+                    is_open: layer.sealed.is_none(),
                 }
             })
             .collect();
@@ -428,10 +386,6 @@ impl std::fmt::Debug for LayerStack {
 mod tests {
     use super::*;
 
-    fn add(stack: &mut LayerStack, id: LayerId, path: &str) {
-        stack.builder(id).unwrap().add_dir_immediate(path);
-    }
-
     #[test]
     fn starts_with_the_session_layer_open() {
         let stack = LayerStack::new(10, 3);
@@ -455,10 +409,11 @@ mod tests {
     fn sealing_keeps_the_arena_addressable() {
         let mut stack = LayerStack::new(0, 0);
         stack.insert_open(2, None);
-        add(&mut stack, 2, "src/");
+        stack.builder(2).unwrap().add_dir_immediate("src/");
         let bytes_open = stack.overlay_arena_bytes();
 
-        stack.seal(2);
+        let store = stack.take_overrides().unwrap().finish();
+        stack.seal(2, store);
 
         assert!(bytes_open > 0);
         assert_eq!(stack.overlay_arena_bytes(), bytes_open);
@@ -468,32 +423,27 @@ mod tests {
     }
 
     #[test]
-    fn reopening_keeps_existing_paths() {
+    fn session_and_explicit_id_share_the_override_arena() {
         let mut stack = LayerStack::new(0, 0);
-        stack.insert_open(2, None);
-        let path = stack.builder(2).unwrap().add_dir_immediate("src/");
-        stack.seal(2);
-
-        stack.reopen(2);
-        stack.builder(2).unwrap().add_dir_immediate("docs/");
-
-        let mut buf = [0u8; crate::simd_path::PATH_BUF_SIZE];
-        let arena = stack.arenas(ArenaPtr::null()).get(2);
-        assert_eq!(path.read_to_buf(arena, &mut buf), "src/");
-        assert_eq!(stack.open_layer(), Some(2));
-    }
-
-    #[test]
-    fn arenas_are_distinct_per_layer() {
-        let mut stack = LayerStack::new(0, 0);
-        add(&mut stack, SESSION_LAYER, "src/");
+        let src = stack
+            .builder(SESSION_LAYER)
+            .unwrap()
+            .add_dir_immediate("src/");
         stack.insert_open(2, Some("second"));
-        add(&mut stack, 2, "docs/");
+        let docs = stack.builder(2).unwrap().add_dir_immediate("docs/");
 
         let base = [0u8; 16];
         let arenas = stack.arenas(ArenaPtr::new(base.as_ptr(), std::ptr::null()));
         assert_eq!(arenas.base().as_ptr(), base.as_ptr());
-        assert_ne!(arenas.get(1).as_ptr(), arenas.get(2).as_ptr());
+        let session = arenas.get(SESSION_LAYER);
+        assert!(!session.as_ptr().is_null());
+        assert_eq!(session.as_ptr(), arenas.get(2).as_ptr());
+        assert!(src.equals(session, "src/"));
+        assert!(docs.equals(arenas.get(2), "docs/"));
+        assert_eq!(
+            stack.overlay_arena_bytes(),
+            stack.overrides.as_ref().unwrap().heap_bytes()
+        );
     }
 
     #[test]
@@ -550,7 +500,7 @@ mod tests {
         while let Some(id) = stack.free_id() {
             // `create_layer` seals the open layer first.
             if let Some(open) = stack.open_layer() {
-                stack.seal(open);
+                stack.seal(open, ChunkedPathStore::empty());
             }
             stack.insert_open(id, None);
             ids.push(id);
@@ -590,12 +540,16 @@ mod tests {
     }
 
     #[test]
-    fn arena_lookup_is_bounded_for_out_of_range_ids() {
-        let base = [0u8; 16];
-        let arenas = LayerArenas::uniform(ArenaPtr::new(base.as_ptr(), std::ptr::null()));
-
-        for layer in 0..=u8::MAX {
-            assert_eq!(arenas.get(layer).as_ptr(), base.as_ptr());
+    fn arena_lookup_uses_only_layer_bits() {
+        let slots = [0u8; MAX_INDEX_LAYERS];
+        let arenas = LayerArenas {
+            ptrs: std::array::from_fn(|i| ArenaPtr::new(&slots[i], std::ptr::null())),
+        };
+        for id in 0..=u8::MAX {
+            assert_eq!(
+                arenas.get(id).as_ptr(),
+                std::ptr::from_ref(&slots[id as usize % MAX_INDEX_LAYERS])
+            );
         }
     }
 }

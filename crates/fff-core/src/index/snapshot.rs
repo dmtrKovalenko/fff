@@ -186,7 +186,7 @@ impl LayerBuilder {
                 None,
                 entry.binary,
             );
-            file.size_needs_stat = entry.size == 0;
+            file.set_size_needs_stat(entry.size == 0);
             file.mark_definition_language(&entry.path);
             file.set_path(store.add_file_immediate(&entry.path, entry.filename_offset));
             file.parent_dir_index = dir_idx;
@@ -620,7 +620,7 @@ impl LayerSnapshot {
 
             path.filename_offset = offset;
             let mut file = FileItem::new_raw(offset, size, modified, None, binary);
-            file.size_needs_stat = size == 0;
+            file.set_size_needs_stat(size == 0);
             file.mark_definition_language(text);
             file.set_path(path);
             file.parent_dir_index = parent_dir_index;

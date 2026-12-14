@@ -16,7 +16,6 @@ pub(super) enum Fallback {
     Assignment,
     CFunction,
     Shell,
-    Haskell,
 }
 
 macro_rules! languages {
@@ -71,7 +70,7 @@ macro_rules! languages {
 
         $(super::rules::declaration!($language, $attributes, $fallback, [$($modifier),*], {$($($keyword)|+ => $rule),*});)+
 
-        const _: () = { $(assert!((Language::$language as u8) < 32);)+ };
+        const _: () = { $(assert!((Language::$language as u8) < 16);)+ };
     };
 }
 
@@ -203,13 +202,6 @@ languages! {
             b"extension" => Reject
         }
     },
-    Ruby {
-        extensions: [b"rb", b"rake", b"gemspec", b"ru"],
-        attributes: None,
-        fallback: None,
-        modifiers: [b"private", b"protected", b"public"],
-        rules: { b"def" | b"class" | b"module" => Qualified }
-    },
     Elixir {
         extensions: [b"ex", b"exs"],
         attributes: None,
@@ -254,16 +246,6 @@ languages! {
             b"let" | b"module" | b"external" | b"val" | b"exception" => Name,
             b"type" => MlType
         }
-    },
-    Haskell {
-        extensions: [b"hs"],
-        attributes: None,
-        fallback: Haskell,
-        modifiers: [],
-        rules: {
-            b"data" | b"newtype" | b"type" | b"class" => Name,
-            b"module" => Qualified, b"instance" => Reject
-        }
     }
 }
 
@@ -296,6 +278,11 @@ mod tests {
             "",
             "rs",
             "x.",
+            "file.rb",
+            "file.rake",
+            "file.gemspec",
+            "file.ru",
+            "file.hs",
             "Gemfile",
             "Rakefile",
             "Podfile",

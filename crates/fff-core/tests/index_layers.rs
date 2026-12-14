@@ -575,3 +575,42 @@ fn detached_paths_are_checked_after_a_rescan() {
             .is_err()
     );
 }
+
+#[test]
+fn mixed_overrides_export_separately_and_freeze_without_session_paths() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let mut p = picker(root);
+    let first = p.create_layer(Some("one")).unwrap();
+    let explicit = "explicit-only-01/virtual.rs";
+    let watched = "watcher-only-002/actual.rs";
+    p.add_entries([IndexEntry::new(explicit)]).unwrap();
+    add(&mut p, root, watched);
+    let check = |p: &FilePicker| {
+        for (id, path, excluded) in [
+            (first, explicit, watched),
+            (SESSION_LAYER, watched, explicit),
+        ] {
+            let snapshot = p.export_layer(id).unwrap();
+            let mut bytes = Vec::new();
+            snapshot.write_to(&mut bytes).unwrap();
+            assert!(!bytes.windows(16).any(|w| w == &excluded.as_bytes()[..16]));
+            let saved = LayerSnapshot::from_bytes(&bytes).unwrap();
+            assert_eq!(saved.relative_paths().collect::<Vec<_>>(), [path]);
+            let file = p.files_in_layer(id)[0].clone();
+            assert_eq!(file.relative_path(p), path);
+        }
+    };
+    check(&p);
+    let next = p.create_layer(Some("two")).unwrap();
+    check(&p);
+    p.add_entries([IndexEntry::new("more/new.rs")]).unwrap();
+    add(&mut p, root, "watcher/second.rs");
+    p.collect_files().unwrap();
+    assert_eq!(p.current_layer(), next);
+    assert_eq!(p.files_in_layer(first)[0].relative_path(&p), explicit);
+    assert_eq!(p.files_in_layer(next)[0].relative_path(&p), "more/new.rs");
+    assert!(p.get_file_by_path(root.join(watched)).is_some());
+    p.add_entries([IndexEntry::new("more/last.rs")]).unwrap();
+    assert_eq!(p.files_in_layer(next).len(), 2);
+}

@@ -2005,7 +2005,7 @@ impl FilePicker {
 
         file.update_metadata(&self.cache_budget, modified_time, Some(size));
 
-        if file.size_needs_stat {
+        if file.size_needs_stat() {
             // Keep restored paths on the checked opener even after a watcher update.
             if indexable && let Some(overlay) = overlay {
                 overlay.write().invalidate_file(pos);
@@ -2103,7 +2103,7 @@ impl FilePicker {
         let chunked = self
             .sync_data
             .layers
-            .session_builder()
+            .builder(SESSION_LAYER)?
             .add_file_immediate(rel_path, file_item.path.filename_offset);
 
         file_item.set_path(chunked);

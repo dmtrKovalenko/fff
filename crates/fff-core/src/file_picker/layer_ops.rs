@@ -12,7 +12,7 @@ use super::{FilePicker, FileSync, is_indexable};
 use crate::constants::{MAX_OVERFLOW_FILES, PATH_BUF_SIZE};
 use crate::error::Error;
 use crate::frecency::FrecencyTracker;
-use crate::index::layers::{LayerId, LayerInfo, LayerStack, SESSION_LAYER};
+use crate::index::layers::{LayerArenas, LayerId, LayerInfo, LayerStack, SESSION_LAYER};
 use crate::index::snapshot::{
     IndexEntry, LayerSnapshot, SnapshotLayout, dir_name_key, filename_offset, last_segment_offset,
     normalize_relative_path,
@@ -33,12 +33,30 @@ impl FileSync {
         Ok(id)
     }
 
-    // Sealing drops the layer's chunk dedup table, keeping only the packed arena.
     fn seal_open_layer(&mut self) {
-        if let Some(id) = self.layers.open_layer() {
-            self.sort_layer(id);
-            self.layers.seal(id);
-        }
+        let Some(id) = self.layers.open_layer() else {
+            return;
+        };
+        self.sort_layer(id);
+        let (a, b) = self.layers.file_range(id, self.files.len()).unwrap();
+        let (c, d) = self.layers.dir_range(id, self.dirs.len()).unwrap();
+        // The session is always last. Without watcher paths we can freeze in place.
+        let store = if b == self.files.len() && d == self.dirs.len() {
+            self.layers
+                .take_overrides()
+                .map_or_else(ChunkedPathStore::empty, ChunkedPathStoreBuilder::finish)
+        } else {
+            let arenas = self.layer_arenas();
+            let sealed = pack_paths(&mut self.files[a..b], &mut self.dirs[c..d], arenas);
+            let session = pack_paths(&mut self.files[b..], &mut self.dirs[d..], arenas);
+            for layer in [id, SESSION_LAYER] {
+                self.detached_files[layer as usize].take();
+                self.detached_dirs[layer as usize].take();
+            }
+            self.layers.replace_overrides(session);
+            sealed.finish()
+        };
+        self.layers.seal(id, store);
     }
 
     // Sorting by `(dir, name)` turns every later lookup into a binary search.
@@ -120,7 +138,7 @@ impl FileSync {
         // Tombstoning already evicted the old cached contents.
         let file = &mut self.files[index];
         file.size = size;
-        file.size_needs_stat = true;
+        file.set_size_needs_stat(true);
         file.modified = modified;
         file.set_binary(binary);
         if index < self.indexable_count
@@ -224,7 +242,7 @@ impl FileSync {
 
             let mut file =
                 FileItem::new_raw(offset, entry.size, entry.modified, None, entry.binary);
-            file.size_needs_stat = true;
+            file.set_size_needs_stat(true);
             file.mark_definition_language(path);
             file.set_path(builder.add_file_immediate(path, offset));
             file.set_layer(layer);
@@ -272,12 +290,14 @@ impl FileSync {
             dirs,
             layout,
         } = snapshot;
-        let arena = store.as_arena_ptr();
         let (files_len, dirs_len) = (self.files.len(), self.dirs.len());
-        // Registered up front so lookups below can resolve the new dirs' arena.
-        self.layers
-            .insert_sealed(id, label, store, layout == SnapshotLayout::Sorted);
-
+        if attach == (Attach::Adopt { open: true }) {
+            self.layers.restore_open(id, label, store);
+        } else {
+            self.layers
+                .insert_sealed(id, label, store, layout == SnapshotLayout::Sorted);
+        }
+        let arena = self.layer_arenas().get(id);
         let mut dir_map: Vec<u32> = Vec::with_capacity(dirs.len());
         let mut dir_buf = [0u8; PATH_BUF_SIZE];
         for mut dir in dirs {
@@ -325,8 +345,8 @@ impl FileSync {
                 file.size = existing.size;
                 file.modified = existing.modified;
                 file.set_binary(existing.is_binary());
-                file.size_needs_stat = existing.size_needs_stat;
-                file.pending_binary = !existing.is_binary();
+                file.set_size_needs_stat(existing.size_needs_stat());
+                file.set_pending_binary(!existing.is_binary());
                 self.shadowed_base_files.push(idx);
                 existing.set_deleted(true);
                 self.live_count -= 1;
@@ -346,26 +366,22 @@ impl FileSync {
         self.settle_appended(id, files_len, dirs_len);
         // Every sealed layer must be binary searchable.
         self.sort_layer(id);
-        if attach == (Attach::Adopt { open: true }) {
-            self.layers.reopen(id);
-        }
 
         added
     }
 
-    // Live files of `layer` (0 = base) as a self-contained snapshot; the arena
-    // is shared unless the layer's dirs live in another layer's arena.
     fn export_layer(&self, layer: LayerId) -> Option<LayerSnapshot> {
         if layer == 0 {
             return self.export_base();
         }
-
-        let export = self.export_layer_parts(layer)?;
-        let store = self.layers.store_snapshot(layer)?;
-        Some(export.into_snapshot(store, &self.dirs, |_| false))
+        self.export_overlay(layer, |_| false)
     }
 
-    fn export_layer_parts(&self, layer: LayerId) -> Option<LayerExport> {
+    fn export_overlay(
+        &self,
+        layer: LayerId,
+        known: impl Fn(&str) -> bool,
+    ) -> Option<LayerSnapshot> {
         let (start, end) = self.layers.file_range(layer, self.files.len())?;
         let (dir_start, dir_end) = self.layers.dir_range(layer, self.dirs.len())?;
         let arenas = self.layer_arenas();
@@ -373,56 +389,66 @@ impl FileSync {
         // Local dir table: the layer's own dirs plus every foreign parent.
         let mut local_of: AHashMap<u32, u32> = AHashMap::new();
         let mut local_dirs: Vec<(String, u32)> = Vec::new();
-        let mut register = |global: u32, dirs: &StableVec<DirItem>| -> Option<u32> {
-            if let Some(&local) = local_of.get(&global) {
-                return Some(local);
+        let mut register = |global: u32| -> Option<()> {
+            if let std::collections::hash_map::Entry::Vacant(slot) = local_of.entry(global) {
+                let dir = self.dirs.get(global as usize)?;
+                local_dirs.push((dir.relative_path(arenas.get(dir.layer_id())), global));
+                slot.insert(u32::MAX);
             }
-            let dir = dirs.get(global as usize)?;
-            let local = local_dirs.len() as u32;
-            local_dirs.push((dir.relative_path(arenas.get(dir.layer_id())), global));
-            local_of.insert(global, local);
-            Some(local)
+            Some(())
         };
 
         for global in dir_start..dir_end {
             if !self.dirs[global].is_deleted() {
-                register(global as u32, &self.dirs);
+                register(global as u32);
             }
         }
         let mut files: Vec<FileItem> = Vec::with_capacity(end - start);
         for file in self.files[start..end].iter().filter(|f| !f.is_deleted()) {
-            let Some(local) = register(self.dir_slot(file.parent_dir_index) as u32, &self.dirs)
-            else {
+            let global = self.dir_slot(file.parent_dir_index) as u32;
+            let Some(()) = register(global) else {
                 continue;
             };
             let mut copy = file.clone();
-            copy.parent_dir_index = local;
-            copy.set_layer(0);
+            copy.parent_dir_index = global;
             files.push(copy);
         }
 
-        // Sorted local table, remapping the parents assigned above.
-        let mut order: Vec<u32> = (0..local_dirs.len() as u32).collect();
-        order.sort_unstable_by(|&a, &b| local_dirs[a as usize].0.cmp(&local_dirs[b as usize].0));
-        let mut sorted_pos = vec![0u32; local_dirs.len()];
-        for (pos, &old) in order.iter().enumerate() {
-            sorted_pos[old as usize] = pos as u32;
+        local_dirs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let mut store = self.layers.sealed(layer).cloned();
+        let mut dirs = Vec::with_capacity(local_dirs.len());
+        for (path, global) in local_dirs {
+            let dir = &self.dirs[global as usize];
+            let slot = local_of.get_mut(&global).unwrap();
+            if dir.layer_id() != layer {
+                if known(&path) {
+                    continue;
+                }
+                store = None;
+            }
+            *slot = dirs.len() as u32;
+            dirs.push(dir.clone());
         }
+        let store =
+            store.unwrap_or_else(|| Arc::new(pack_paths(&mut files, &mut dirs, arenas).finish()));
         for file in &mut files {
-            file.parent_dir_index = sorted_pos[file.parent_dir_index as usize];
+            file.parent_dir_index = local_of[&file.parent_dir_index];
+            file.set_layer(0);
         }
-
-        let dirs = order
-            .iter()
-            .map(|&i| std::mem::take(&mut local_dirs[i as usize]))
-            .collect();
-
-        Some(LayerExport {
-            layer,
+        for dir in &mut dirs {
+            dir.set_layer(0);
+            dir.set_deleted(false);
+        }
+        Some(LayerSnapshot {
             label: self.layers.label(layer),
+            store,
             files,
             dirs,
-            sorted: self.layers.is_sorted(layer),
+            layout: if self.layers.is_sorted(layer) {
+                SnapshotLayout::Sorted
+            } else {
+                SnapshotLayout::Unsorted
+            },
         })
     }
 
@@ -472,23 +498,12 @@ impl FileSync {
     // Moves every explicit layer of `old` onto this sync with its id, label and
     // open state. The session layer stays behind: a rescan re-discovers its files.
     pub(super) fn adopt_overlays(&mut self, old: &mut FileSync) {
-        let exports: Vec<(LayerId, Option<LayerExport>)> = old
-            .layers
-            .ids()
-            .filter(|&id| id != SESSION_LAYER)
-            .map(|id| (id, old.export_layer_parts(id)))
-            .collect();
-        // Taking the stack leaves each arena uniquely owned, so a layer with
-        // foreign dirs reopens it in place instead of copying it.
-        let base_only = LayerStack::new(old.base_count, old.base_dirs_count);
-        let mut stores = std::mem::replace(&mut old.layers, base_only).into_stores();
-        for (id, export) in exports {
-            let (Some(export), Some(pos)) = (export, stores.iter().position(|s| s.0 == id)) else {
+        for id in old.layers.ids().filter(|&id| id != SESSION_LAYER) {
+            let Some(snapshot) = old.export_overlay(id, |dir| self.find_dir_index(dir).is_some())
+            else {
                 continue;
             };
-            let (_, store, open) = stores.swap_remove(pos);
-            let snapshot =
-                export.into_snapshot(store, &old.dirs, |dir| self.find_dir_index(dir).is_some());
+            let open = old.layers.open_layer() == Some(id);
             self.ensure_capacity(snapshot.files.len(), snapshot.dirs.len());
             let added = self.attach_snapshot(id, snapshot, Attach::Adopt { open });
             debug!(layer = id, added, "Adopted index layer across rescan");
@@ -605,76 +620,6 @@ enum Attach {
     Adopt { open: bool },
 }
 
-// An exported layer minus its arena, so the arena can be handed over once
-// the source stack has been consumed.
-struct LayerExport {
-    layer: LayerId,
-    label: Option<Box<str>>,
-    files: Vec<FileItem>,
-    // `(path, global dir index)` sorted by path.
-    dirs: Vec<(String, u32)>,
-    sorted: bool,
-}
-
-impl LayerExport {
-    // Own dirs keep their paths in `store`. A foreign parent is copied into it
-    // unless `known` says the target index has it: attaching then finds it by
-    // path, so repeated rescans do not grow the arena.
-    fn into_snapshot(
-        self,
-        store: Arc<ChunkedPathStore>,
-        dirs: &StableVec<DirItem>,
-        known: impl Fn(&str) -> bool,
-    ) -> LayerSnapshot {
-        let mut store = Some(store);
-        let mut builder: Option<ChunkedPathStoreBuilder> = None;
-        let mut slots = Vec::with_capacity(self.dirs.len());
-        let mut kept = Vec::with_capacity(self.dirs.len());
-        for (path, global) in &self.dirs {
-            let dir = &dirs[*global as usize];
-            let item = if dir.layer_id() == self.layer {
-                let mut dir = dir.clone();
-                dir.set_layer(0);
-                dir.set_deleted(false);
-                dir
-            } else if known(path) {
-                slots.push(u32::MAX);
-                continue;
-            } else {
-                let builder = builder.get_or_insert_with(|| {
-                    let store = store.take().expect("the arena is taken once");
-                    let owned = Arc::try_unwrap(store).unwrap_or_else(|arc| (*arc).clone());
-                    ChunkedPathStoreBuilder::from_store(owned, 0)
-                });
-                DirItem::new(builder.add_dir_immediate(path), last_segment_offset(path))
-            };
-            slots.push(kept.len() as u32);
-            kept.push(item);
-        }
-
-        let mut files = self.files;
-        for file in &mut files {
-            file.parent_dir_index = slots[file.parent_dir_index as usize];
-        }
-        let store = match builder {
-            Some(builder) => Arc::new(builder.finish()),
-            None => store.expect("the arena is kept when no dir was copied"),
-        };
-
-        LayerSnapshot {
-            label: self.label,
-            store,
-            files,
-            dirs: kept,
-            layout: if self.sorted {
-                SnapshotLayout::Sorted
-            } else {
-                SnapshotLayout::Unsorted
-            },
-        }
-    }
-}
-
 impl FilePicker {
     /// Seals the open layer and opens a new one for [`add_entries`](Self::add_entries),
     /// returning its id.
@@ -785,9 +730,9 @@ impl FilePicker {
             let path = base.path.read_to_buf(arena, &mut buf);
             if let Some(slot) = sync.find_relative_path_index(path)
                 && let Some(file) = sync.files.get_mut(slot)
-                && file.pending_binary
+                && file.pending_binary()
             {
-                file.pending_binary = false;
+                file.set_pending_binary(false);
                 file.set_binary(binary);
             }
         }
@@ -900,6 +845,24 @@ impl FilePicker {
 
         Ok(())
     }
+}
+
+fn pack_paths(
+    files: &mut [FileItem],
+    dirs: &mut [DirItem],
+    arenas: LayerArenas,
+) -> ChunkedPathStoreBuilder {
+    let mut builder = ChunkedPathStoreBuilder::new(files.len());
+    let mut buf = [0; PATH_BUF_SIZE];
+    for file in files {
+        let path = file.path.read_to_buf(arenas.get(file.layer_id()), &mut buf);
+        file.path = builder.add_file_immediate(path, file.path.filename_offset);
+    }
+    for dir in dirs {
+        let path = dir.path.read_to_buf(arenas.get(dir.layer_id()), &mut buf);
+        dir.path = builder.add_dir_immediate(path);
+    }
+    builder
 }
 
 fn ancestor_dirs(parent: &str) -> impl Iterator<Item = &str> {

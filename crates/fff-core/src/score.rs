@@ -2134,7 +2134,8 @@ mod filename_bonus_tests {
         let mut layers = crate::index::layers::LayerStack::new(1, 0);
         overflow[0].set_path(
             layers
-                .session_builder()
+                .builder(crate::SESSION_LAYER)
+                .unwrap()
                 .add_file_immediate(overflow_path, 6),
         );
         overflow[0].set_layer(crate::SESSION_LAYER);

@@ -109,7 +109,7 @@ where
             }
             name = self.identifier()?;
         }
-        if matches!(Self::LANGUAGE, Language::Ruby | Language::Elixir)
+        if Self::LANGUAGE == Language::Elixir
             && matches!(self.line.get(self.pos), Some(b'?' | b'!'))
         {
             self.pos += 1;
@@ -193,19 +193,6 @@ where
                     return None;
                 }
                 Some(name)
-            }
-            Fallback::Haskell => {
-                if name.start != 0 {
-                    return None;
-                }
-                if self.eat(b"::") {
-                    return Some(name);
-                }
-                let equals = memchr::memchr(b'=', &self.line[self.pos..])? + self.pos;
-                let assignment = self.line.get(equals + 1) != Some(&b'=')
-                    && self.line.get(equals + 1) != Some(&b'>')
-                    && !self.line[self.pos..equals].contains(&b'-');
-                assignment.then_some(name)
             }
         }
     }
