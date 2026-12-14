@@ -1192,6 +1192,7 @@ pub(crate) fn build_bigram_index(
     base_path: &std::path::Path,
     arena: crate::simd_path::ArenaPtr,
     pool: &rayon::ThreadPool,
+    follow_symlinks: bool,
 ) -> BigramFilter {
     let builder = BigramIndexBuilder::new(files.len());
     let skip_builder = BigramIndexBuilder::new(files.len());
@@ -1232,18 +1233,34 @@ pub(crate) fn build_bigram_index(
 
                         READ_BUF.with(|read_cell| {
                             let mut buf = read_cell.borrow_mut();
-                            let want = (file.size as usize).min(MAX_INDEXABLE_FILE_SIZE);
-                            if buf.len() < want {
-                                buf.resize(want, 0);
-                            }
-                            let bytes = &mut buf[..want];
-                            if let Err(size) =
+                            let result = if file.size_needs_stat {
+                                file.read_current_file(
+                                    arena,
+                                    base_path,
+                                    base_dir.as_ref(),
+                                    follow_symlinks,
+                                    MAX_INDEXABLE_FILE_SIZE as u64,
+                                    &mut buf,
+                                )
+                                .map(|()| buf.as_slice())
+                                .ok_or(file.size)
+                            } else {
+                                let want = (file.size as usize).min(MAX_INDEXABLE_FILE_SIZE);
+                                if buf.len() < want {
+                                    buf.resize(want, 0);
+                                }
+                                let bytes = &mut buf[..want];
                                 file.read_for_index(base_path, arena, base_dir.as_ref(), bytes)
-                            {
-                                incomplete.lock().push((base_idx + offset, size));
-                                block.push(None);
-                                return;
-                            }
+                                    .map(|()| &*bytes)
+                            };
+                            let bytes = match result {
+                                Ok(bytes) => bytes,
+                                Err(size) => {
+                                    incomplete.lock().push((base_idx + offset, size));
+                                    block.push(None);
+                                    return;
+                                }
+                            };
                             let binary = crate::types::detect_binary_content(bytes);
                             file.set_binary(binary);
                             if !binary
@@ -1310,7 +1327,8 @@ pub(crate) fn sniff_binary_for_non_indexable(
 
         let file_index = file_offset + i;
         // check only the files that we are able to grep
-        if file.size == 0
+        if file.size_needs_stat
+            || file.size == 0
             || file.size > constants::MAX_FFFILE_SIZE
             || known_text
                 .get(file_index / 64)
@@ -1320,7 +1338,7 @@ pub(crate) fn sniff_binary_for_non_indexable(
         }
 
         let abs = file.write_absolute_path(arena, base_path, &mut path_buf);
-        file.detect_binary_per_byte(abs, &mut chunk);
+        file.detect_binary_per_byte(&abs, &mut chunk);
     }
 }
 
@@ -1832,6 +1850,7 @@ mod tests {
             base,
             store.as_arena_ptr(),
             &crate::parallelism::BACKGROUND_THREAD_POOL,
+            false,
         );
         let reference = BigramIndexBuilder::new(files.len());
         let reference_skip = BigramIndexBuilder::new(files.len());
