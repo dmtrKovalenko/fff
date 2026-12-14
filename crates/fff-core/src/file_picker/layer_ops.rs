@@ -73,6 +73,7 @@ impl FileSync {
         ) else {
             return;
         };
+        self.detached_files[id as usize].take();
         let added_files = self.files.len() - files_len;
         let added_dirs = self.dirs.len() - dirs_len;
 
@@ -119,7 +120,7 @@ impl FileSync {
         // Tombstoning already evicted the old cached contents.
         let file = &mut self.files[index];
         file.size = size;
-        file.unknown_size = size == 0;
+        file.size_needs_stat = true;
         file.modified = modified;
         file.set_binary(binary);
         if index < self.indexable_count
@@ -223,7 +224,7 @@ impl FileSync {
 
             let mut file =
                 FileItem::new_raw(offset, entry.size, entry.modified, None, entry.binary);
-            file.unknown_size = entry.size == 0;
+            file.size_needs_stat = true;
             file.mark_definition_language(path);
             file.set_path(builder.add_file_immediate(path, offset));
             file.set_layer(layer);
@@ -302,6 +303,7 @@ impl FileSync {
         for mut file in files {
             if attach == Attach::Import {
                 file.reset_worktree_metadata();
+                file.size_needs_stat = true;
             }
             let path = file.path.read_to_buf(arena, &mut path_buf);
             // A rescan leaves out the parents the index already has.
@@ -323,7 +325,7 @@ impl FileSync {
                 file.size = existing.size;
                 file.modified = existing.modified;
                 file.set_binary(existing.is_binary());
-                file.unknown_size = existing.unknown_size;
+                file.size_needs_stat = existing.size_needs_stat;
                 file.pending_binary = !existing.is_binary();
                 self.shadowed_base_files.push(idx);
                 existing.set_deleted(true);
@@ -531,8 +533,15 @@ impl FileSync {
         let indexable_count = files.partition_point(is_indexable);
 
         // An in-memory snapshot carries the source worktree's status and ranking.
+        let mut name = String::new();
         for file in &mut files {
             file.reset_worktree_metadata();
+            file.size_needs_stat = true;
+            if file.is_binary() {
+                name.clear();
+                file.write_file_name_from_arena(arena, &mut name);
+                file.set_binary(super::is_known_binary_extension_basename(&name));
+            }
         }
         for dir in &dirs {
             dir.reset_frecency();
@@ -572,6 +581,8 @@ impl FileSync {
             overlay_dir_slots: Vec::new(),
             overlay_dir_ids: Vec::new(),
             shadowed_base_files: Vec::new(),
+            detached_files: Default::default(),
+            detached_dirs: Default::default(),
             dirs: StableVec::from_vec_with_reserve(dirs, MAX_OVERFLOW_FILES),
             base_dirs_count,
             live_dirs_count: base_dirs_count,

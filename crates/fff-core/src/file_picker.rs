@@ -97,8 +97,12 @@ pub struct FuzzySearchOptions<'a> {
     pub pagination: PaginationArgs,
 }
 
+type DetachedPaths<T> = [std::sync::OnceLock<ahash::AHashSet<T>>; crate::MAX_INDEX_LAYERS];
+
 #[derive(Debug, Clone)]
 pub(crate) struct FileSync {
+    detached_files: DetachedPaths<crate::simd_path::ChunkedString>,
+    detached_dirs: DetachedPaths<(crate::simd_path::ChunkedString, u16)>,
     pub(crate) git: Option<ScmWorkspace>,
     // Base path re-rooted into the main checkout when indexing a linked git worktree,
     // frecency and query history are keyed by it so all worktrees share one history
@@ -153,6 +157,8 @@ impl FileSync {
             overlay_dir_slots: Vec::new(),
             overlay_dir_ids: Vec::new(),
             shadowed_base_files: Vec::new(),
+            detached_files: Default::default(),
+            detached_dirs: Default::default(),
             dirs: StableVec::from_vec_with_reserve(Vec::new(), MAX_OVERFLOW_FILES),
             base_dirs_count: 0,
             live_dirs_count: 0,
@@ -518,6 +524,7 @@ impl FileSync {
 
     fn push_overlay_dir(&mut self, dir: DirItem) -> Option<u32> {
         let slot = self.dirs.len() as u32;
+        self.detached_dirs[dir.layer_id() as usize].take();
         if !self.dirs.push(dir) {
             return None;
         }
@@ -746,7 +753,7 @@ pub struct FilePicker {
     pub base_path: PathBuf,
     sync_data: FileSync,
     restore_changes: Option<Vec<restore_changes::RestoreChange>>,
-    restored_unindexed: Vec<usize>,
+    pub(crate) restored_unindexed: Vec<usize>,
     pub(crate) signals: ScanSignals,
     pub(crate) background_watcher: Option<BackgroundWatcher>,
     /// Single serialized writer for all git-status updates (scan, watcher,
@@ -792,9 +799,13 @@ impl FFFStringStorage for &FilePicker {
         let files = self.get_files();
         if !files.as_ptr_range().contains(&std::ptr::from_ref(file)) {
             assert!(
-                self.files_in_layer(file.layer_id())
-                    .iter()
-                    .any(|live| live.path == file.path),
+                self.sync_data.detached_files[file.layer_id() as usize]
+                    .get_or_init(|| self
+                        .files_in_layer(file.layer_id())
+                        .iter()
+                        .map(|f| f.path.clone())
+                        .collect())
+                    .contains(&file.path),
                 "file path no longer belongs to this index"
             );
         }
@@ -806,9 +817,13 @@ impl FFFStringStorage for &FilePicker {
         let dirs = &self.sync_data.dirs;
         if !dirs.as_ptr_range().contains(&std::ptr::from_ref(dir)) {
             assert!(
-                self.dirs_in_layer(dir.layer_id()).iter().any(|live| {
-                    live.path == dir.path && live.last_segment_offset() == dir.last_segment_offset()
-                }),
+                self.sync_data.detached_dirs[dir.layer_id() as usize]
+                    .get_or_init(|| self
+                        .dirs_in_layer(dir.layer_id())
+                        .iter()
+                        .map(|d| (d.path.clone(), d.last_segment_offset()))
+                        .collect())
+                    .contains(&(dir.path.clone(), dir.last_segment_offset())),
                 "directory path no longer belongs to this index"
             );
         }
@@ -910,6 +925,7 @@ impl FilePicker {
     }
 
     pub fn get_file_mut(&mut self, index: usize) -> Option<(ArenaPtr, &mut FileItem)> {
+        self.sync_data.detached_files = Default::default();
         self.sync_data.get_file_mut(index)
     }
 
@@ -1934,7 +1950,7 @@ impl FilePicker {
     ) -> Option<(ArenaPtr, &mut FileItem)> {
         let path = path.as_ref();
         let index = self.sync_data.find_file_index(path, &self.base_path);
-        index.and_then(|i| self.sync_data.get_file_mut(i))
+        index.and_then(|i| self.get_file_mut(i))
     }
 
     /// Handle the event of certain file being modified or adds a neww file if it is not added
@@ -1977,6 +1993,7 @@ impl FilePicker {
             }
         };
 
+        let indexable = pos < self.sync_data.indexable_count;
         let (_arena, file) = self.sync_data.get_file_mut(pos)?;
 
         let size = metadata.len();
@@ -1987,6 +2004,17 @@ impl FilePicker {
             .map(|d| d.as_secs());
 
         file.update_metadata(&self.cache_budget, modified_time, Some(size));
+
+        if file.size_needs_stat {
+            // Keep restored paths on the checked opener even after a watcher update.
+            if indexable && let Some(overlay) = overlay {
+                overlay.write().invalidate_file(pos);
+            }
+            if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
+                file.set_binary(is_known_binary_extension_basename(name));
+            }
+            return self.sync_data.files().get(pos);
+        }
 
         // Re-classify binary status from current content (chunked, fixed
         // buffer). Already-binary files are left alone.
@@ -2082,6 +2110,7 @@ impl FilePicker {
         file_item.set_layer(SESSION_LAYER);
         file_item.parent_dir_index = parent_dir;
 
+        self.sync_data.detached_files[SESSION_LAYER as usize].take();
         if !self.sync_data.files.push(file_item) {
             return None;
         }
@@ -2524,6 +2553,8 @@ impl FileSync {
             overlay_dir_slots: Vec::new(),
             overlay_dir_ids: Vec::new(),
             shadowed_base_files: Vec::new(),
+            detached_files: Default::default(),
+            detached_dirs: Default::default(),
             dirs: StableVec::from_vec_with_reserve(dirs, MAX_OVERFLOW_FILES),
             base_dirs_count,
             live_dirs_count: base_dirs_count,

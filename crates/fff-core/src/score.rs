@@ -178,7 +178,11 @@ pub(crate) fn fuzzy_match_and_score_files<'a>(
     let mut total_matched = 0;
     for (slice, arena) in slices {
         let (matches, count) = match_and_score_in_arena(slice, context, arena);
-        results.extend(matches);
+        if results.is_empty() {
+            results = matches;
+        } else {
+            results.extend(matches);
+        }
         total_matched += count;
     }
 

@@ -400,8 +400,13 @@ impl ScanJob {
             let indexable_count = unsafe_snapshot.indexable_count.min(files.len());
             let (indexable_files, non_indexable_files) = files.split_at(indexable_count);
             let pool = indexing_pool();
-            let index =
-                build_bigram_index(indexable_files, &unsafe_snapshot.base_path, arena, pool);
+            let (index, skipped) = build_bigram_index(
+                indexable_files,
+                &unsafe_snapshot.base_path,
+                arena,
+                pool,
+                config.follow_symlinks,
+            );
 
             // A root change may have replaced the picker while this index was building.
             if let Ok(mut guard) = shared_picker.write()
@@ -409,6 +414,7 @@ impl ScanJob {
                 && signals.owns(picker)
                 && picker.base_path() == unsafe_snapshot.base_path
             {
+                picker.restored_unindexed.extend(skipped);
                 picker.set_bigram_index(index);
             }
             crate::index::release_thread_buffers(pool);
@@ -632,6 +638,58 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(picker.grep(&query, &options).matches.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restored_index_checks_target_files_before_indexing() {
+        use std::os::unix::ffi::OsStrExt;
+        let source = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        for name in ["fifo", "link", "grown", "large", "empty"] {
+            std::fs::write(
+                source.path().join(name),
+                if name == "empty" { "" } else { "x" },
+            )
+            .unwrap();
+        }
+        let saved = source.path().join("index.fff");
+        collected(source.path()).save_layer(0, &saved).unwrap();
+        let snapshot = LayerSnapshot::load(saved).unwrap();
+        let shared = SharedFilePicker::default();
+        *shared.write().unwrap() = Some(collected(target.path()));
+        let fifo =
+            std::ffi::CString::new(target.path().join("fifo").as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let outside = source.path().join("outside");
+        std::fs::write(&outside, "restore_needle").unwrap();
+        std::os::unix::fs::symlink(outside, target.path().join("link")).unwrap();
+        for name in ["grown", "empty"] {
+            std::fs::write(target.path().join(name), "longer restore_needle").unwrap();
+        }
+        let large = "x".repeat(crate::constants::MAX_INDEXABLE_FILE_SIZE) + "\nrestore_needle";
+        std::fs::write(target.path().join("large"), large).unwrap();
+        ScanJob::new_rescan(&shared, &SharedFrecency::default(), Some(snapshot))
+            .unwrap()
+            .unwrap()
+            .run();
+        let guard = shared.read().unwrap();
+        let picker = guard.as_ref().unwrap();
+        assert!(picker.bigram_index().is_some());
+        let query = crate::grep::parse_grep_query("restore_needle");
+        let options = crate::grep::GrepSearchOptions {
+            mode: crate::grep::GrepMode::PlainText,
+            time_budget_ms: 0,
+            ..Default::default()
+        };
+        assert_eq!(picker.grep(&query, &options).matches.len(), 3);
+        drop(guard);
+        let mut guard = shared.write().unwrap();
+        let picker = guard.as_mut().unwrap();
+        picker
+            .handle_create_or_modify(target.path().join("link"))
+            .unwrap();
+        assert_eq!(picker.grep(&query, &options).matches.len(), 3);
     }
 
     #[test]

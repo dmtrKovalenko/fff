@@ -698,7 +698,6 @@ fn a_saved_base_with_names_windows_cannot_store_loads_on_unix() {
 
 #[cfg(unix)]
 #[test]
-#[ignore = "restored grep follows a replacement directory symlink"]
 fn restored_grep_skips_symlinks_when_the_target_scan_does() {
     let source = TempDir::new().unwrap();
     let target = TempDir::new().unwrap();
@@ -715,7 +714,6 @@ fn restored_grep_skips_symlinks_when_the_target_scan_does() {
 }
 
 #[test]
-#[ignore = "restored grep reads only the source file length"]
 fn restored_grep_finds_a_match_past_the_saved_file_length() {
     let source = TempDir::new().unwrap();
     let target = TempDir::new().unwrap();

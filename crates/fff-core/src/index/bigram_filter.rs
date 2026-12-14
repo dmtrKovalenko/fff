@@ -1190,12 +1190,25 @@ pub(crate) fn build_bigram_index(
     base_path: &std::path::Path,
     arena: crate::simd_path::ArenaPtr,
     pool: &rayon::ThreadPool,
-) -> BigramFilter {
+    follow_symlinks: bool,
+) -> (BigramFilter, Vec<usize>) {
+    let skipped = parking_lot::Mutex::new(Vec::new());
     let builder = BigramIndexBuilder::new(files.len());
     let skip_builder = BigramIndexBuilder::new(files.len());
 
     #[cfg(unix)]
-    let base_fd: libc::c_int = open_base_dir_fd(base_path);
+    let root = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY)
+            .open(base_path)
+            .ok()
+    };
+    #[cfg(unix)]
+    let base_fd = root.as_ref().map_or(-1, std::os::fd::AsRawFd::as_raw_fd);
+    #[cfg(not(unix))]
+    let root: Option<std::fs::File> = None;
     #[cfg(not(unix))]
     let base_fd: i32 = -1;
 
@@ -1237,14 +1250,33 @@ pub(crate) fn build_bigram_index(
                             }
                             let mut path_buf = [0u8; crate::simd_path::PATH_BUF_SIZE];
 
-                            if let Some(content) = read_bigram_chunk(
-                                file,
-                                base_fd,
-                                base_path,
-                                arena,
-                                &mut buf[..want],
-                                &mut path_buf,
-                            ) {
+                            let content = if file.size_needs_stat {
+                                if file
+                                    .read_current_file(
+                                        arena,
+                                        base_path,
+                                        root.as_ref(),
+                                        follow_symlinks,
+                                        MAX_INDEXABLE_FILE_SIZE as u64,
+                                        &mut buf,
+                                    )
+                                    .is_none()
+                                {
+                                    skipped.lock().push(base_idx + offset);
+                                    return;
+                                }
+                                Some(buf.as_slice())
+                            } else {
+                                read_bigram_chunk(
+                                    file,
+                                    base_fd,
+                                    base_path,
+                                    arena,
+                                    &mut buf[..want],
+                                    &mut path_buf,
+                                )
+                            };
+                            if let Some(content) = content {
                                 let is_binary = crate::types::detect_binary_content(content);
                                 file.set_binary(is_binary);
                                 if !is_binary
@@ -1275,16 +1307,11 @@ pub(crate) fn build_bigram_index(
             });
     });
 
-    #[cfg(unix)]
-    if base_fd >= 0 {
-        unsafe { libc::close(base_fd) };
-    }
-
     let mut index = builder.compress_in_pool(None, pool);
     let skip_index = skip_builder.compress_in_pool(Some(SKIP_INDEX_MIN_DENSITY_PCT), pool);
     index.set_skip_index(skip_index);
 
-    index
+    (index, skipped.into_inner())
 }
 
 #[tracing::instrument(skip_all, name = "Sniffing Large Files Binary", level = tracing::Level::DEBUG)]
@@ -1310,7 +1337,8 @@ pub(crate) fn sniff_binary_for_non_indexable(
 
         let file_index = file_offset + i;
         // check only the files that we are able to grep
-        if file.size == 0
+        if file.size_needs_stat
+            || file.size == 0
             || file.size > constants::MAX_FFFILE_SIZE
             || known_text
                 .get(file_index / 64)
@@ -1333,28 +1361,6 @@ pub(crate) fn release_thread_buffers(pool: &rayon::ThreadPool) {
     }
     pool.broadcast(|_| release());
     release();
-}
-
-/// Open the base directory for the `openat` fast path. Returns `-1` on
-/// failure — callers interpret a negative fd as "fall back to absolute
-/// paths".
-#[cfg(unix)]
-fn open_base_dir_fd(base_path: &std::path::Path) -> libc::c_int {
-    use std::os::unix::ffi::OsStrExt;
-    let mut cstr = [0u8; crate::simd_path::PATH_BUF_SIZE];
-    let bytes = base_path.as_os_str().as_bytes();
-    if bytes.len() >= cstr.len() {
-        return -1;
-    }
-    cstr[..bytes.len()].copy_from_slice(bytes);
-    // SAFETY: `cstr` is NUL-terminated by construction (zero-initialised,
-    // and we only filled up to `bytes.len() < cstr.len()`).
-    unsafe {
-        libc::open(
-            cstr.as_ptr() as *const std::os::raw::c_char,
-            libc::O_RDONLY | libc::O_DIRECTORY,
-        )
-    }
 }
 
 #[cfg(test)]
@@ -1849,11 +1855,12 @@ mod tests {
             file.set_path(path);
         }
 
-        let index = build_bigram_index(
+        let (index, _) = build_bigram_index(
             &files,
             base,
             store.as_arena_ptr(),
             &crate::parallelism::BACKGROUND_THREAD_POOL,
+            false,
         );
         let reference = BigramIndexBuilder::new(files.len());
         let reference_skip = BigramIndexBuilder::new(files.len());

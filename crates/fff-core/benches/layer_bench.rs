@@ -130,6 +130,29 @@ fn bench_build(c: &mut Criterion) {
         )
     });
 
+    let distinct: Vec<_> = (0..FILES).map(|i| format!("sealed/{i}/a.rs")).collect();
+    let sealed = snapshot(&distinct, "sealed");
+    group.throughput(Throughput::Elements(500));
+    group.bench_function("append_500_below_sealed_100k", |b| {
+        b.iter_batched(
+            || {
+                let mut picker = empty_picker(dir.path());
+                picker.create_layer(None).unwrap();
+                picker.import_layer(sealed.clone()).unwrap();
+                picker
+            },
+            |mut picker| {
+                for i in 0..500 {
+                    picker
+                        .add_entries([IndexEntry::new(&format!("new/{i}/file.rs"))])
+                        .unwrap();
+                }
+                picker
+            },
+            BatchSize::PerIteration,
+        )
+    });
+
     group.throughput(Throughput::Elements(FILES as u64));
     group.bench_function("import_layer_100k", |b| {
         b.iter_batched(

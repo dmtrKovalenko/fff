@@ -558,6 +558,12 @@ fn detached_paths_are_checked_after_a_rescan() {
     assert_eq!(file.relative_path(&picker), "virtual/escaped.rs");
     assert_eq!(dir.relative_path(&picker), "virtual/");
 
+    add(&mut picker, root.path(), "new/second.rs");
+    let next = picker.files_in_layer(SESSION_LAYER)[1].clone();
+    assert_eq!(next.relative_path(&picker), "new/second.rs");
+    let next_dir = picker.dirs_in_layer(SESSION_LAYER)[1].clone();
+    assert_eq!(next_dir.relative_path(&picker), "new/");
+
     // The rescan rebuilds the session layer, so the copies no longer resolve.
     picker.collect_files().expect("rescan");
     assert!(
