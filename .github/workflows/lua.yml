@@ -46,7 +46,7 @@ jobs:
 
   luacheck:
     name: luacheck lint
-    runs-on: ubuntu-latest
+    runs-on: groundbox-4vcpu
     steps:
       - uses: actions/checkout@v5
 
