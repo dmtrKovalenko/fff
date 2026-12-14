@@ -1,6 +1,6 @@
 [package]
 name = "fff-mcp"
-version = "0.11.0"
+version = "0.12.0"
 edition = "2024"
 description = "MCP server for FFF file finder - drop-in replacement for AI code assistant search tools"
 license = "MIT"
@@ -19,8 +19,8 @@ ripgrep = ["fff/ripgrep", "fff-query-parser/ripgrep"]
 zlob = ["fff/zlob", "fff-query-parser/zlob"]
 
 [dependencies]
-fff = { package = "fff-search", path = "../fff-core", default-features = false , version = "0.11.0", features = ["libgit2", "definitions", "mimalloc-collect"] }
-fff-query-parser = { path = "../fff-query-parser", default-features = false , version = "0.11.0" }
+fff = { package = "fff-search", path = "../fff-core", default-features = false , version = "0.12.0", features = ["libgit2", "definitions", "mimalloc-collect"] }
+fff-query-parser = { path = "../fff-query-parser", default-features = false , version = "0.12.0" }
 mimalloc = { workspace = true }
 rmcp = { version = "1.7.0", features = ["server", "transport-io"] }
 schemars = "1.0"
