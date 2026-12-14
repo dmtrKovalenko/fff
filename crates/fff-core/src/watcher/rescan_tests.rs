@@ -443,7 +443,7 @@ fn imported_entries_do_not_count_toward_the_watcher_cap() {
     f.write("src/main.rs", "fn main() {}");
     f.index();
 
-    let entries: Vec<String> = (0..MAX_OVERFLOW_FILES * 2)
+    let entries: Vec<String> = (0..MAX_OVERFLOW_FILES)
         .map(|i| format!("virtual/entry{i}.rs"))
         .collect();
     let snapshot = crate::index::snapshot::tests::snapshot(
@@ -455,11 +455,22 @@ fn imported_entries_do_not_count_toward_the_watcher_cap() {
         picker.import_layer(snapshot).expect("add entries");
     }
 
-    f.write("src/created.rs", "");
-    let delta = f.feed([create(f.path("src/created.rs"))]);
-    f.assert_no_rescan(&delta, "a created file after a bulk import");
-    assert!(f.is_indexed("src/created.rs"));
-    assert!(f.is_indexed("virtual/entry0.rs"));
+    let check_create = |path: &str| {
+        f.write(path, "");
+        let delta = f.feed([create(f.path(path))]);
+        f.assert_no_rescan(&delta, "a created file after a bulk import");
+        assert!(f.is_indexed(path));
+        assert!(f.is_indexed("virtual/entry0.rs"));
+    };
+    check_create("src/created.rs");
+    f.picker
+        .write()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .collect_files()
+        .unwrap();
+    check_create("src/after_rescan.rs");
 }
 
 #[test]

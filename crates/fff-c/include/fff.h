@@ -1431,7 +1431,8 @@ struct FffResult *fff_layer_save(void *fff_handle, uint8_t layer, const char *pa
 /**
  * Open a saved directory index for immediate search without walking or watching the root.
  * # Safety
- * Supply two NUL-terminated UTF-8 paths. Until every reader closes, update the index only by atomic replacement.
+ * Supply two NUL-terminated UTF-8 paths. Only map intact snapshots saved by this build
+ * on this platform. Replace the file atomically while readers hold it.
  */
 struct FffResult *fff_open_mapped_index(const char *base_path,
                                         const char *index_path);
@@ -1439,7 +1440,8 @@ struct FffResult *fff_open_mapped_index(const char *base_path,
 /**
  * Attach an immutable memory-mapped layer and return its id.
  * # Safety
- * Provide a live handle and NUL-terminated UTF-8 path. Only atomically replace the file while readers hold it.
+ * Provide a live handle and NUL-terminated UTF-8 path. Only map intact snapshots saved by
+ * this build on this platform. Replace the file atomically while readers hold it.
  */
 struct FffResult *fff_layer_map(void *fff_handle,
                                 const char *path);

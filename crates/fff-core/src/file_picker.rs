@@ -296,13 +296,15 @@ impl FileSync {
             }
             let found = if id != SESSION_LAYER {
                 let mut dir_buf = [0; PATH_BUF_SIZE];
-                self.files[start..end]
-                    .binary_search_by(|f| {
+                find_partitioned_file(
+                    &self.files[start..end],
+                    self.layers.indexable_count(id),
+                    |f| {
                         let path = f.path.read_to_buf(layer_arena, &mut dir_buf);
                         crate::index::snapshot::dir_name_key(path, f.path.filename_offset).cmp(&key)
-                    })
-                    .ok()
-                    .map(|pos| start + pos)
+                    },
+                )
+                .map(|pos| start + pos)
             } else {
                 self.layers
                     .session_index()
@@ -321,28 +323,13 @@ impl FileSync {
 
     fn find_base_file_index(&self, dir_idx: u32, filename: &str, arena: ArenaPtr) -> Option<usize> {
         let mut fname = String::new();
-        let mut cmp_key = |f: &FileItem| {
+        find_partitioned_file(&self.files[..self.base_count], self.indexable_count, |f| {
             f.parent_dir_index.cmp(&dir_idx).then_with(|| {
                 fname.clear();
                 f.write_file_name_from_arena(arena, &mut fname);
                 fname.as_str().cmp(filename)
             })
-        };
-
-        if self.indexable_count > 0
-            && let Ok(pos) = self.files[..self.indexable_count].binary_search_by(&mut cmp_key)
-        {
-            return Some(pos);
-        }
-
-        if self.indexable_count < self.base_count
-            && let Ok(rel_pos) =
-                self.files[self.indexable_count..self.base_count].binary_search_by(cmp_key)
-        {
-            return Some(self.indexable_count + rel_pos);
-        }
-
-        None
+        })
     }
 
     // Marks base files that `previous` already read as text with the same path, size and mtime,
@@ -2802,6 +2789,18 @@ pub(crate) fn hint_allocator_collect(pool: &rayon::ThreadPool) {
         // Main thread too.
         unsafe { libmimalloc_sys::mi_collect(true) };
     }
+}
+
+fn find_partitioned_file(
+    files: &[FileItem],
+    mid: usize,
+    mut compare: impl FnMut(&FileItem) -> std::cmp::Ordering,
+) -> Option<usize> {
+    let (first, rest) = files.split_at(mid);
+    first
+        .binary_search_by(&mut compare)
+        .ok()
+        .or_else(|| rest.binary_search_by(compare).ok().map(|pos| mid + pos))
 }
 
 fn read_overlay_bigrams(path: &Path, size: u64) -> Option<Vec<u16>> {

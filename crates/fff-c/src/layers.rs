@@ -84,7 +84,8 @@ pub unsafe extern "C" fn fff_layer_save(
 
 /// Open a saved directory index for immediate search without walking or watching the root.
 /// # Safety
-/// Supply two NUL-terminated UTF-8 paths. Until every reader closes, update the index only by atomic replacement.
+/// Supply two NUL-terminated UTF-8 paths. Only map intact snapshots saved by this build
+/// on this platform. Replace the file atomically while readers hold it.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fff_open_mapped_index(
     base_path: *const c_char,
@@ -116,7 +117,8 @@ pub unsafe extern "C" fn fff_open_mapped_index(
 
 /// Attach an immutable memory-mapped layer and return its id.
 /// # Safety
-/// Provide a live handle and NUL-terminated UTF-8 path. Only atomically replace the file while readers hold it.
+/// Provide a live handle and NUL-terminated UTF-8 path. Only map intact snapshots saved by
+/// this build on this platform. Replace the file atomically while readers hold it.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fff_layer_map(
     fff_handle: *mut c_void,

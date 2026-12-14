@@ -526,7 +526,14 @@ impl FileItem {
     }
 
     pub(crate) fn mark_definition_language(&mut self, filename: &str) {
-        let language = crate::definition::Language::from_filename(filename) as u8;
+        self.set_definition_language(crate::definition::Language::from_filename(filename) as u8);
+    }
+
+    pub(crate) fn definition_language(&self) -> u8 {
+        self.state >> 4
+    }
+
+    pub(crate) fn set_definition_language(&mut self, language: u8) {
         self.state = (self.state & 0x0f) | (language << 4);
     }
 
@@ -544,12 +551,17 @@ impl FileItem {
     ) -> bool {
         let flags = self.flags.load(Ordering::Relaxed);
         flags & (FileItemFlags::BINARY | FileItemFlags::DELETED) == 0
-            && crate::definition::is_definition_match(self.state >> 4, line, ranges, fuzzy)
+            && crate::definition::is_definition_match(
+                self.definition_language(),
+                line,
+                ranges,
+                fuzzy,
+            )
     }
 
     #[inline]
     pub(crate) fn supports_definitions(&self) -> bool {
-        self.state >> 4 != 0
+        self.definition_language() != 0
     }
 
     #[inline]

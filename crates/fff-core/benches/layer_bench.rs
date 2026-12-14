@@ -66,12 +66,8 @@ fn bench_snapshot(c: &mut Criterion) {
 
     if cfg!(target_endian = "little") {
         group.bench_function("map", |b| {
-            // SAFETY: this benchmark owns the snapshot and only replaces it between iterations.
+            // SAFETY: the benchmark owns the unmodified snapshot it just saved.
             b.iter(|| black_box(unsafe { LayerSnapshot::map(&file) }.unwrap()))
-        });
-        group.bench_function("map_unchecked", |b| {
-            // SAFETY: this benchmark just saved the snapshot and no other writer has access.
-            b.iter(|| black_box(unsafe { LayerSnapshot::map_unchecked(&file) }.unwrap()))
         });
     }
 

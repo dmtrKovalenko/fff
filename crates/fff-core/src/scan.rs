@@ -686,6 +686,8 @@ mod tests {
     #[test]
     fn post_scan_classifies_the_base_file_that_replaced_an_import() {
         let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("a.png"), "image").unwrap();
+        std::fs::write(root.path().join("z.txt"), "text").unwrap();
         for enable_content_indexing in [false, true] {
             let path = root.path().join("payload.unknown");
             let mut picker = FilePicker::new(FilePickerOptions {
@@ -712,6 +714,14 @@ mod tests {
             let file = guard.as_ref().unwrap().get_file_by_path(&path).unwrap();
             assert!(!file.is_overflow());
             assert!(file.is_binary());
+
+            let snapshot = guard.as_ref().unwrap().export_layer(0).unwrap();
+            assert_eq!(snapshot.indexable_count(), 1);
+            assert!(
+                snapshot
+                    .relative_paths()
+                    .eq(["z.txt", "a.png", "payload.unknown"])
+            );
             std::fs::remove_file(path).unwrap();
         }
     }

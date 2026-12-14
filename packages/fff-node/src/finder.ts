@@ -106,7 +106,7 @@ export class FileFinder implements FileFinderApi {
     this.handle = handle;
   }
 
-  /** Open a saved directory index without walking or watching the directory. Only replace the index atomically while open. */
+  /** Open an intact index saved by this build on this platform. Replace it atomically while open. */
   static openMapped(basePath: string, indexPath: string): Result<FileFinder> {
     if (!basePath || !indexPath || basePath.includes("\0") || indexPath.includes("\0")) {
       return err("Mapped index paths must be nonempty and cannot contain NUL");
@@ -731,7 +731,7 @@ export class FileFinder implements FileFinderApi {
     return ffiLayerSave(guard.value, id.value, filePath);
   }
 
-  /** Attach a sealed mapped overlay. Only replace its file atomically while the finder is open. */
+  /** Map an intact layer saved by this build on this platform. Replace it atomically while open. */
   mapLayer(filePath: string): Result<number> {
     const guard = this.ensureAlive();
     if (!guard.ok) return guard;

@@ -1,6 +1,5 @@
 use ahash::AHashMap;
 use rayon::prelude::*;
-use std::cell::RefCell;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -11,7 +10,7 @@ use crate::constants::{MAX_OVERFLOW_FILES, PATH_BUF_SIZE};
 use crate::error::Error;
 use crate::frecency::FrecencyTracker;
 use crate::index::layers::{LayerArenas, LayerId, LayerInfo, LayerStack, SESSION_LAYER};
-use crate::index::snapshot::{LayerSnapshot, SnapshotLayout, dir_name_key};
+use crate::index::snapshot::{LayerSnapshot, dir_name_key};
 use crate::parallelism::BACKGROUND_THREAD_POOL;
 use crate::simd_path::{ArenaPtr, ChunkedPathStoreBuilder};
 use crate::stable_vec::StableVec;
@@ -19,7 +18,7 @@ use crate::types::{ContentCacheBudget, DirItem, FileItem};
 
 impl FileSync {
     // Imported records are appended after the session. Move only the session above them.
-    fn settle_import(&mut self, files_len: usize, dirs_len: usize) {
+    fn settle_import(&mut self, files_len: usize, dirs_len: usize, indexable_count: usize) {
         let (files_end, _) = self.layers.file_range(SESSION_LAYER, files_len).unwrap();
         let (dirs_end, _) = self.layers.dir_range(SESSION_LAYER, dirs_len).unwrap();
         let added_files = self.files.len() - files_len;
@@ -48,7 +47,8 @@ impl FileSync {
                 .rotate_right(added_files);
         }
 
-        self.layers.shift_session(added_files, added_dirs);
+        self.layers
+            .finish_import(added_files, added_dirs, indexable_count);
     }
 
     // Brings a tombstoned slot back; `false` when it was already live.
@@ -77,24 +77,30 @@ impl FileSync {
         }
         self.files = self
             .files
-            .reallocate_with_reserve(files_extra + MAX_OVERFLOW_FILES);
+            .reallocate_with_reserve(files_extra.max(MAX_OVERFLOW_FILES));
 
         true
+    }
+
+    fn reserve_import(&mut self, files: usize, dirs: usize) -> bool {
+        let (start, end) = self
+            .layers
+            .file_range(SESSION_LAYER, self.files.len())
+            .unwrap();
+        let remaining = MAX_OVERFLOW_FILES.saturating_sub(end - start);
+        self.ensure_capacity(files + remaining, dirs)
     }
 
     fn attach_snapshot(&mut self, id: LayerId, snapshot: LayerSnapshot, attach: Attach) -> usize {
         let LayerSnapshot {
             label,
             store,
-            mut files,
+            files,
             dirs,
-            layout,
+            indexable_count,
         } = snapshot;
         let (files_len, dirs_len) = (self.files.len(), self.dirs.len());
         let arena = store.as_arena_ptr();
-        if layout != SnapshotLayout::Sorted {
-            sort_paths(&mut files, arena);
-        }
         self.layers.insert_sealed(id, label, store);
         let mut dir_map: Vec<u32> = Vec::with_capacity(dirs.len());
         let mut dir_buf = [0u8; PATH_BUF_SIZE];
@@ -114,10 +120,10 @@ impl FileSync {
             dir_map.push(idx);
         }
 
-        let mut added = 0;
+        let mut added_indexable = 0;
         let mut path_buf = [0u8; PATH_BUF_SIZE];
         let mut name = String::new();
-        for mut file in files {
+        for (pos, mut file) in files.into_iter().enumerate() {
             if attach == Attach::Import {
                 file.prepare_for_restore(arena, &mut name);
             }
@@ -140,11 +146,11 @@ impl FileSync {
             assert!(self.files.push(file), "reserved snapshot file capacity");
             self.live_count += 1;
             self.revive_dir(dir_idx);
-            added += 1;
+            added_indexable += usize::from(pos < indexable_count);
         }
 
-        self.settle_import(files_len, dirs_len);
-        added
+        self.settle_import(files_len, dirs_len, added_indexable);
+        self.files.len() - files_len
     }
 
     fn export_layer(&self, layer: LayerId) -> Option<LayerSnapshot> {
@@ -181,12 +187,19 @@ impl FileSync {
             }
         }
         let mut files: Vec<FileItem> = Vec::with_capacity(end - start);
-        for file in self.files[start..end].iter().filter(|f| !f.is_deleted()) {
+        let split = self.layers.indexable_count(layer);
+        let mut needs_sort = layer == SESSION_LAYER;
+        for (pos, file) in self.files[start..end].iter().enumerate() {
+            if file.is_deleted() {
+                continue;
+            }
             let global = file.parent_dir_index;
             let Some(()) = register(global) else {
                 continue;
             };
-            files.push(file.clone());
+            let item = file.clone();
+            needs_sort |= is_indexable(&item) != (pos < split);
+            files.push(item);
         }
 
         local_dirs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
@@ -206,7 +219,7 @@ impl FileSync {
         }
         let store =
             store.unwrap_or_else(|| Arc::new(pack_paths(&mut files, &mut dirs, arenas).finish()));
-        if layer == SESSION_LAYER {
+        if needs_sort {
             sort_paths(&mut files, store.as_arena_ptr());
         }
         for file in &mut files {
@@ -220,28 +233,29 @@ impl FileSync {
         Some(LayerSnapshot {
             label: self.layers.label(layer),
             store,
+            indexable_count: files.partition_point(is_indexable),
             files,
             dirs,
-            layout: SnapshotLayout::Sorted,
         })
     }
 
     fn export_base(&self) -> Option<LayerSnapshot> {
         let store = Arc::clone(self.chunked_paths.as_ref()?);
-        let mut layout = SnapshotLayout::BasePartitioned;
-        let files = self.files[..self.base_count]
+        let mut changed_partition = false;
+        let mut files: Vec<_> = self.files[..self.base_count]
             .iter()
             .enumerate()
             .filter(|(_, f)| !f.is_deleted())
             .map(|(index, file)| {
-                if is_indexable(file) != (index < self.indexable_count) {
-                    layout = SnapshotLayout::Unsorted;
-                }
-                file.clone()
+                let item = file.clone();
+                changed_partition |= is_indexable(&item) != (index < self.indexable_count);
+                item
             })
             .collect();
+        if changed_partition {
+            sort_base(&mut files, store.as_arena_ptr());
+        }
         let mut dirs: Vec<_> = self.dirs[..self.base_dirs_count].to_vec();
-        let mut files: Vec<_> = files;
         if dirs.iter().any(DirItem::is_deleted) {
             // A live child still needs a parent record for path lookup.
             for file in &files {
@@ -263,9 +277,9 @@ impl FileSync {
         Some(LayerSnapshot {
             label: None,
             store,
+            indexable_count: files.partition_point(is_indexable),
             files,
             dirs,
-            layout,
         })
     }
 
@@ -276,7 +290,7 @@ impl FileSync {
             else {
                 continue;
             };
-            self.ensure_capacity(snapshot.files.len(), snapshot.dirs.len());
+            self.reserve_import(snapshot.files.len(), snapshot.dirs.len());
             let added = self.attach_snapshot(id, snapshot, Attach::Adopt);
             debug!(layer = id, added, "Adopted index layer across rescan");
         }
@@ -294,30 +308,10 @@ impl FileSync {
             store,
             mut files,
             dirs,
-            layout,
+            indexable_count,
             ..
         } = snapshot;
         let arena = store.as_arena_ptr();
-
-        match layout {
-            SnapshotLayout::BasePartitioned => {}
-            // Stable: keeps `(dir, name)` order inside each partition.
-            SnapshotLayout::Sorted => files.sort_by_key(|f| !is_indexable(f)),
-            SnapshotLayout::Unsorted => BACKGROUND_THREAD_POOL.install(|| {
-                files.par_sort_unstable_by(|a, b| {
-                    (!is_indexable(a)).cmp(&!is_indexable(b)).then_with(|| {
-                        COMPARE_BUFS.with_borrow_mut(|bufs| {
-                            let [buf_a, buf_b] = &mut **bufs;
-                            let pa = a.path.read_to_buf(arena, buf_a);
-                            let pb = b.path.read_to_buf(arena, buf_b);
-                            dir_name_key(pa, a.path.filename_offset)
-                                .cmp(&dir_name_key(pb, b.path.filename_offset))
-                        })
-                    })
-                });
-            }),
-        }
-        let indexable_count = files.partition_point(is_indexable);
 
         // An in-memory snapshot carries the source worktree's status and ranking.
         let mut name = String::new();
@@ -453,7 +447,13 @@ impl FilePicker {
             .scanned_files_count
             .store(file_count, Ordering::Relaxed);
         shared.rebase_watches(picker.base_path());
+        let worker = picker
+            .scm_workspace()
+            .map(|_| Arc::clone(&picker.scm_status_worker));
         *shared.write()? = Some(picker);
+        if let Some(worker) = worker {
+            worker.on_workspace_scan(shared.weaken(), frecency.clone());
+        }
         Ok(())
     }
 
@@ -510,7 +510,7 @@ impl FilePicker {
 
     fn reserve_index(&mut self, files: usize, dirs: usize) -> Result<(), Error> {
         self.ensure_index_idle()?;
-        if self.sync_data.ensure_capacity(files, dirs) {
+        if self.sync_data.reserve_import(files, dirs) {
             self.cache_budget.reset();
         }
 
@@ -553,6 +553,10 @@ fn pack_paths(
 fn sort_paths(files: &mut [FileItem], arena: ArenaPtr) {
     let (mut a, mut b) = ([0; PATH_BUF_SIZE], [0; PATH_BUF_SIZE]);
     files.sort_unstable_by(|left, right| {
+        let order = is_indexable(right).cmp(&is_indexable(left));
+        if !order.is_eq() {
+            return order;
+        }
         let lhs = left.path.read_to_buf(arena, &mut a);
         let rhs = right.path.read_to_buf(arena, &mut b);
         dir_name_key(lhs, left.path.filename_offset)
@@ -560,11 +564,18 @@ fn sort_paths(files: &mut [FileItem], arena: ArenaPtr) {
     });
 }
 
-thread_local! {
-    // Heap-backed scratch for parallel path comparisons: zeroing two 4 KiB
-    // stack buffers per compare dominated the sort.
-    static COMPARE_BUFS: RefCell<Box<[[u8; PATH_BUF_SIZE]; 2]>> =
-        RefCell::new(Box::new([[0; PATH_BUF_SIZE]; 2]));
+fn sort_base(files: &mut [FileItem], arena: ArenaPtr) {
+    let (mut left, mut right) = (String::new(), String::new());
+    files.sort_by(|a, b| {
+        (!is_indexable(a))
+            .cmp(&!is_indexable(b))
+            .then_with(|| a.parent_dir_index.cmp(&b.parent_dir_index))
+            .then_with(|| {
+                a.path
+                    .filename_str(arena, &mut left)
+                    .cmp(b.path.filename_str(arena, &mut right))
+            })
+    });
 }
 
 #[cfg(test)]

@@ -73,6 +73,7 @@ struct IndexLayer {
     label: Option<Box<str>>,
     // First `files` / `dirs` index owned by this layer.
     files_start: usize,
+    indexable_count: usize,
     dirs_start: usize,
     sealed: Option<Arc<ChunkedPathStore>>,
     dir_index: PathIndex,
@@ -93,6 +94,7 @@ impl LayerStack {
             label: Some(SESSION_LAYER_LABEL.into()),
             files_start,
             dirs_start,
+            indexable_count: 0,
             sealed: None,
             dir_index: PathIndex::default(),
         });
@@ -159,14 +161,20 @@ impl LayerStack {
             label,
             files_start: next.files_start,
             dirs_start: next.dirs_start,
+            indexable_count: 0,
             sealed: Some(store),
             dir_index: PathIndex::default(),
         };
         self.layers.insert(at, layer);
     }
 
-    pub fn shift_session(&mut self, files: usize, dirs: usize) {
-        let session = self.layers.last_mut().unwrap();
+    pub fn indexable_count(&self, id: LayerId) -> usize {
+        self.layers[self.index_of(id).unwrap()].indexable_count
+    }
+
+    pub fn finish_import(&mut self, files: usize, dirs: usize, indexable_count: usize) {
+        let [layer, session] = self.layers.last_chunk_mut().unwrap();
+        layer.indexable_count = indexable_count;
         session.files_start += files;
         session.dirs_start += dirs;
     }

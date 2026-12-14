@@ -3,7 +3,7 @@ use std::fs;
 use fff_search::file_picker::FilePicker;
 use fff_search::{
     FilePickerOptions, FuzzySearchOptions, LayerSnapshot, PaginationArgs, QueryParser,
-    SESSION_LAYER, SnapshotLayout,
+    SESSION_LAYER,
 };
 use tempfile::TempDir;
 
@@ -140,6 +140,39 @@ fn snapshot(paths: &[impl AsRef<str>]) -> LayerSnapshot {
 }
 
 #[test]
+fn imported_partitions_survive_skipped_paths_and_remapped_parents() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    fs::create_dir(root.join("m")).unwrap();
+    fs::write(root.join("m/shared.txt"), "base").unwrap();
+    fs::write(root.join("m/a.png"), "base").unwrap();
+    let mut target = picker(root);
+    let kept = ["a/kept.rs", "m/z.rs", "a/first.png", "z/tail.png"];
+    let id = target
+        .import_layer(snapshot(&[
+            "m/shared.txt",
+            "m/a.png",
+            kept[0],
+            kept[1],
+            kept[2],
+            kept[3],
+        ]))
+        .unwrap();
+
+    let check = |picker: &FilePicker| {
+        for path in kept {
+            assert!(picker.get_file_by_path(root.join(path)).is_some(), "{path}");
+        }
+        let layer = picker.export_layer(id).unwrap();
+        assert_eq!(layer.indexable_count(), 2);
+        assert!(layer.relative_paths().eq(kept));
+    };
+    check(&target);
+    target.collect_files().unwrap();
+    check(&target);
+}
+
+#[test]
 fn imported_layer_is_searchable_and_sealed_lookups_work() {
     let tmp = TempDir::new().expect("tempdir");
     let base = tmp.path();
@@ -254,7 +287,7 @@ fn overlay_round_trips_through_a_file() {
     assert_eq!(written, fs::metadata(&file).expect("meta").len());
 
     let loaded = LayerSnapshot::load(&file).expect("load");
-    assert_eq!(loaded.layout(), SnapshotLayout::Sorted);
+    assert_eq!(loaded.indexable_count(), 500);
     assert_eq!(loaded.file_count(), 500);
     let mut loaded_paths: Vec<String> = loaded.relative_paths().collect();
     loaded_paths.sort();
@@ -281,7 +314,7 @@ fn base_scan_round_trips_through_a_file() {
 
     let scanned = picker(base);
     let snapshot = scanned.export_layer(0).expect("export base");
-    assert_eq!(snapshot.layout(), SnapshotLayout::BasePartitioned);
+    assert_eq!(snapshot.indexable_count(), 200);
     assert_eq!(snapshot.file_count(), 201);
 
     let file = tmp.path().join("base.fff");

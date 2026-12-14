@@ -146,7 +146,7 @@ pub mod constants;
 pub use index::layers::{
     LayerArenas, LayerId, LayerInfo, MAX_INDEX_LAYERS, MAX_OVERLAY_LAYERS, SESSION_LAYER,
 };
-pub use index::snapshot::{LayerSnapshot, SnapshotLayout};
+pub use index::snapshot::LayerSnapshot;
 
 /// Watcher rescan request accounting.
 pub mod rescan_stats;

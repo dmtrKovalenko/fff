@@ -187,7 +187,7 @@ pub fn init_file_picker(
         ..Default::default()
     };
     if let Some(path) = opts.mapped_index {
-        // SAFETY: mapped_index is opt-in and requires atomic replacement for the mapping's lifetime.
+        // SAFETY: mapped_index requires intact output from this build and atomic replacement.
         let snapshot = unsafe { fff::LayerSnapshot::map(path) }.into_lua_result()?;
         FilePicker::new_from_snapshot(FILE_PICKER.clone(), &FRECENCY, options, snapshot)
     } else {
