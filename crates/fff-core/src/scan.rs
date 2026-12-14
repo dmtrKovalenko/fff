@@ -705,7 +705,9 @@ mod tests {
             })
             .unwrap();
             picker
-                .add_entries([crate::IndexEntry::new("payload.unknown")])
+                .import_layer(crate::index::snapshot::tests::snapshot(&[
+                    "payload.unknown",
+                ]))
                 .unwrap();
             std::fs::write(&path, b"binary\x00").unwrap();
             let shared = SharedFilePicker::default();

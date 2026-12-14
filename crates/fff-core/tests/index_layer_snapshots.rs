@@ -2,8 +2,8 @@ use std::fs;
 
 use fff_search::file_picker::FilePicker;
 use fff_search::{
-    FilePickerOptions, FuzzySearchOptions, IndexEntry, LayerBuilder, LayerSnapshot, PaginationArgs,
-    QueryParser, SESSION_LAYER, SnapshotLayout,
+    FilePickerOptions, FuzzySearchOptions, LayerSnapshot, PaginationArgs, QueryParser,
+    SESSION_LAYER, SnapshotLayout,
 };
 use tempfile::TempDir;
 
@@ -43,12 +43,10 @@ fn deleted_directories_stay_absent_after_snapshot_round_trip() {
     }
     let mut source = picker(root.path());
     source.remove_all_files_in_dir(root.path().join("aaa"));
-    source
-        .add_entries([IndexEntry::new("gone/file.txt")])
-        .unwrap();
+    let id = source.import_layer(snapshot(&["gone/file.txt"])).unwrap();
     source.remove_all_files_in_dir(root.path().join("gone"));
     let base = source.export_layer(0).unwrap();
-    let overlay = source.export_layer(source.current_layer()).unwrap();
+    let overlay = source.export_layer(id).unwrap();
     let mut restored = unscanned(root.path());
     for (snapshot, is_base) in [(base, true), (overlay, false)] {
         let mut bytes = Vec::new();
@@ -131,85 +129,14 @@ fn search_dirs(picker: &FilePicker, query: &str) -> Vec<String> {
         .collect()
 }
 
-fn entries(paths: &[String]) -> Vec<IndexEntry<'_>> {
-    paths
-        .iter()
-        .map(|p| IndexEntry::new(p).with_metadata(10, 1_700_000_000))
-        .collect()
-}
-
-#[test]
-fn add_entries_appends_to_the_open_layer_and_skips_duplicates() {
-    let tmp = TempDir::new().expect("tempdir");
-    let base = tmp.path();
-    fs::write(base.join("scanned.rs"), "scanned\n").expect("write");
-
-    let mut picker = picker(base);
-    let added = picker
-        .add_entries([
-            IndexEntry::new("virtual/one.rs"),
-            IndexEntry::new("virtual/two.rs"),
-            IndexEntry::new("scanned.rs"),
-            IndexEntry::new("virtual/one.rs"),
-        ])
-        .expect("add");
-    assert_eq!(added, 2);
-
-    // Explicit paths open their own layer instead of joining the session layer.
-    let layer = picker.current_layer();
-    assert_eq!(layer, SESSION_LAYER + 1);
-    assert!(layer_paths(&picker, SESSION_LAYER).is_empty());
-    assert_eq!(
-        layer_paths(&picker, layer),
-        vec!["virtual/one.rs", "virtual/two.rs"]
-    );
-    assert_eq!(picker.layers()[1].label, None);
-    assert!(search_paths(&picker, "virtual").contains(&"virtual/two.rs".to_string()));
-    assert!(search_dirs(&picker, "virtual").contains(&"virtual/".to_string()));
-
-    // A second batch on the same open layer dedups against the first one.
-    let added = picker
-        .add_entries([
-            IndexEntry::new("virtual/two.rs"),
-            IndexEntry::new("virtual/three.rs"),
-        ])
-        .expect("add");
-    assert_eq!(added, 1);
-    assert_eq!(layer_paths(&picker, layer).len(), 3);
-}
-
-#[test]
-fn add_entries_of_known_paths_opens_no_layer() {
-    let tmp = TempDir::new().expect("tempdir");
-    let base = tmp.path();
-    fs::write(base.join("scanned.rs"), "scanned\n").expect("write");
-
-    let mut picker = picker(base);
-    assert_eq!(
-        picker.add_entries([IndexEntry::new("scanned.rs")]).unwrap(),
-        0
-    );
-    assert_eq!(picker.layers().len(), 1);
-    assert_eq!(picker.current_layer(), SESSION_LAYER);
-}
-
-#[test]
-fn add_entries_grows_past_the_overflow_reserve() {
-    let tmp = TempDir::new().expect("tempdir");
-    let base = tmp.path();
-    fs::write(base.join("scanned.rs"), "scanned\n").expect("write");
-
-    let mut picker = picker(base);
-    let paths: Vec<String> = (0..5000)
-        .map(|i| format!("gen/d{}/f{i}.rs", i % 37))
-        .collect();
-    let added = picker.add_entries(entries(&paths)).expect("add");
-    assert_eq!(added, paths.len());
-    assert_eq!(picker.live_file_count(), paths.len() + 1);
-
-    let found = search_paths(&picker, "f4999");
-    assert!(found.contains(&"gen/d4/f4999.rs".to_string()), "{found:?}");
-    assert!(picker.get_file_by_path(base.join("gen/d0/f0.rs")).is_some());
+fn snapshot(paths: &[impl AsRef<str>]) -> LayerSnapshot {
+    let tmp = TempDir::new().unwrap();
+    for path in paths {
+        let path = tmp.path().join(path.as_ref());
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "data").unwrap();
+    }
+    picker(tmp.path()).export_layer(0).unwrap()
 }
 
 #[test]
@@ -218,26 +145,16 @@ fn imported_layer_is_searchable_and_sealed_lookups_work() {
     let base = tmp.path();
     fs::write(base.join("scanned.rs"), "scanned\n").expect("write");
 
-    let mut builder = LayerBuilder::new(Some("generated"));
-    for i in 0..3000 {
-        let path = format!("out/pkg{}/mod{i}.ts", i % 11);
-        assert!(builder.push(&IndexEntry::new(&path).with_metadata(i, 0)));
-    }
-    assert!(!builder.push(&IndexEntry::new("/abs.rs")));
-    let snapshot = builder.finish();
-    assert_eq!(snapshot.layout(), SnapshotLayout::Sorted);
+    let paths: Vec<_> = (0..3000)
+        .map(|i| format!("out/pkg{}/mod{i}.ts", i % 11))
+        .collect();
+    let snapshot = snapshot(&paths);
     assert_eq!(snapshot.file_count(), 3000);
 
     let mut picker = picker(base);
     let layer = picker.import_layer(snapshot).expect("import");
     assert_eq!(layer, SESSION_LAYER + 1);
     assert_eq!(layer_paths(&picker, layer).len(), 3000);
-    assert_eq!(picker.layers()[1].label.as_deref(), Some("generated"));
-    assert_eq!(
-        picker.current_layer(),
-        SESSION_LAYER,
-        "an import does not open a layer for add_entries"
-    );
 
     let found = search_paths(&picker, "mod2999");
     assert!(
@@ -254,7 +171,15 @@ fn imported_layer_is_searchable_and_sealed_lookups_work() {
     picker
         .handle_create_or_modify(&path)
         .expect("update indexed file");
-    assert_eq!(layer_paths(&picker, layer).len(), 3000, "no duplicate row");
+    assert_eq!(layer_paths(&picker, layer).len(), 2999);
+    assert_eq!(layer_paths(&picker, SESSION_LAYER), ["out/pkg7/mod2999.ts"]);
+    assert_eq!(
+        search_paths(&picker, "mod2999")
+            .iter()
+            .filter(|p| p.as_str() == "out/pkg7/mod2999.ts")
+            .count(),
+        1
+    );
     assert_eq!(
         picker.get_file_by_path(&path).map(|f| f.size),
         Some("changed\n".len() as u64)
@@ -267,73 +192,21 @@ fn imported_layer_is_searchable_and_sealed_lookups_work() {
     picker
         .handle_create_or_modify(&fresh)
         .expect("update indexed file");
-    assert_eq!(layer_paths(&picker, layer).len(), 3000);
-    assert_eq!(layer_paths(&picker, SESSION_LAYER), vec!["out/pkg0/new.ts"]);
-    let open: Vec<bool> = picker.layers().iter().map(|l| l.is_open).collect();
-    assert_eq!(open, [true, false]);
-}
-
-#[test]
-fn add_entries_revives_a_tombstoned_file() {
-    let tmp = TempDir::new().expect("tempdir");
-    let base = tmp.path();
-    fs::write(base.join("scanned.rs"), "scanned\n").expect("write");
-
-    let mut picker = picker(base);
+    assert_eq!(layer_paths(&picker, layer).len(), 2999);
     assert_eq!(
-        picker
-            .add_entries([IndexEntry::new("virtual/gone.rs")
-                .with_metadata(10, 30)
-                .with_binary(true)])
-            .expect("add"),
-        1
+        layer_paths(&picker, SESSION_LAYER),
+        ["out/pkg7/mod2999.ts", "out/pkg0/new.ts"]
     );
-    let layer = picker.current_layer();
-    assert!(picker.remove_file_by_path(base.join("virtual/gone.rs")));
-    assert!(layer_paths(&picker, layer).is_empty());
-
-    assert_eq!(
-        picker
-            .add_entries([IndexEntry::new("virtual/gone.rs")
-                .with_metadata(5, 20)
-                .with_binary(false)])
-            .expect("add"),
-        1
-    );
-    let revived = picker
-        .get_file_by_path(base.join("virtual/gone.rs"))
-        .unwrap();
-    assert_eq!(
-        (revived.size, revived.modified, revived.is_binary()),
-        (5, 20, false)
-    );
-    assert_eq!(layer_paths(&picker, layer), vec!["virtual/gone.rs"]);
-    assert_eq!(picker.files_in_layer(layer).len(), 1, "slot reused");
-    assert!(search_paths(&picker, "gone").contains(&"virtual/gone.rs".to_string()));
-}
-
-#[test]
-fn imported_entry_refreshes_tombstoned_base_metadata() {
-    let tmp = TempDir::new().unwrap();
-    let base = tmp.path();
-    let path = base.join("before.rs");
-    fs::write(&path, "original data").unwrap();
-    let mut picker = picker(base);
     assert!(picker.remove_file_by_path(&path));
-    let mut builder = LayerBuilder::new(None);
-    assert!(
-        builder.push(
-            &IndexEntry::new("before.rs")
-                .with_metadata(0, 1)
-                .with_binary(true)
-        )
-    );
-    picker.import_layer(builder.finish()).unwrap();
-    let file = picker.get_file_by_path(path).unwrap();
-    assert_eq!((file.size, file.modified, file.is_binary()), (0, 1, false));
+    picker.handle_create_or_modify(&path).unwrap();
+    assert_eq!(picker.files_in_layer(SESSION_LAYER).len(), 2);
     assert_eq!(
-        picker.export_layer(0).unwrap().layout(),
-        SnapshotLayout::Unsorted
+        picker
+            .export_layer(SESSION_LAYER)
+            .unwrap()
+            .relative_paths()
+            .collect::<Vec<_>>(),
+        ["out/pkg0/new.ts", "out/pkg7/mod2999.ts"]
     );
 }
 
@@ -341,27 +214,19 @@ fn imported_entry_refreshes_tombstoned_base_metadata() {
 fn grammar_survives_snapshot_import_and_a_rescan() {
     let root = TempDir::new().unwrap();
     fs::write(root.path().join("base.ml"), "let base = 1").unwrap();
-    let mut source = picker(root.path());
     let path = "lib/needle.ml";
-    source.create_layer(Some("grammar")).expect("create layer");
-    source.add_entries([IndexEntry::new(path)]).unwrap();
     let mut bytes = Vec::new();
-    source
-        .export_layer(source.current_layer())
-        .unwrap()
-        .write_to(&mut bytes)
-        .unwrap();
+    snapshot(&[path]).write_to(&mut bytes).unwrap();
 
     let mut target = picker(root.path());
     let base = target
         .get_file_by_path(root.path().join("base.ml"))
         .unwrap();
     assert!(!base.is_overflow());
-    target.create_layer(None).expect("create layer");
     let id = target
         .import_layer(LayerSnapshot::from_bytes(&bytes).unwrap())
         .unwrap();
-    assert_eq!(id, 3);
+    assert_eq!(id, 2);
     for rescan in [false, true] {
         if rescan {
             target.collect_files().expect("rescan");
@@ -381,21 +246,17 @@ fn overlay_round_trips_through_a_file() {
     fs::write(base.join("scanned.rs"), "scanned\n").expect("write");
 
     let mut picker = picker(base);
-    picker
-        .create_layer(Some("persisted"))
-        .expect("create layer");
     let paths: Vec<String> = (0..500)
         .map(|i| format!("cache/{}/x{i}.js", i % 5))
         .collect();
-    picker.add_entries(entries(&paths)).expect("add");
-    let layer = picker.current_layer();
+    let layer = picker.import_layer(snapshot(&paths)).unwrap();
 
     let file = tmp.path().join("layer.fff");
     let written = picker.save_layer(layer, &file).expect("save");
     assert_eq!(written, fs::metadata(&file).expect("meta").len());
 
     let loaded = LayerSnapshot::load(&file).expect("load");
-    assert_eq!(loaded.label(), Some("persisted"));
+    assert_eq!(loaded.layout(), SnapshotLayout::Sorted);
     assert_eq!(loaded.file_count(), 500);
     let mut loaded_paths: Vec<String> = loaded.relative_paths().collect();
     loaded_paths.sort();
@@ -522,64 +383,6 @@ fn restored_base_reads_from_the_linked_worktree() {
 }
 
 #[test]
-fn explicit_layers_survive_a_rescan() {
-    let tmp = TempDir::new().expect("tempdir");
-    let base = tmp.path();
-    fs::write(base.join("scanned.rs"), "scanned\n").expect("write");
-
-    let mut picker = picker(base);
-    picker
-        .add_entries([IndexEntry::new("virtual/early.rs")])
-        .expect("add");
-    let early = picker.current_layer();
-    let kept = picker.create_layer(Some("kept")).expect("create layer");
-    picker
-        .add_entries([
-            IndexEntry::new("virtual/kept.rs"),
-            IndexEntry::new("scanned.rs"),
-        ])
-        .expect("add");
-    let watched = base.join("watched.rs");
-    fs::write(&watched, "watched\n").expect("write");
-    picker.handle_create_or_modify(&watched).expect("watch");
-    fs::write(base.join("added_on_disk.rs"), "new\n").expect("write");
-
-    let shape = |picker: &FilePicker| -> Vec<(u8, Option<String>, bool)> {
-        picker
-            .layers()
-            .iter()
-            .map(|l| (l.id, l.label.clone(), l.is_open))
-            .collect()
-    };
-    let before = shape(&picker);
-    picker.collect_files().expect("rescan");
-
-    // Ids, labels and the open layer are unchanged.
-    assert_eq!(shape(&picker), before);
-    assert_eq!(layer_paths(&picker, early), vec!["virtual/early.rs"]);
-    assert_eq!(layer_paths(&picker, kept), vec!["virtual/kept.rs"]);
-    assert_eq!(picker.current_layer(), kept);
-    picker
-        .add_entries([IndexEntry::new("virtual/after.rs")])
-        .expect("add");
-    assert_eq!(
-        layer_paths(&picker, kept),
-        vec!["virtual/kept.rs", "virtual/after.rs"]
-    );
-
-    let paths = live_paths(&picker);
-    for expected in ["added_on_disk.rs", "watched.rs", "virtual/early.rs"] {
-        assert!(paths.contains(&expected.to_string()), "{expected}");
-    }
-    assert_eq!(
-        paths.iter().filter(|p| p.as_str() == "scanned.rs").count(),
-        1
-    );
-    // The session layer is rebuilt from disk, not carried over.
-    assert!(layer_paths(&picker, SESSION_LAYER).is_empty());
-}
-
-#[test]
 fn export_base_before_scan_is_none_and_unknown_layer_fails() {
     let tmp = TempDir::new().expect("tempdir");
     let picker = FilePicker::new(FilePickerOptions {
@@ -600,8 +403,7 @@ fn a_rescan_applies_worktree_git_status_to_the_live_overlay() {
     let tmp = TempDir::new().unwrap();
     let repo = git2::Repository::init(tmp.path()).unwrap();
     let mut picker = picker(tmp.path());
-    let layer = picker.create_layer(None).unwrap();
-    picker.add_entries([IndexEntry::new("tracked.rs")]).unwrap();
+    let layer = picker.import_layer(snapshot(&["tracked.rs"])).unwrap();
     let path = tmp.path().join("tracked.rs");
     fs::write(&path, "original").unwrap();
     let mut index = repo.index().unwrap();
@@ -629,10 +431,7 @@ fn an_explicit_path_stays_in_its_layer_when_a_rescan_finds_it_on_disk() {
     let out = TempDir::new().unwrap();
     fs::write(tmp.path().join("scanned.rs"), "").unwrap();
     let mut picker = picker(tmp.path());
-    let layer = picker.create_layer(Some("generated")).unwrap();
-    picker
-        .add_entries([IndexEntry::new("generated.rs")])
-        .unwrap();
+    let layer = picker.import_layer(snapshot(&["generated.rs"])).unwrap();
 
     fs::write(tmp.path().join("generated.rs"), "fn main() {}").unwrap();
     picker.collect_files().unwrap();
@@ -659,9 +458,8 @@ fn rescans_keep_the_arena_of_a_layer_with_foreign_parents_the_same_size() {
         fs::write(dir.join("real.rs"), "").unwrap();
     }
     let mut picker = picker(tmp.path());
-    let layer = picker.create_layer(None).unwrap();
     let paths: Vec<String> = (0..50).map(|i| format!("dir{i}/virtual.rs")).collect();
-    picker.add_entries(entries(&paths)).unwrap();
+    let layer = picker.import_layer(snapshot(&paths)).unwrap();
 
     let mut sizes = Vec::new();
     for round in 0..4 {
@@ -812,11 +610,20 @@ fn restored_binary_hints_do_not_hide_current_text() {
     let root = TempDir::new().unwrap();
     let out = TempDir::new().unwrap();
     let path = out.path().join("saved.fff");
-    let mut builder = LayerBuilder::new(None);
+    let source = TempDir::new().unwrap();
     for name in ["changed.rs", "still.png", "actual.rs"] {
-        assert!(builder.push(&IndexEntry::new(name).with_metadata(7, 1).with_binary(true)));
+        fs::write(source.path().join(name), b"binary\0").unwrap();
     }
-    builder.finish().save(&path).unwrap();
+    let source = picker(source.path());
+    for name in ["changed.rs", "actual.rs"] {
+        let path = source
+            .get_files()
+            .iter()
+            .find(|f| f.relative_path(&source) == name)
+            .unwrap();
+        path.set_binary(true);
+    }
+    source.save_layer(0, &path).unwrap();
     fs::write(root.path().join("changed.rs"), "needle").unwrap();
     fs::write(root.path().join("still.png"), "needle").unwrap();
     fs::write(root.path().join("actual.rs"), b"needle\0").unwrap();

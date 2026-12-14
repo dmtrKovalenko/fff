@@ -63,13 +63,6 @@ impl PathIndex {
         // Hash collision: two distinct paths share a bucket.
         scan(start, end, path, read)
     }
-
-    /// Forgets everything; call after slots in the range were reordered.
-    pub(crate) fn reset(&self) {
-        let mut inner = self.inner.lock();
-        inner.indexed_upto = inner.start;
-        inner.map.clear();
-    }
 }
 
 impl Clone for PathIndex {

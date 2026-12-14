@@ -164,13 +164,9 @@ Notes:
 
 ## Index layers
 
-The path index is a stack: layer 0 is the base scan, and up to three overlays
-sit on top of it. Layer 1, the session layer, holds the files the watcher finds
-after the last scan. The other two layers hold only the paths you add or load.
-Layers only hold paths; file contents are never layered.
-
-Add paths that the scanner can't see (generated files, remote checkouts,
-virtual trees) and persist any layer — the base scan included — to a file:
+Layer 0 is the base scan. Layer 1 collects session changes. Layers 2 and 3
+accept saved snapshots from other trees. Each snapshot is read-only and
+keeps its ID across rescans. Contents are read from the current tree.
 
 ```typescript
 import type { Result } from "@ff-labs/fff-bun";
@@ -181,26 +177,17 @@ function checked<T>(result: Result<T>): T {
 }
 
 if (!checked(await finder.waitForIndexReady())) throw new Error("Initial indexing timed out");
-const layer = checked(finder.createLayer("generated"));
-const paths = ["build/out/a.js", { path: "build/out/b.js", size: 1024, modified: 1_700_000_000 }];
-checked(finder.addPaths(paths));
-checked(finder.saveLayer(layer, "/tmp/generated.fff"));
 checked(finder.saveLayer(0, "/tmp/base.fff"));
+const id = checked(finder.loadLayer("/tmp/other-tree.fff"));
+checked(finder.saveLayer(id, "/tmp/export.fff"));
 
-checked(finder.loadLayer("/tmp/generated.fff"));
-checked(finder.loadBase("/tmp/base.fff"));
-if (!checked(await finder.waitForScan())) throw new Error("Base scan timed out");
-
-checked(FileFinder.buildLayerFile(paths, "/tmp/prebuilt.fff", "prebuilt"));
 for (const layer of checked(finder.listLayers())) {
-  console.log(layer.id, layer.label, layer.liveFileCount, layer.isOpen);
+  console.log(layer.id, layer.label, layer.liveFileCount);
 }
 ```
 
-Batch paths in one `addPaths` call to reduce FFI overhead. `addPaths` writes to the
-layer that `createLayer` opened last, and opens an unlabeled layer when none is open.
-Layers keep their ids, labels and paths across rescans. When all three overlays exist,
-`createLayer` and `loadLayer` return an error and no layer changes.
+Use `mapLayer` to map the snapshot's paths. Keep the file unchanged or replace
+it atomically while the finder is open. Loading a third snapshot fails.
 
 ## API Reference
 

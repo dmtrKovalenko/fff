@@ -2,8 +2,8 @@ use std::fs;
 
 use fff_search::file_picker::FilePicker;
 use fff_search::{
-    Error, FFFQuery, FilePickerOptions, FuzzySearchOptions, IndexEntry, LayerBuilder,
-    LayerSnapshot, MAX_OVERLAY_LAYERS, PaginationArgs, QueryParser, SESSION_LAYER,
+    Error, FFFQuery, FilePickerOptions, FuzzySearchOptions, LayerSnapshot, MAX_OVERLAY_LAYERS,
+    PaginationArgs, QueryParser, SESSION_LAYER,
 };
 use tempfile::TempDir;
 
@@ -61,7 +61,6 @@ fn watcher_files_land_in_the_session_layer() {
     fs::write(base.join("scanned.rs"), "scanned\n").expect("write");
 
     let mut picker = picker(base);
-    assert_eq!(picker.current_layer(), SESSION_LAYER);
 
     add(&mut picker, base, "src/session_only.rs");
 
@@ -82,28 +81,14 @@ fn watcher_files_land_in_the_session_layer() {
 }
 
 #[test]
-fn adding_deep_paths_indexes_their_ancestors() {
-    let root = TempDir::new().unwrap();
-    let mut picker = picker(root.path());
-    picker
-        .add_entries([IndexEntry::new("top/middle/deep/file.rs")])
-        .unwrap();
-    let snapshot = picker.export_layer(picker.current_layer()).unwrap();
-    assert_eq!(
-        snapshot.dir_paths().collect::<Vec<_>>(),
-        ["", "top/", "top/middle/", "top/middle/deep/"]
-    );
-}
-
-#[test]
 fn path_only_entries_use_the_actual_size_for_grep() {
     use fff_search::grep::{GrepMode, GrepSearchOptions};
     let root = TempDir::new().unwrap();
     let mut picker = picker(root.path());
     fs::write(root.path().join("logged.txt"), "layerneedle").unwrap();
     fs::write(root.path().join("binary.txt"), b"layerneedle\x00").unwrap();
-    picker
-        .add_entries(["logged.txt", "binary.txt", "missing.txt"].map(IndexEntry::new))
+    let id = picker
+        .import_layer(layer(&["logged.txt", "binary.txt", "missing.txt"]))
         .unwrap();
     let query = FFFQuery::parse("layerneedle", fff_search::AiGrepConfig);
     let mut options = GrepSearchOptions {
@@ -116,7 +101,7 @@ fn path_only_entries_use_the_actual_size_for_grep() {
 
     let mut bytes = Vec::new();
     picker
-        .export_layer(picker.current_layer())
+        .export_layer(id)
         .unwrap()
         .write_to(&mut bytes)
         .unwrap();
@@ -161,9 +146,11 @@ fn path_only_grep_obeys_the_symlink_setting() {
         symlink(outside.path(), worktree.join("linked")).unwrap();
         symlink(outside.path().join("file.txt"), worktree.join("link.txt")).unwrap();
         picker
-            .add_entries(
-                ["linked/file.txt", "link.txt", "traverse-only/file.txt"].map(IndexEntry::new),
-            )
+            .import_layer(layer(&[
+                "linked/file.txt",
+                "link.txt",
+                "traverse-only/file.txt",
+            ]))
             .unwrap();
         let query = FFFQuery::parse("linkedneedle", fff_search::AiGrepConfig);
         let options = GrepSearchOptions {
@@ -174,33 +161,6 @@ fn path_only_grep_obeys_the_symlink_setting() {
         fs::set_permissions(&traverse_only, fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(count, 1 + usize::from(follow_symlinks) * 2);
     }
-}
-
-#[cfg(not(windows))]
-#[test]
-fn duplicate_batches_leave_cached_content_in_place() {
-    use fff_search::grep::{GrepMode, GrepSearchOptions};
-    use std::sync::atomic::Ordering;
-    let root = TempDir::new().unwrap();
-    let text = format!("cachemarker{}", "x".repeat(20_000));
-    fs::write(root.path().join("cached.txt"), text).unwrap();
-    let mut picker = picker(root.path());
-    let query = FFFQuery::parse("cachemarker", fff_search::AiGrepConfig);
-    let options = GrepSearchOptions {
-        mode: GrepMode::PlainText,
-        ..Default::default()
-    };
-    assert_eq!(picker.grep(&query, &options).matches.len(), 1);
-    assert_eq!(
-        picker.cache_budget().cached_count.load(Ordering::Relaxed),
-        1
-    );
-    let duplicates = (0..2048).map(|_| IndexEntry::new("cached.txt"));
-    assert_eq!(picker.add_entries(duplicates).unwrap(), 0);
-    assert_eq!(
-        picker.cache_budget().cached_count.load(Ordering::Relaxed),
-        1
-    );
 }
 
 fn write(base: &std::path::Path, relative_path: &str) {
@@ -220,52 +180,12 @@ fn names(picker: &FilePicker, id: u8) -> Vec<String> {
     names
 }
 
-fn layer(label: &str, paths: &[&str]) -> LayerSnapshot {
-    let mut builder = LayerBuilder::new(Some(label));
+fn layer(paths: &[&str]) -> LayerSnapshot {
+    let tmp = TempDir::new().unwrap();
     for path in paths {
-        assert!(builder.push(&IndexEntry::new(path)));
+        write(tmp.path(), path);
     }
-    builder.finish()
-}
-
-#[test]
-fn watcher_files_stay_in_the_session_layer_after_create_layer() {
-    let tmp = TempDir::new().expect("tempdir");
-    let base = tmp.path();
-    fs::write(base.join("scanned.rs"), "scanned\n").expect("write");
-
-    let mut picker = picker(base);
-    add(&mut picker, base, "one.rs");
-
-    let second = picker.create_layer(Some("second")).expect("create layer");
-    assert_eq!(second, SESSION_LAYER + 1);
-    assert_eq!(picker.current_layer(), second);
-    add(&mut picker, base, "two.rs");
-    picker
-        .add_entries([IndexEntry::new("virtual/second.rs")])
-        .unwrap();
-
-    let third = picker.create_layer(None).expect("create layer");
-    add(&mut picker, base, "three.rs");
-    picker
-        .add_entries([IndexEntry::new("virtual/third.rs")])
-        .unwrap();
-
-    assert_eq!(
-        names(&picker, SESSION_LAYER),
-        ["one.rs", "three.rs", "two.rs"]
-    );
-    assert_eq!(names(&picker, second), ["virtual/second.rs"]);
-    assert_eq!(names(&picker, third), ["virtual/third.rs"]);
-    assert_eq!(picker.current_layer(), third);
-
-    let layers = picker.layers();
-    let ids: Vec<u8> = layers.iter().map(|l| l.id).collect();
-    assert_eq!(ids, [SESSION_LAYER, second, third]);
-    assert_eq!(layers[0].label.as_deref(), Some("session"));
-    assert_eq!(layers[1].label.as_deref(), Some("second"));
-    let open: Vec<bool> = layers.iter().map(|l| l.is_open).collect();
-    assert_eq!(open, [true, false, true]);
+    picker(tmp.path()).export_layer(0).unwrap()
 }
 
 #[test]
@@ -276,12 +196,9 @@ fn search_resolves_paths_from_every_layer() {
 
     let mut picker = picker(base);
     add(&mut picker, base, "alpha_session.rs");
-    picker.create_layer(Some("second")).expect("create layer");
+    picker.import_layer(layer(&["alpha_second.rs"])).unwrap();
     picker
-        .add_entries([IndexEntry::new("alpha_second.rs")])
-        .unwrap();
-    picker
-        .import_layer(layer("third", &["nested/alpha_third.rs"]))
+        .import_layer(layer(&["nested/alpha_third.rs"]))
         .expect("import layer");
     add(&mut picker, base, "nested/alpha_late.rs");
 
@@ -301,175 +218,43 @@ fn search_resolves_paths_from_every_layer() {
 }
 
 #[test]
-fn the_layer_cap_fails_without_changing_any_layer() {
-    let tmp = TempDir::new().expect("tempdir");
-    let base = tmp.path();
-    fs::write(base.join("scanned.rs"), "scanned\n").expect("write");
-
-    let mut picker = picker(base);
-    let big = picker.create_layer(Some("big")).expect("create layer");
-    let paths: Vec<String> = (0..100).map(|i| format!("big/{i}.rs")).collect();
-    picker
-        .add_entries(paths.iter().map(|p| IndexEntry::new(p)))
-        .unwrap();
-    let small = picker.create_layer(Some("small")).expect("create layer");
-    picker
-        .add_entries([IndexEntry::new("small/one.rs")])
-        .unwrap();
-    assert_eq!(MAX_OVERLAY_LAYERS, 3);
-
+fn importing_past_the_limit_preserves_existing_layers_and_session() {
+    let tmp = TempDir::new().unwrap();
+    let mut picker = picker(tmp.path());
+    add(&mut picker, tmp.path(), "shared/early.rs");
+    for i in 2..=MAX_OVERLAY_LAYERS {
+        let path = format!("shared/{i}.rs");
+        let own = format!("dir{i}/own.rs");
+        let id = picker
+            .import_layer(layer(&[&path, &own, "shared/early.rs"]))
+            .unwrap();
+        assert_eq!(id as usize, i);
+        assert_eq!(names(&picker, id), [own, path]);
+    }
     assert!(matches!(
-        picker.create_layer(Some("extra")),
+        picker.import_layer(layer(&["extra.rs"])),
         Err(Error::LayerLimit)
     ));
-    assert!(matches!(
-        picker.import_layer(layer("extra", &["extra.rs"])),
-        Err(Error::LayerLimit)
-    ));
-
-    let labels: Vec<Option<String>> = picker.layers().iter().map(|l| l.label.clone()).collect();
-    assert_eq!(
-        labels,
-        [
-            Some("session".into()),
-            Some("big".into()),
-            Some("small".into())
-        ]
-    );
-    assert_eq!(names(&picker, big).len(), 100);
-    assert_eq!(names(&picker, small), ["small/one.rs"]);
-    // The open layer keeps accepting paths.
-    picker
-        .add_entries([IndexEntry::new("small/two.rs")])
-        .unwrap();
-    assert_eq!(names(&picker, small), ["small/one.rs", "small/two.rs"]);
-}
-
-#[test]
-fn watcher_additions_never_renumber_or_relabel_layers() {
-    let tmp = TempDir::new().expect("tempdir");
-    let base = tmp.path();
-    fs::write(base.join("scanned.rs"), "scanned\n").expect("write");
-
-    let mut picker = picker(base);
-    let a = picker.import_layer(layer("a", &["a/x.rs"])).unwrap();
-    let b = picker.import_layer(layer("b", &["b/y.rs"])).unwrap();
-    assert_eq!((a, b), (2, 3));
-
-    add(&mut picker, base, "new_on_disk.rs");
-
-    let labels: Vec<(u8, Option<String>)> = picker
-        .layers()
-        .iter()
-        .map(|l| (l.id, l.label.clone()))
-        .collect();
-    assert_eq!(
-        labels,
-        [
-            (SESSION_LAYER, Some("session".into())),
-            (a, Some("a".into())),
-            (b, Some("b".into()))
-        ]
-    );
-    assert_eq!(names(&picker, SESSION_LAYER), ["new_on_disk.rs"]);
-    assert_eq!(names(&picker, a), ["a/x.rs"]);
-    assert_eq!(names(&picker, b), ["b/y.rs"]);
-    let saved: Vec<String> = picker.export_layer(b).unwrap().relative_paths().collect();
-    assert_eq!(saved, ["b/y.rs"]);
-    assert_eq!(picker.add_entries([]).unwrap(), 0);
-    assert_eq!(picker.add_entries([IndexEntry::new("a/x.rs")]).unwrap(), 0);
-    assert!(picker.remove_file_by_path(base.join("a/x.rs")));
-    assert!(matches!(
-        picker.add_entries([IndexEntry::new("a/x.rs"), IndexEntry::new("c.rs")]),
-        Err(Error::LayerLimit)
-    ));
-    assert!(names(&picker, a).is_empty());
-    assert_eq!(picker.add_entries([IndexEntry::new("a/x.rs")]).unwrap(), 1);
-    assert_eq!(names(&picker, a), ["a/x.rs"]);
-    assert!(matches!(
-        picker.add_entries([IndexEntry::new("c.rs")]),
-        Err(Error::LayerLimit)
-    ));
-}
-
-#[test]
-fn growing_an_older_layer_moves_the_layers_above_it() {
-    let tmp = TempDir::new().expect("tempdir");
-    let base = tmp.path();
-    fs::write(base.join("scanned.rs"), "scanned\n").expect("write");
-
-    let mut picker = picker(base);
-    let generated = picker.create_layer(Some("generated")).unwrap();
-    picker.add_entries([IndexEntry::new("gen/a.rs")]).unwrap();
-    let imported = picker
-        .import_layer(layer("imported", &["pre/x.rs", "pre/sub/y.rs"]))
-        .unwrap();
-    add(&mut picker, base, "sess/one.rs");
-    add(&mut picker, base, "sess/deep/two.rs");
-
-    // The import keeps the created layer open, so these land in it.
-    assert_eq!(picker.current_layer(), generated);
-    let added = picker
-        .add_entries([
-            IndexEntry::new("gen/b.rs"),
-            IndexEntry::new("gen/new/c.rs"),
-            IndexEntry::new("sess/from_gen.rs"),
-            IndexEntry::new("pre/sub/from_gen.rs"),
-        ])
-        .unwrap();
-    assert_eq!(added, 4);
-
-    assert_eq!(
-        names(&picker, generated),
-        [
-            "gen/a.rs",
-            "gen/b.rs",
-            "gen/new/c.rs",
-            "pre/sub/from_gen.rs",
-            "sess/from_gen.rs"
-        ]
-    );
-    assert_eq!(names(&picker, imported), ["pre/sub/y.rs", "pre/x.rs"]);
+    add(&mut picker, tmp.path(), "shared/late.rs");
     assert_eq!(
         names(&picker, SESSION_LAYER),
-        ["sess/deep/two.rs", "sess/one.rs"]
+        ["shared/early.rs", "shared/late.rs"]
     );
-
-    let mut dirs: Vec<String> = picker
-        .dirs_in_layer(generated)
-        .iter()
-        .map(|d| d.relative_path(&picker))
-        .collect();
-    dirs.sort();
-    assert_eq!(dirs, ["gen/", "gen/new/"]);
-    let session_dirs: Vec<String> = picker
-        .dirs_in_layer(SESSION_LAYER)
-        .iter()
-        .map(|d| d.relative_path(&picker))
-        .collect();
-    assert_eq!(session_dirs, ["sess/", "sess/deep/"]);
-
-    for path in [
-        "gen/a.rs",
-        "gen/new/c.rs",
-        "pre/sub/y.rs",
-        "pre/sub/from_gen.rs",
-        "sess/deep/two.rs",
-        "sess/from_gen.rs",
-    ] {
-        let file = picker.get_file_by_path(base.join(path));
+    for i in 2..=MAX_OVERLAY_LAYERS {
+        let snapshot = picker.export_layer(i as u8).unwrap();
+        let mut bytes = Vec::new();
+        snapshot.write_to(&mut bytes).unwrap();
+        let saved = LayerSnapshot::from_bytes(&bytes).unwrap();
         assert_eq!(
-            file.map(|f| f.relative_path(&picker)).as_deref(),
-            Some(path)
+            saved.relative_paths().collect::<Vec<_>>(),
+            [format!("dir{i}/own.rs"), format!("shared/{i}.rs")]
         );
     }
-    add(&mut picker, base, "sess/deep/three.rs");
     assert!(
         picker
-            .get_file_by_path(base.join("sess/deep/three.rs"))
-            .is_some()
+            .get_file_by_path(tmp.path().join("extra.rs"))
+            .is_none()
     );
-    assert!(search_paths(&picker, "from_gen").len() == 2);
 }
 
 #[test]
@@ -483,13 +268,9 @@ fn grep_reads_content_from_every_layer() {
     let mut picker = picker(base);
     add(&mut picker, base, "session/needle.rs");
     for id in 0..MAX_OVERLAY_LAYERS - 1 {
-        picker.create_layer(None).expect("create layer");
         let path = format!("dir{id}/needle.rs");
         write(base, &path);
-        let size = fs::metadata(base.join(&path)).unwrap().len();
-        picker
-            .add_entries([IndexEntry::new(&path).with_metadata(size, 1)])
-            .unwrap();
+        picker.import_layer(layer(&[&path])).unwrap();
     }
 
     let query = FFFQuery::parse("contents of", fff_search::AiGrepConfig);
@@ -515,9 +296,8 @@ fn directory_search_covers_every_layer() {
     let mut picker = picker(base);
     add(&mut picker, base, "widget0/file.rs");
     for i in 1..MAX_OVERLAY_LAYERS {
-        picker.create_layer(None).expect("create layer");
         picker
-            .add_entries([IndexEntry::new(&format!("widget{i}/file.rs"))])
+            .import_layer(layer(&[&format!("widget{i}/file.rs")]))
             .unwrap();
         add(&mut picker, base, &format!("widget{i}s/file.rs"));
     }
@@ -574,43 +354,4 @@ fn detached_paths_are_checked_after_a_rescan() {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| dir.relative_path(&picker)))
             .is_err()
     );
-}
-
-#[test]
-fn mixed_overrides_export_separately_and_freeze_without_session_paths() {
-    let tmp = TempDir::new().unwrap();
-    let root = tmp.path();
-    let mut p = picker(root);
-    let first = p.create_layer(Some("one")).unwrap();
-    let explicit = "explicit-only-01/virtual.rs";
-    let watched = "watcher-only-002/actual.rs";
-    p.add_entries([IndexEntry::new(explicit)]).unwrap();
-    add(&mut p, root, watched);
-    let check = |p: &FilePicker| {
-        for (id, path, excluded) in [
-            (first, explicit, watched),
-            (SESSION_LAYER, watched, explicit),
-        ] {
-            let snapshot = p.export_layer(id).unwrap();
-            let mut bytes = Vec::new();
-            snapshot.write_to(&mut bytes).unwrap();
-            assert!(!bytes.windows(16).any(|w| w == &excluded.as_bytes()[..16]));
-            let saved = LayerSnapshot::from_bytes(&bytes).unwrap();
-            assert_eq!(saved.relative_paths().collect::<Vec<_>>(), [path]);
-            let file = p.files_in_layer(id)[0].clone();
-            assert_eq!(file.relative_path(p), path);
-        }
-    };
-    check(&p);
-    let next = p.create_layer(Some("two")).unwrap();
-    check(&p);
-    p.add_entries([IndexEntry::new("more/new.rs")]).unwrap();
-    add(&mut p, root, "watcher/second.rs");
-    p.collect_files().unwrap();
-    assert_eq!(p.current_layer(), next);
-    assert_eq!(p.files_in_layer(first)[0].relative_path(&p), explicit);
-    assert_eq!(p.files_in_layer(next)[0].relative_path(&p), "more/new.rs");
-    assert!(p.get_file_by_path(root.join(watched)).is_some());
-    p.add_entries([IndexEntry::new("more/last.rs")]).unwrap();
-    assert_eq!(p.files_in_layer(next).len(), 2);
 }

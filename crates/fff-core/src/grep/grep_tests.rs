@@ -1060,12 +1060,7 @@ fn metadata_only_revival_keeps_a_base_file_searchable() {
     picker.set_bigram_index(index);
     assert!(picker.remove_file_by_path(&path));
     std::fs::write(&path, "different text").unwrap();
-    assert_eq!(
-        picker
-            .add_entries([crate::IndexEntry::new("changed.txt").with_metadata(14, 1)])
-            .unwrap(),
-        1
-    );
+    picker.handle_create_or_modify(&path).unwrap();
     let result = picker.grep(
         &super::parse_grep_query("different"),
         &GrepSearchOptions::default(),

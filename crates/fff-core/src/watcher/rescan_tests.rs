@@ -15,7 +15,6 @@ use super::{WatcherOptions, handle_debounced_events};
 use crate::constants::MAX_OVERFLOW_FILES;
 use crate::file_picker::{FFFMode, FilePicker, FilePickerOptions};
 use crate::frecency::FrecencyTracker;
-use crate::index::snapshot::IndexEntry;
 use crate::rescan_stats::{RescanReason, RescanStats};
 use crate::shared::{SharedFilePicker, SharedFrecency};
 use crate::watch::{WatchEvent, WatchEventKind, WatchOptions};
@@ -392,12 +391,13 @@ fn imported_entries_do_not_count_toward_the_watcher_cap() {
     let entries: Vec<String> = (0..MAX_OVERFLOW_FILES * 2)
         .map(|i| format!("virtual/entry{i}.rs"))
         .collect();
+    let snapshot = crate::index::snapshot::tests::snapshot(
+        &entries.iter().map(String::as_str).collect::<Vec<_>>(),
+    );
     {
         let mut guard = f.picker.write().unwrap();
         let picker = guard.as_mut().unwrap();
-        picker
-            .add_entries(entries.iter().map(|path| IndexEntry::new(path)))
-            .expect("add entries");
+        picker.import_layer(snapshot).expect("add entries");
     }
 
     f.write("src/created.rs", "");

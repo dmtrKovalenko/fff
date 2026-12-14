@@ -1,22 +1,8 @@
 #!/usr/bin/env bun
-/**
- * Index layer benchmark: fff layers driven over FFI vs a naive JS index.
- *
- * The JS baseline keeps paths in an array + Set, persists with JSON, and
- * searches with a substring filter. Each fff number is the FFI call in
- * isolation, so the comparison isolates per-call overhead vs batching.
- *
- * Usage:
- *   bun examples/layer-bench.ts [file_count] [iterations]
- *
- *   file_count  default: 100000
- *   iterations  default: 5  (best + median reported)
- */
-
 import { performance } from "node:perf_hooks";
-import { mkdtempSync, rmSync, statSync, writeFileSync, readFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { FileFinder, type Result } from "../src/index";
 
 const fileCount = Number(process.argv[2] ?? 100_000);
@@ -73,33 +59,16 @@ const fresh = async () => {
 heap("baseline rss");
 console.log("\n== fff (FFI) ==");
 
-await bench("addPaths  one batch", () => checked(fff.addPaths(paths)), fresh);
-await bench(
-  "addPaths  batches of 1k",
-  () => {
-    for (let i = 0; i < paths.length; i += 1000)
-      checked(fff.addPaths(paths.slice(i, i + 1000)));
-  },
-  fresh,
-);
-await bench(
-  "addPaths  batches of 100",
-  () => {
-    for (let i = 0; i < paths.length; i += 100)
-      checked(fff.addPaths(paths.slice(i, i + 100)));
-  },
-  fresh,
-);
-const trickle = 1000;
-await bench(`addPaths  one at a time (${trickle} new files into ${fileCount})`, () => {
-  for (let i = 0; i < trickle; i++)
-    checked(fff.addPaths([`trickle/${Math.random()}/file_${i}.ts`]));
-});
-
 const layerFile = join(work, "layer.fff");
-await bench("buildLayerFile (off-instance)", () => {
-  checked(FileFinder.buildLayerFile(paths, layerFile, "built"));
-});
+const source = join(work, "source");
+for (const path of paths) {
+  const file = join(source, path);
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, "");
+}
+const scan = await openFinder(source);
+checked(scan.saveLayer(0, layerFile));
+scan.destroy();
 console.log(`${"layer file size".padEnd(46)} ${fmtBytes(statSync(layerFile).size)}`);
 await bench(
   "loadLayer into empty instance",
@@ -108,7 +77,7 @@ await bench(
 );
 const indexed = async () => {
   await fresh();
-  checked(fff.addPaths(paths));
+  checked(fff.loadLayer(layerFile));
 };
 await bench(
   `loadLayer with all ${fileCount} already indexed (dedup)`,
@@ -138,26 +107,7 @@ fff.destroy();
 console.log("\n== naive JS (array + Set, JSON on disk) ==");
 heap("rss before js index");
 
-let jsIndex: string[] = [];
-let jsSet = new Set<string>();
-await bench("push  one batch", () => {
-  jsIndex = [];
-  jsSet = new Set();
-  jsAdd(jsIndex, jsSet, paths);
-});
-await bench("push  batches of 1k", () => {
-  jsIndex = [];
-  jsSet = new Set();
-  for (let i = 0; i < paths.length; i += 1000) {
-    jsAdd(jsIndex, jsSet, paths.slice(i, i + 1000));
-  }
-});
-await bench(`push  one at a time (${trickle} new files)`, () => {
-  for (let i = 0; i < trickle; i++) {
-    jsAdd(jsIndex, jsSet, [`trickle/${Math.random()}/file_${i}.ts`]);
-  }
-});
-
+let jsIndex = paths;
 const jsonFile = join(work, "index.json");
 await bench("JSON.stringify + write", () => {
   writeFileSync(jsonFile, JSON.stringify(jsIndex));
@@ -165,7 +115,7 @@ await bench("JSON.stringify + write", () => {
 console.log(`${"json file size".padEnd(46)} ${fmtBytes(statSync(jsonFile).size)}`);
 await bench("read + JSON.parse + rebuild Set", () => {
   jsIndex = JSON.parse(readFileSync(jsonFile, "utf8"));
-  jsSet = new Set(jsIndex);
+  if (new Set(jsIndex).size !== fileCount) throw new Error("Duplicate paths");
 });
 heap("rss with js index");
 
@@ -184,21 +134,14 @@ rmSync(work, { recursive: true, force: true });
 
 // --- utilities -----------------------------------------------------------
 
-async function openFinder(): Promise<FileFinder> {
-  const finder = checked(FileFinder.create({ basePath: work, disableWatch: true }));
+async function openFinder(basePath = join(work, "target")): Promise<FileFinder> {
+  mkdirSync(basePath, { recursive: true });
+  const finder = checked(FileFinder.create({ basePath, disableWatch: true }));
   if (!checked(await finder.waitForIndexReady(5000))) {
     finder.destroy();
     throw new Error("Initial indexing timed out");
   }
   return finder;
-}
-
-function jsAdd(index: string[], seen: Set<string>, batch: string[]): void {
-  for (const p of batch) {
-    if (seen.has(p)) continue;
-    seen.add(p);
-    index.push(p);
-  }
 }
 
 function syntheticPaths(n: number): string[] {

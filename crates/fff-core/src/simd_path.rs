@@ -76,7 +76,7 @@ pub(crate) const MAX_PATH_CHUNKS: usize = PATH_BUF_SIZE.div_ceil(SIMD_CHUNK_BYTE
 
 /// A path stored as a run of chunk indices in the owning store's flat index
 /// table. 8 bytes; every read needs the store's `ArenaPtr`.
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct ChunkedString {
     index_offset: u32,
     pub byte_len: u16,
@@ -411,25 +411,6 @@ impl ChunkedPathStoreBuilder {
             arena: Vec::with_capacity(est_indices / 2),
             indices: Vec::with_capacity(est_indices),
             chunk_dedup: AHashMap::with_capacity(est_indices / 2),
-        }
-    }
-
-    // Reopens a sealed store: rebuilds the dedup table from its chunks so new
-    // paths keep sharing prefixes with the existing ones.
-    pub fn from_store(store: ChunkedPathStore) -> Self {
-        let (arena, indices) = match store {
-            ChunkedPathStore::Owned { arena, indices } => (arena, indices),
-            mapped => (mapped.chunks().to_vec(), mapped.indices().to_vec()),
-        };
-        let mut chunk_dedup = AHashMap::with_capacity(arena.len());
-        for (idx, chunk) in arena.iter().enumerate() {
-            chunk_dedup.entry(chunk.0).or_insert(idx as u32);
-        }
-
-        Self {
-            arena,
-            indices,
-            chunk_dedup,
         }
     }
 

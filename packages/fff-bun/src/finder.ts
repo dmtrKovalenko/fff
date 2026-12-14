@@ -22,10 +22,6 @@ import {
   ffiGlob,
   ffiHealthCheck,
   ffiIsScanning,
-  ffiLayerAddPaths,
-  ffiLayerBuild,
-  ffiLayerCreate,
-  ffiLayerCurrent,
   ffiLayerFileCount,
   ffiLayerList,
   ffiLayerLoad,
@@ -57,7 +53,6 @@ import type {
   GrepOptions,
   GrepResult,
   HealthCheck,
-  LayerEntry,
   LayerInfo,
   MixedSearchResult,
   MultiGrepOptions,
@@ -743,24 +738,6 @@ export class FileFinder implements FileFinderApi {
     return ffiHealthCheck(this.handle, testPath || "") as Result<HealthCheck>;
   }
 
-  /**
-   * Seal the open index layer and open a new one for `addPaths`. Returns its id.
-   * Layer ids and labels never change, and the watcher writes only to layer 1.
-   * At most three overlays exist. Creating a fourth fails.
-   */
-  createLayer(label?: string): Result<number> {
-    const guard = this.ensureAlive();
-    if (!guard.ok) return guard;
-    return ffiLayerCreate(guard.value, label);
-  }
-
-  /** Id of the layer `addPaths` writes to. Layer 1, the session layer, until a layer is open. */
-  currentLayer(): Result<number> {
-    const guard = this.ensureAlive();
-    if (!guard.ok) return guard;
-    return ffiLayerCurrent(guard.value);
-  }
-
   /** Every overlay layer, oldest first. The base scan (layer 0) is not listed. */
   listLayers(): Result<LayerInfo[]> {
     const guard = this.ensureAlive();
@@ -775,17 +752,6 @@ export class FileFinder implements FileFinderApi {
     const id = checkLayerId(layer);
     if (!id.ok) return id;
     return ffiLayerFileCount(guard.value, id.value);
-  }
-
-  /**
-   * Append paths to the open layer without touching the filesystem. Opens an
-   * unlabeled layer when none is open. Paths already indexed are skipped.
-   * Returns the number added.
-   */
-  addPaths(entries: Array<string | LayerEntry>): Result<number> {
-    const guard = this.ensureAlive();
-    if (!guard.ok) return guard;
-    return ffiLayerAddPaths(guard.value, entries);
   }
 
   /** Write `layer` (0 = base scan) to a file. Returns bytes written. */
@@ -820,19 +786,6 @@ export class FileFinder implements FileFinderApi {
     const guard = this.ensureAlive();
     if (!guard.ok) return guard;
     return ffiBaseLoad(guard.value, filePath);
-  }
-
-  /**
-   * Build a layer file from `entries` without an instance; load it later with
-   * `loadLayer`. Returns bytes written. Fails without writing when a path is
-   * not a relative file path.
-   */
-  static buildLayerFile(
-    entries: Array<string | LayerEntry>,
-    outPath: string,
-    label?: string,
-  ): Result<number> {
-    return ffiLayerBuild(label, entries, outPath);
   }
 
   /**

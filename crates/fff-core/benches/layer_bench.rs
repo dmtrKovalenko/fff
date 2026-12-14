@@ -3,40 +3,9 @@ use std::time::{Duration, Instant};
 
 use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
 use fff_search::file_picker::{FilePicker, FilePickerOptions};
-use fff_search::{
-    FuzzySearchOptions, IndexEntry, LayerBuilder, LayerSnapshot, PaginationArgs, QueryParser,
-};
+use fff_search::{FuzzySearchOptions, LayerSnapshot, PaginationArgs, QueryParser};
 
-const DIRS: usize = 400;
-const FILES: usize = 100_000;
-
-// Deterministic tree shaped like a real monorepo: ~250 files per dir,
-// 3-4 path segments, mixed extensions.
-fn synthetic_paths(n: usize) -> Vec<String> {
-    let exts = ["ts", "tsx", "rs", "go", "py", "md", "json", "css"];
-    (0..n)
-        .map(|i| {
-            let dir = i % DIRS;
-            format!(
-                "packages/pkg{}/src/{}/{}_{}.{}",
-                dir % 40,
-                ["core", "ui", "api", "util"][dir % 4],
-                ["handler", "service", "model", "view", "index"][i % 5],
-                i,
-                exts[i % exts.len()]
-            )
-        })
-        .collect()
-}
-
-fn entries(paths: &[String]) -> Vec<IndexEntry<'_>> {
-    paths
-        .iter()
-        .map(|p| IndexEntry::new(p).with_metadata(4096, 1_700_000_000))
-        .collect()
-}
-
-fn empty_picker(dir: &std::path::Path) -> FilePicker {
+fn scanned_picker(dir: &std::path::Path) -> FilePicker {
     let mut picker = FilePicker::new(FilePickerOptions {
         base_path: dir.to_str().unwrap().into(),
         watch: false,
@@ -46,14 +15,6 @@ fn empty_picker(dir: &std::path::Path) -> FilePicker {
     .unwrap();
     picker.collect_files().unwrap();
     picker
-}
-
-fn snapshot(paths: &[String], label: &str) -> LayerSnapshot {
-    let mut builder = LayerBuilder::with_capacity(Some(label), paths.len());
-    for entry in entries(paths) {
-        builder.push(&entry);
-    }
-    builder.finish()
 }
 
 fn search(picker: &FilePicker, query: &str) -> usize {
@@ -75,138 +36,54 @@ fn search(picker: &FilePicker, query: &str) -> usize {
         .total_matched
 }
 
-fn bench_build(c: &mut Criterion) {
-    let paths = synthetic_paths(FILES);
-    let mut group = c.benchmark_group("layer_build");
-    group.throughput(Throughput::Elements(FILES as u64));
-    group.sample_size(20);
-
-    group.bench_function("builder_push_finish_100k", |b| {
-        b.iter(|| black_box(snapshot(&paths, "bench")))
-    });
-
-    let dir = tempfile::tempdir().unwrap();
-    group.bench_function("add_entries_one_batch_100k", |b| {
-        b.iter_batched(
-            || empty_picker(dir.path()),
-            |mut picker| {
-                picker.add_entries(entries(&paths)).unwrap();
-                picker
-            },
-            BatchSize::PerIteration,
-        )
-    });
-
-    group.bench_function("add_entries_batches_of_1k_100k", |b| {
-        b.iter_batched(
-            || empty_picker(dir.path()),
-            |mut picker| {
-                for chunk in paths.chunks(1_000) {
-                    picker.add_entries(entries(chunk)).unwrap();
-                }
-                picker
-            },
-            BatchSize::PerIteration,
-        )
-    });
-
-    // Watcher-style trickle: 1 path per call into an already-large layer.
-    group.throughput(Throughput::Elements(1_000));
-    group.bench_function("add_entries_one_at_a_time_1k_into_100k", |b| {
-        b.iter_batched(
-            || {
-                let mut picker = empty_picker(dir.path());
-                picker.add_entries(entries(&paths)).unwrap();
-                picker
-            },
-            |mut picker| {
-                for i in 0..1_000 {
-                    let path = format!("trickle/file_{i}.rs");
-                    picker.add_entries([IndexEntry::new(&path)]).unwrap();
-                }
-                picker
-            },
-            BatchSize::PerIteration,
-        )
-    });
-
-    let distinct: Vec<_> = (0..FILES).map(|i| format!("sealed/{i}/a.rs")).collect();
-    let sealed = snapshot(&distinct, "sealed");
-    group.throughput(Throughput::Elements(500));
-    group.bench_function("append_500_below_sealed_100k", |b| {
-        b.iter_batched(
-            || {
-                let mut picker = empty_picker(dir.path());
-                picker.create_layer(None).unwrap();
-                picker.import_layer(sealed.clone()).unwrap();
-                picker
-            },
-            |mut picker| {
-                for i in 0..500 {
-                    picker
-                        .add_entries([IndexEntry::new(&format!("new/{i}/file.rs"))])
-                        .unwrap();
-                }
-                picker
-            },
-            BatchSize::PerIteration,
-        )
-    });
-
-    group.throughput(Throughput::Elements(FILES as u64));
-    group.bench_function("import_layer_100k", |b| {
-        b.iter_batched(
-            || (empty_picker(dir.path()), snapshot(&paths, "bench")),
-            |(mut picker, snap)| {
-                picker.import_layer(snap).unwrap();
-                picker
-            },
-            BatchSize::PerIteration,
-        )
-    });
-    group.finish();
-}
-
-fn bench_persist(c: &mut Criterion) {
-    let paths = synthetic_paths(FILES);
-    let snap = snapshot(&paths, "bench");
+fn bench_snapshot(c: &mut Criterion) {
+    let repo = std::env::var_os("FFF_BENCH_REPO")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().unwrap());
+    let as_base = scanned_picker(&repo);
+    let snap = as_base.export_layer(0).unwrap();
+    let count = snap.file_count();
+    let Some(probe) = snap.relative_paths().nth(count / 2) else {
+        return;
+    };
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("layer.fff");
     let bytes = snap.save(&file).unwrap();
     eprintln!(
-        "layer file: {FILES} files, {} dirs, {bytes} bytes ({:.1} B/file), arena {} bytes",
+        "layer file: {count} files, {} dirs, {bytes} bytes ({:.1} B/file), arena {} bytes",
         snap.dir_count(),
-        bytes as f64 / FILES as f64,
+        bytes as f64 / count as f64,
         snap.arena_bytes()
     );
 
     let mut group = c.benchmark_group("layer_persist");
-    group.throughput(Throughput::Elements(FILES as u64));
+    group.throughput(Throughput::Elements(count as u64));
     group.sample_size(20);
-    group.bench_function("save_100k", |b| b.iter(|| snap.save(&file).unwrap()));
-    group.bench_function("load_100k", |b| {
+    group.bench_function("save", |b| b.iter(|| snap.save(&file).unwrap()));
+    group.bench_function("load", |b| {
         b.iter(|| black_box(LayerSnapshot::load(&file).unwrap()))
     });
 
     if cfg!(target_endian = "little") {
-        group.bench_function("map_100k", |b| {
+        group.bench_function("map", |b| {
             // SAFETY: this benchmark owns the snapshot and only replaces it between iterations.
             b.iter(|| black_box(unsafe { LayerSnapshot::map(&file) }.unwrap()))
         });
     }
 
-    let mut picker = empty_picker(dir.path());
+    let target = tempfile::tempdir().unwrap();
+    let mut picker = scanned_picker(target.path());
     let layer = picker
         .import_layer(LayerSnapshot::load(&file).unwrap())
         .unwrap();
-    group.bench_function("export_layer_100k", |b| {
+    group.bench_function("export_layer", |b| {
         b.iter(|| black_box(picker.export_layer(layer).unwrap()))
     });
-    group.bench_function("load_import_base_100k", |b| {
+    group.bench_function("load_import_base", |b| {
         b.iter_batched(
             || {
                 (
-                    empty_picker(dir.path()),
+                    scanned_picker(target.path()),
                     LayerSnapshot::load(&file).unwrap(),
                 )
             },
@@ -218,21 +95,7 @@ fn bench_persist(c: &mut Criterion) {
         )
     });
     group.finish();
-}
-
-fn bench_search(c: &mut Criterion) {
-    let paths = synthetic_paths(FILES);
-    let dir = tempfile::tempdir().unwrap();
-
-    let mut as_base = empty_picker(dir.path());
-    as_base.import_base(snapshot(&paths, "base"), None).unwrap();
-
-    let mut as_layer = empty_picker(dir.path());
-    as_layer.import_layer(snapshot(&paths, "layer")).unwrap();
-
-    let mut as_open = empty_picker(dir.path());
-    as_open.add_entries(entries(&paths)).unwrap();
-
+    let as_layer = picker;
     let mut group = c.benchmark_group("layer_search");
     group.sample_size(30);
     for query in ["handler", "pkg7 service", "idx99"] {
@@ -242,21 +105,16 @@ fn bench_search(c: &mut Criterion) {
         group.bench_function(format!("sealed_layer/{query}"), |b| {
             b.iter(|| black_box(search(&as_layer, query)))
         });
-        group.bench_function(format!("open_layer/{query}"), |b| {
-            b.iter(|| black_box(search(&as_open, query)))
-        });
     }
 
     // Path lookup: watcher hits resolve a relative path to an index slot.
-    let probe = dir.path().join(&paths[FILES / 2]);
+    let base_probe = repo.join(&probe);
+    let probe = target.path().join(&probe);
     group.bench_function("lookup_path/base", |b| {
-        b.iter(|| black_box(as_base.get_file_by_path(&probe).is_some()))
+        b.iter(|| black_box(as_base.get_file_by_path(&base_probe).is_some()))
     });
     group.bench_function("lookup_path/sealed_layer", |b| {
         b.iter(|| black_box(as_layer.get_file_by_path(&probe).is_some()))
-    });
-    group.bench_function("lookup_path/open_layer", |b| {
-        b.iter(|| black_box(as_open.get_file_by_path(&probe).is_some()))
     });
     group.finish();
 }
@@ -329,11 +187,5 @@ fn bench_real_repo(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(
-    benches,
-    bench_build,
-    bench_persist,
-    bench_search,
-    bench_real_repo
-);
+criterion_group!(benches, bench_snapshot, bench_real_repo);
 criterion_main!(benches);

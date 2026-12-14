@@ -35,7 +35,7 @@ use crate::frecency::{FrecencyReader, FrecencyTracker};
 use crate::git::Status;
 use crate::git_recency::GitRecencyConfig;
 use crate::grep::{GrepResult, GrepSearchOptions, grep_search, multi_grep_search};
-use crate::index::layers::{LayerArenas, LayerId, LayerStack, SESSION_LAYER};
+use crate::index::layers::{LayerArenas, LayerStack, SESSION_LAYER};
 use crate::index::{BigramFilter, BigramOverlay};
 use crate::query_tracker::QueryTracker;
 use crate::scan::{ScanConfig, ScanJob, ScanSignals};
@@ -97,12 +97,8 @@ pub struct FuzzySearchOptions<'a> {
     pub pagination: PaginationArgs,
 }
 
-type DetachedPaths<T> = [std::sync::OnceLock<ahash::AHashSet<T>>; crate::MAX_INDEX_LAYERS];
-
 #[derive(Debug, Clone)]
 pub(crate) struct FileSync {
-    detached_files: DetachedPaths<crate::simd_path::ChunkedString>,
-    detached_dirs: DetachedPaths<(crate::simd_path::ChunkedString, u16)>,
     pub(crate) git: Option<ScmWorkspace>,
     // Base path re-rooted into the main checkout when indexing a linked git worktree,
     // frecency and query history are keyed by it so all worktrees share one history
@@ -117,8 +113,6 @@ pub(crate) struct FileSync {
     base_count: usize,
     /// Number of active present files that exists in the file system
     pub(crate) live_count: usize,
-    // Files appended by watcher events since the last scan. Imported layers have their own reserve.
-    watcher_additions: usize,
     /// Sorted directory table. `StableVec` so post-scan snapshots can keep
     /// the allocation alive across a picker drop without copying, and so
     /// concurrent readers observe a consistent view via the same shared
@@ -128,9 +122,6 @@ pub(crate) struct FileSync {
     /// scan-built region, `dirs[base_dirs_count..]` holds watcher-appended dirs.
     dirs: StableVec<DirItem>,
     base_dirs_count: usize,
-    // Base directory IDs are slots. Overlay IDs map to slots that may move.
-    overlay_dir_slots: Vec<u32>,
-    overlay_dir_ids: Vec<u32>,
     shadowed_base_files: Vec<usize>,
     /// Number of dirs with at least one live file (mirrors `live_count`).
     live_dirs_count: usize,
@@ -153,12 +144,7 @@ impl FileSync {
             indexable_count: 0,
             base_count: 0,
             live_count: 0,
-            watcher_additions: 0,
-            overlay_dir_slots: Vec::new(),
-            overlay_dir_ids: Vec::new(),
             shadowed_base_files: Vec::new(),
-            detached_files: Default::default(),
-            detached_dirs: Default::default(),
             dirs: StableVec::from_vec_with_reserve(Vec::new(), MAX_OVERFLOW_FILES),
             base_dirs_count: 0,
             live_dirs_count: 0,
@@ -291,11 +277,12 @@ impl FileSync {
         }
 
         let key = (dir_rel.as_bytes(), filename.as_bytes());
-        for (start, end, layer_arena, sorted, index) in self.layers.lookup_ranges(files_end) {
-            if start >= files_end {
-                break;
+        // A session edit shadows its original snapshot row.
+        for (start, end, id, layer_arena) in self.layers.file_ranges(files_end).into_iter().rev() {
+            if start == end {
+                continue;
             }
-            let found = if sorted {
+            let found = if id != SESSION_LAYER {
                 let mut dir_buf = [0; PATH_BUF_SIZE];
                 self.files[start..end]
                     .binary_search_by(|f| {
@@ -305,9 +292,11 @@ impl FileSync {
                     .ok()
                     .map(|pos| start + pos)
             } else {
-                index.lookup(start, end, relative_path, &mut |slot, buf| {
-                    self.files[slot].path.read_to_buf(layer_arena, buf).len()
-                })
+                self.layers
+                    .session_index()
+                    .lookup(start, end, relative_path, &mut |slot, buf| {
+                        self.files[slot].path.read_to_buf(layer_arena, buf).len()
+                    })
             };
 
             if found.is_some() {
@@ -440,7 +429,7 @@ impl FileSync {
 
     /// Restores a dir to the live state (file appeared under it again).
     fn revive_dir(&mut self, dir_id: u32) {
-        let slot = self.dir_slot(dir_id);
+        let slot = dir_id as usize;
         if let Some(dir) = self.dirs.get_mut(slot)
             && dir.set_deleted(false)
         {
@@ -476,18 +465,12 @@ impl FileSync {
     /// Finds or appends the DirItem for `dir_rel` in the session layer, returning its index.
     /// `None` when the dir table's overflow capacity is exhausted.
     fn find_or_add_dir(&mut self, dir_rel: &str) -> Option<u32> {
-        self.find_or_add_dir_in(SESSION_LAYER, dir_rel)
-    }
-
-    // A dir added to a layer below the session layer lands at the end of the
-    // table until `settle_appended` moves it into the layer's range.
-    fn find_or_add_dir_in(&mut self, layer: LayerId, dir_rel: &str) -> Option<u32> {
         if let Some(idx) = self.find_dir_index(dir_rel) {
-            return Some(self.dir_id(idx));
+            return Some(idx as u32);
         }
 
         self.ensure_capacity(0, 1);
-        let chunked = self.layers.builder(layer)?.add_dir_immediate(dir_rel);
+        let chunked = self.layers.session_mut().add_dir_immediate(dir_rel);
 
         let last_seg = if dir_rel.is_empty() {
             0
@@ -499,37 +482,14 @@ impl FileSync {
                 .unwrap_or(0) as u16
         };
 
-        self.push_overlay_dir(DirItem::new_in_layer(chunked, last_seg, layer))
-    }
-
-    fn dir_slot(&self, id: u32) -> usize {
-        let index = id as usize;
-        if index < self.base_dirs_count {
-            index
-        } else {
-            self.overlay_dir_slots
-                .get(index - self.base_dirs_count)
-                .copied()
-                .map_or(usize::MAX, |slot| slot as usize)
-        }
-    }
-
-    fn dir_id(&self, slot: usize) -> u32 {
-        if slot < self.base_dirs_count {
-            slot as u32
-        } else {
-            self.overlay_dir_ids[slot - self.base_dirs_count]
-        }
+        self.push_overlay_dir(DirItem::new_in_layer(chunked, last_seg, SESSION_LAYER))
     }
 
     fn push_overlay_dir(&mut self, dir: DirItem) -> Option<u32> {
         let slot = self.dirs.len() as u32;
-        self.detached_dirs[dir.layer_id() as usize].take();
         if !self.dirs.push(dir) {
             return None;
         }
-        self.overlay_dir_slots.push(slot);
-        self.overlay_dir_ids.push(slot);
         self.live_dirs_count += 1;
         Some(slot)
     }
@@ -796,37 +756,31 @@ impl std::fmt::Debug for FilePicker {
 impl FFFStringStorage for &FilePicker {
     #[inline]
     fn arena_for(&self, file: &FileItem) -> crate::simd_path::ArenaPtr {
-        let files = self.get_files();
-        if !files.as_ptr_range().contains(&std::ptr::from_ref(file)) {
-            assert!(
-                self.sync_data.detached_files[file.layer_id() as usize]
-                    .get_or_init(|| self
-                        .files_in_layer(file.layer_id())
-                        .iter()
-                        .map(|f| f.path.clone())
-                        .collect())
-                    .contains(&file.path),
-                "file path no longer belongs to this index"
-            );
-        }
+        assert!(
+            self.get_files()
+                .as_ptr_range()
+                .contains(&std::ptr::from_ref(file))
+                || self
+                    .files_in_layer(file.layer_id())
+                    .iter()
+                    .any(|f| f.path == file.path),
+            "file path no longer belongs to this index"
+        );
         self.sync_data.arena_for_file(file)
     }
 
     #[inline]
     fn arena_for_dir(&self, dir: &DirItem) -> crate::simd_path::ArenaPtr {
-        let dirs = &self.sync_data.dirs;
-        if !dirs.as_ptr_range().contains(&std::ptr::from_ref(dir)) {
-            assert!(
-                self.sync_data.detached_dirs[dir.layer_id() as usize]
-                    .get_or_init(|| self
-                        .dirs_in_layer(dir.layer_id())
-                        .iter()
-                        .map(|d| (d.path.clone(), d.last_segment_offset()))
-                        .collect())
-                    .contains(&(dir.path.clone(), dir.last_segment_offset())),
-                "directory path no longer belongs to this index"
-            );
-        }
+        assert!(
+            self.sync_data
+                .dirs
+                .as_ptr_range()
+                .contains(&std::ptr::from_ref(dir))
+                || self.dirs_in_layer(dir.layer_id()).iter().any(|d| {
+                    d.path == dir.path && d.last_segment_offset() == dir.last_segment_offset()
+                }),
+            "directory path no longer belongs to this index"
+        );
         self.arena_for_layer(dir.layer_id())
     }
 
@@ -925,7 +879,6 @@ impl FilePicker {
     }
 
     pub fn get_file_mut(&mut self, index: usize) -> Option<(ArenaPtr, &mut FileItem)> {
-        self.sync_data.detached_files = Default::default();
         self.sync_data.get_file_mut(index)
     }
 
@@ -986,7 +939,7 @@ impl FilePicker {
     // Files the watcher appended since the last scan; imported entries grow
     // the tables themselves and never count against the watcher cap.
     pub(crate) fn watcher_additions(&self) -> usize {
-        self.sync_data.watcher_additions
+        self.files_in_layer(SESSION_LAYER).len()
     }
 
     /// Get the directory table (sorted by path).
@@ -1873,7 +1826,7 @@ impl FilePicker {
             }
             let score = file.access_frecency_score as i32;
             let dir_id = file.parent_dir_index;
-            if let Some(dir) = self.sync_data.dirs.get(self.sync_data.dir_slot(dir_id)) {
+            if let Some(dir) = self.sync_data.dirs.get(dir_id as usize) {
                 dir.update_frecency_if_larger(score);
             }
         }
@@ -1930,7 +1883,7 @@ impl FilePicker {
             // Update parent dir frecency inline (atomic, &self access).
             let score = file.access_frecency_score as i32;
             let dir_id = file.parent_dir_index;
-            if let Some(dir) = self.sync_data.dirs.get(self.sync_data.dir_slot(dir_id)) {
+            if let Some(dir) = self.sync_data.dirs.get(dir_id as usize) {
                 dir.update_frecency_if_larger(score);
             }
         }
@@ -1962,40 +1915,37 @@ impl FilePicker {
         self.record_restore_upsert(path);
 
         if let Some(idx) = self.sync_data.find_file_index(path, &self.base_path) {
-            let slot = if idx < self.sync_data.base_count {
-                FileSlot::Base(idx)
-            } else {
-                FileSlot::Overflow(idx)
-            };
-
-            return self.handle_file_modify(path, slot);
+            return self.handle_file_modify(path, idx);
         }
 
         self.add_new_file_inner(path)
     }
 
     #[tracing::instrument(skip_all, fields(path = ?path), level = Level::DEBUG)]
-    fn handle_file_modify(&mut self, path: &Path, slot: FileSlot) -> Option<&FileItem> {
-        let overlay = self.sync_data.bigram_overlay.as_ref().map(Arc::clone);
-        let pos = slot.index();
-
-        // this is the only way to actually know if the file is on disk, we CAN NOT
-        // rely on the watcher to proive the latest state of the file, do the actual check
-        let metadata = match std::fs::metadata(path) {
-            Ok(m) => {
-                self.untombstone_file(pos);
-
-                m
-            }
-            Err(_) => {
-                self.tombstone_file(pos);
-                return None;
-            }
+    fn handle_file_modify(&mut self, path: &Path, mut pos: usize) -> Option<&FileItem> {
+        let Ok(metadata) = std::fs::metadata(path) else {
+            self.tombstone_file(pos);
+            return None;
         };
 
-        let indexable = pos < self.sync_data.indexable_count;
-        let (_arena, file) = self.sync_data.get_file_mut(pos)?;
+        let original = &self.sync_data.files[pos];
+        if original.layer_id() != SESSION_LAYER
+            && (original.is_overflow() || original.size_needs_stat())
+        {
+            let copy = original.clone();
+            let relative = original.relative_path(&*self);
+            copy.set_deleted(false);
+            self.reserve_session_slot()?;
+            self.append_session_file(copy, &relative)?;
+            self.tombstone_file(pos);
+            pos = self.sync_data.files.len() - 1;
+        } else {
+            self.untombstone_file(pos);
+        }
 
+        let base = pos < self.sync_data.base_count;
+        let overlay = self.sync_data.bigram_overlay.as_ref().map(Arc::clone);
+        let (_arena, file) = self.sync_data.get_file_mut(pos)?;
         let size = metadata.len();
         let modified_time = metadata
             .modified()
@@ -2006,10 +1956,6 @@ impl FilePicker {
         file.update_metadata(&self.cache_budget, modified_time, Some(size));
 
         if file.size_needs_stat() {
-            // Keep restored paths on the checked opener even after a watcher update.
-            if indexable && let Some(overlay) = overlay {
-                overlay.write().invalidate_file(pos);
-            }
             if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
                 file.set_binary(is_known_binary_extension_basename(name));
             }
@@ -2024,9 +1970,7 @@ impl FilePicker {
         }
 
         // Indexable base-region files feed fresh content to the bigram overlay.
-        if matches!(slot, FileSlot::Base(_))
-            && let Some(ref overlay) = overlay
-        {
+        if base && let Some(ref overlay) = overlay {
             let in_indexable = {
                 let guard = overlay.read();
                 pos < guard.base_file_count()
@@ -2048,8 +1992,8 @@ impl FilePicker {
         self.add_new_file_inner(path)
     }
 
-    fn add_new_file_inner(&mut self, path: &Path) -> Option<&FileItem> {
-        if self.sync_data.watcher_additions >= MAX_OVERFLOW_FILES
+    fn reserve_session_slot(&mut self) -> Option<()> {
+        if self.watcher_additions() >= MAX_OVERFLOW_FILES
             || self.sync_data.files.len() == self.sync_data.files.capacity()
         {
             if !self.is_restoring_base() {
@@ -2060,6 +2004,11 @@ impl FilePicker {
             }
         }
 
+        Some(())
+    }
+
+    fn add_new_file_inner(&mut self, path: &Path) -> Option<&FileItem> {
+        self.reserve_session_slot()?;
         // On Windows `pathdiff::diff_paths` is byte-wise, so a short-name
         // input never shares a prefix with the canonicalized base_path and
         // the resulting relative path becomes absolute. Canonicalize first.
@@ -2103,20 +2052,18 @@ impl FilePicker {
         let chunked = self
             .sync_data
             .layers
-            .builder(SESSION_LAYER)?
+            .session_mut()
             .add_file_immediate(rel_path, file_item.path.filename_offset);
 
         file_item.set_path(chunked);
         file_item.set_layer(SESSION_LAYER);
         file_item.parent_dir_index = parent_dir;
 
-        self.sync_data.detached_files[SESSION_LAYER as usize].take();
         if !self.sync_data.files.push(file_item) {
             return None;
         }
 
         self.sync_data.live_count += 1;
-        self.sync_data.watcher_additions += 1;
         // Dir may have been tombstoned by an earlier removal; a new file
         // under it proves it exists again.
         self.sync_data.revive_dir(parent_dir);
@@ -2339,20 +2286,6 @@ impl Drop for FilePicker {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-enum FileSlot {
-    Base(usize),
-    Overflow(usize),
-}
-
-impl FileSlot {
-    fn index(self) -> usize {
-        match self {
-            FileSlot::Base(i) | FileSlot::Overflow(i) => i,
-        }
-    }
-}
-
 /// Snapshot of FilePicker state for off-lock post-scan work.
 ///
 /// Each data field is an Arc-shared clone of the picker's backing
@@ -2549,12 +2482,7 @@ impl FileSync {
             indexable_count,
             base_count,
             live_count: base_count,
-            watcher_additions: 0,
-            overlay_dir_slots: Vec::new(),
-            overlay_dir_ids: Vec::new(),
             shadowed_base_files: Vec::new(),
-            detached_files: Default::default(),
-            detached_dirs: Default::default(),
             dirs: StableVec::from_vec_with_reserve(dirs, MAX_OVERFLOW_FILES),
             base_dirs_count,
             live_dirs_count: base_dirs_count,

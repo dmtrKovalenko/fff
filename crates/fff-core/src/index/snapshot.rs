@@ -1,18 +1,12 @@
-use std::borrow::Cow;
 use std::io::{self, Write};
 use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
-use rayon::prelude::*;
-
 use crate::constants::PATH_BUF_SIZE;
 use crate::error::Error;
 use crate::file_picker::is_indexable;
-use crate::parallelism::BACKGROUND_THREAD_POOL;
-use crate::simd_path::{
-    ChunkedPathStore, ChunkedPathStoreBuilder, ChunkedString, SIMD_CHUNK_BYTES, SimdChunk,
-};
+use crate::simd_path::{ChunkedPathStore, ChunkedString, SIMD_CHUNK_BYTES, SimdChunk};
 use crate::types::{DirItem, FileItem};
 
 const MAGIC: &[u8; 8] = b"FFFLAYER";
@@ -31,176 +25,6 @@ pub enum SnapshotLayout {
     /// Every file sorted by `(dir, name)`; overlay lookups binary search it.
     Sorted = 1,
     Unsorted = 2,
-}
-
-/// One file handed to [`LayerBuilder`] or `FilePicker::add_entries`. Paths are
-/// relative to the picker base and use `/` separators.
-#[derive(Clone, Debug)]
-pub struct IndexEntry<'a> {
-    pub relative_path: &'a str,
-    /// Size in bytes. A zero size is resolved from the file during grep.
-    pub size: u64,
-    /// Unix seconds. `0` when unknown.
-    pub modified: u64,
-    /// `None` classifies by extension.
-    pub binary: Option<bool>,
-}
-
-impl<'a> IndexEntry<'a> {
-    pub fn new(relative_path: &'a str) -> Self {
-        Self {
-            relative_path,
-            size: 0,
-            modified: 0,
-            binary: None,
-        }
-    }
-
-    pub fn with_metadata(mut self, size: u64, modified: u64) -> Self {
-        self.size = size;
-        self.modified = modified;
-        self
-    }
-
-    pub fn with_binary(mut self, binary: bool) -> Self {
-        self.binary = Some(binary);
-        self
-    }
-
-    pub(crate) fn is_binary(&self) -> bool {
-        self.binary.unwrap_or_else(|| {
-            let name = &self.relative_path[filename_offset(self.relative_path)..];
-            crate::file_picker::is_known_binary_extension_basename(name)
-        })
-    }
-}
-
-struct PendingEntry {
-    path: String,
-    filename_offset: u16,
-    size: u64,
-    modified: u64,
-    binary: bool,
-}
-
-/// Accumulates files off-lock, then freezes them into a [`LayerSnapshot`] whose
-/// paths live in one deduplicated arena. Nothing touches the filesystem.
-pub struct LayerBuilder {
-    label: Option<Box<str>>,
-    entries: Vec<PendingEntry>,
-}
-
-impl LayerBuilder {
-    pub fn new(label: Option<&str>) -> Self {
-        Self {
-            label: label.map(Box::from),
-            entries: Vec::new(),
-        }
-    }
-
-    pub fn with_capacity(label: Option<&str>, files: usize) -> Self {
-        Self {
-            label: label.map(Box::from),
-            entries: Vec::with_capacity(files),
-        }
-    }
-
-    /// Returns `false` for paths that cannot be stored as portable, root-relative file names.
-    pub fn push(&mut self, entry: &IndexEntry<'_>) -> bool {
-        let Some(path) = normalize_relative_path(entry.relative_path) else {
-            return false;
-        };
-
-        self.entries.push(PendingEntry {
-            filename_offset: filename_offset(&path) as u16,
-            binary: entry.is_binary(),
-            size: entry.size,
-            modified: entry.modified,
-            path: path.into_owned(),
-        });
-        true
-    }
-
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    /// Sorts by `(dir, name)`, keeps the first entry for each path, derives every ancestor
-    /// dir and packs paths into a fresh arena.
-    pub fn finish(self) -> LayerSnapshot {
-        let mut entries = self.entries;
-        BACKGROUND_THREAD_POOL.install(|| {
-            entries.par_sort_by(|a, b| {
-                dir_name_key(&a.path, a.filename_offset)
-                    .cmp(&dir_name_key(&b.path, b.filename_offset))
-            });
-        });
-        entries.dedup_by(|a, b| a.path == b.path);
-
-        let mut dir_paths: Vec<&str> = Vec::with_capacity(entries.len() / 8 + 1);
-        let mut prev_dir = "\0";
-        for entry in &entries {
-            let dir = &entry.path[..entry.filename_offset as usize];
-            if dir == prev_dir {
-                continue;
-            }
-            prev_dir = dir;
-            // Entries are dir-sorted so the ancestors of `dir` either were
-            // pushed already or are pushed now, ahead of the sort below.
-            let mut end = dir.len();
-            while end > 0 {
-                dir_paths.push(&dir[..end]);
-                end = dir[..end - 1].rfind('/').map(|i| i + 1).unwrap_or(0);
-            }
-            dir_paths.push("");
-        }
-        dir_paths.sort_unstable();
-        dir_paths.dedup();
-
-        let mut store = ChunkedPathStoreBuilder::new(entries.len() + dir_paths.len());
-        let dirs: Vec<DirItem> = dir_paths
-            .iter()
-            .map(|dir| DirItem::new(store.add_dir_immediate(dir), last_segment_offset(dir)))
-            .collect();
-
-        let mut files = Vec::with_capacity(entries.len());
-        let mut prev_dir = "\0";
-        let mut dir_idx = 0u32;
-        for entry in &entries {
-            let dir = &entry.path[..entry.filename_offset as usize];
-            if dir != prev_dir {
-                dir_idx = dir_paths
-                    .binary_search(&dir)
-                    .expect("ancestor dirs cover every file") as u32;
-                prev_dir = dir;
-            }
-
-            let mut file = FileItem::new_raw(
-                entry.filename_offset,
-                entry.size,
-                entry.modified,
-                None,
-                entry.binary,
-            );
-            file.set_size_needs_stat(entry.size == 0);
-            file.mark_definition_language(&entry.path);
-            file.set_path(store.add_file_immediate(&entry.path, entry.filename_offset));
-            file.parent_dir_index = dir_idx;
-            files.push(file);
-        }
-
-        LayerSnapshot {
-            label: self.label,
-            store: Arc::new(store.finish()),
-            files,
-            dirs,
-            layout: SnapshotLayout::Sorted,
-        }
-    }
 }
 
 /// Self-contained, immutable copy of one index layer: files, dirs and the arena
@@ -785,7 +609,7 @@ fn check_duplicate_paths(
     Ok(())
 }
 
-// The scan, `push` and the decoder share these rules. `\` and drive prefixes
+// The scan and the decoder share these rules. `\` and drive prefixes
 // only split paths on Windows, so elsewhere they are plain name bytes.
 fn is_file_name(name: &str) -> bool {
     let bytes = name.as_bytes();
@@ -806,25 +630,6 @@ fn is_relative_file_path(path: &str) -> bool {
     !has_drive_prefix(path) && path.split('/').all(is_file_name)
 }
 
-pub(crate) fn normalize_relative_path(raw: &str) -> Option<Cow<'_, str>> {
-    let raw = raw.trim_start_matches("./");
-    let path = crate::path_utils::to_canonical_slashes(raw);
-    let relative = path.trim_start_matches("./");
-    if relative.len() >= PATH_BUF_SIZE || !is_relative_file_path(relative) {
-        return None;
-    }
-    if path.len() == relative.len() {
-        Some(path)
-    } else {
-        Some(Cow::Owned(relative.to_owned()))
-    }
-}
-
-#[inline]
-pub(crate) fn filename_offset(path: &str) -> usize {
-    path.rfind('/').map(|i| i + 1).unwrap_or(0)
-}
-
 pub(crate) fn last_segment_offset(dir: &str) -> u16 {
     let trimmed = dir.trim_end_matches('/');
     trimmed.rfind('/').map(|i| i + 1).unwrap_or(0) as u16
@@ -838,96 +643,26 @@ pub(crate) fn dir_name_key(path: &str, filename_offset: u16) -> (&[u8], &[u8]) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn snapshot(paths: &[&str]) -> LayerSnapshot {
-        let mut builder = LayerBuilder::new(Some("test"));
-        for (i, p) in paths.iter().enumerate() {
-            assert!(
-                builder.push(
-                    &IndexEntry::new(p).with_metadata(i as u64 * 10, 1_700_000_000 + i as u64)
-                )
-            );
+    pub(crate) fn snapshot(paths: &[&str]) -> LayerSnapshot {
+        let tmp = tempfile::tempdir().unwrap();
+        for path in paths {
+            let file = tmp.path().join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "text").unwrap();
         }
-        builder.finish()
-    }
-
-    #[test]
-    fn builder_sorts_dedups_and_derives_ancestor_dirs() {
-        let snap = snapshot(&[
-            "src/b/y.rs",
-            "src/a.rs",
-            "root.txt",
-            "src/b/y.rs",
-            "src/b/c/z.rs",
-        ]);
-        let paths: Vec<String> = snap.relative_paths().collect();
-        assert_eq!(
-            paths,
-            ["root.txt", "src/a.rs", "src/b/y.rs", "src/b/c/z.rs"]
-        );
-
-        let dirs: Vec<String> = snap.dir_paths().collect();
-        assert_eq!(dirs, ["", "src/", "src/b/", "src/b/c/"]);
-        assert_eq!(snap.files[2].size, 0, "first duplicate supplies metadata");
-
-        let arena = snap.store.as_arena_ptr();
-        for file in &snap.files {
-            let dir = snap.dirs[file.parent_dir_index as usize].relative_path(arena);
-            assert_eq!(file.dir_str(arena), dir);
-        }
-    }
-
-    #[test]
-    fn builder_rejects_absolute_and_empty_paths() {
-        let mut builder = LayerBuilder::new(None);
-        for invalid in [
-            "",
-            "/etc/passwd",
-            "dir/",
-            "..",
-            "../file",
-            "dir/../file",
-            "dir/./file",
-            "dir//file",
-            "file\0name",
-        ] {
-            assert!(!builder.push(&IndexEntry::new(invalid)), "{invalid:?}");
-        }
-        // Separators only on Windows; legal file names elsewhere.
-        for windows_only in [
-            "C:/file",
-            "d:file",
-            r"..\file",
-            r"\file",
-            r"\\host\share\file",
-        ] {
-            assert_eq!(
-                builder.push(&IndexEntry::new(windows_only)),
-                !cfg!(windows),
-                "{windows_only:?}"
-            );
-        }
-        assert!(builder.push(&IndexEntry::new("./ok.rs")));
-        assert_eq!(builder.len(), if cfg!(windows) { 1 } else { 6 });
-    }
-
-    #[test]
-    fn every_name_the_builder_accepts_decodes_on_the_same_platform() {
-        let mut builder = LayerBuilder::new(None);
-        for path in [r"a\b.rs", "c:x.rs", "d:/e.rs", "ok.rs"] {
-            builder.push(&IndexEntry::new(path));
-        }
-        let snap = builder.finish();
-        // Windows reads `a\b.rs` as `a/b.rs` and rejects the drive prefixes.
-        assert_eq!(snap.file_count(), if cfg!(windows) { 2 } else { 4 });
-        let mut bytes = Vec::new();
-        snap.write_to(&mut bytes).unwrap();
-        assert_eq!(
-            LayerSnapshot::from_bytes(&bytes).unwrap().file_count(),
-            snap.file_count()
-        );
+        let mut picker = crate::file_picker::FilePicker::new(crate::FilePickerOptions {
+            base_path: tmp.path().to_string_lossy().into_owned(),
+            watch: false,
+            ..Default::default()
+        })
+        .unwrap();
+        picker.collect_files().unwrap();
+        let mut snap = picker.export_layer(0).unwrap();
+        snap.label = Some("test".into());
+        snap
     }
 
     #[test]
@@ -939,7 +674,7 @@ mod tests {
 
         let back = LayerSnapshot::from_bytes(&bytes).unwrap();
         assert_eq!(back.label(), Some("test"));
-        assert_eq!(back.layout(), SnapshotLayout::Sorted);
+        assert_eq!(back.layout(), snap.layout());
         assert_eq!(
             back.relative_paths().collect::<Vec<_>>(),
             snap.relative_paths().collect::<Vec<_>>()
@@ -1073,7 +808,8 @@ mod tests {
     #[test]
     fn layout_claims_are_checked_and_duplicate_file_records_are_rejected() {
         // A changed size can move the first file out of the indexable partition.
-        let snap = snapshot(&["a", "b", "c"]);
+        let mut snap = snapshot(&["a", "b", "c"]);
+        snap.files[0].size = 0;
         let mut bytes = Vec::new();
         snap.write_to(&mut bytes).unwrap();
         bytes[12] = SnapshotLayout::BasePartitioned as u8;
@@ -1113,7 +849,8 @@ mod tests {
 
     #[test]
     fn label_length_must_fit_the_header() {
-        let snap = LayerBuilder::new(Some(&"a".repeat(u16::MAX as usize + 1))).finish();
+        let mut snap = snapshot(&[]);
+        snap.label = Some("a".repeat(u16::MAX as usize + 1).into());
         let mut bytes = Vec::new();
         assert!(snap.write_to(&mut bytes).is_err());
         assert!(bytes.is_empty());
@@ -1145,7 +882,8 @@ mod tests {
         let path = dir.path().join("layer.fff");
         snapshot(&["old"]).save(&path).unwrap();
         let mut reader = std::fs::File::open(&path).unwrap();
-        let invalid = LayerBuilder::new(Some(&"a".repeat(u16::MAX as usize + 1))).finish();
+        let mut invalid = snapshot(&[]);
+        invalid.label = Some("a".repeat(u16::MAX as usize + 1).into());
         assert!(invalid.save(&path).is_err());
         assert_eq!(
             LayerSnapshot::load(&path)
