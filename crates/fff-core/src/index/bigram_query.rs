@@ -85,9 +85,7 @@ impl BigramQuery {
     }
 
     pub(crate) fn evaluate(&self, index: &BigramFilter) -> Option<Vec<u64>> {
-        let mut candidates = self.evaluate_cow(index)?.into_owned();
-        index.include_incomplete(&mut candidates);
-        Some(candidates)
+        self.evaluate_cow(index).map(Cow::into_owned)
     }
 
     fn evaluate_cow<'a>(&self, index: &'a BigramFilter) -> Option<Cow<'a, [u64]>> {
@@ -246,36 +244,18 @@ fn combine(
     }
 }
 
-pub(super) fn regex_filter_hir(pattern: &str, case_insensitive: bool) -> Option<Hir> {
-    // Unicode folding can change byte length. Extended mode can hide flag syntax.
-    if pattern.split("(?").skip(1).any(|group| {
-        group
-            .bytes()
-            .take_while(u8::is_ascii_alphabetic)
-            .any(|b| matches!(b, b'u' | b'x'))
-    }) {
-        return None;
-    }
-
-    // The indexes fold ASCII literals, but class algebra must fold before set operations.
-    let fold_classes = case_insensitive
-        && pattern.contains('[')
-        && (pattern.contains("&&")
-            || pattern.contains("--")
-            || pattern.contains("~~")
-            || pattern.matches("[^").nth(1).is_some());
-    regex_syntax::ParserBuilder::new()
+pub(crate) fn regex_to_bigram_query(pattern: &str) -> BigramQuery {
+    let mut parser = regex_syntax::ParserBuilder::new()
         .unicode(false)
         .utf8(false)
-        .multi_line(true)
-        .case_insensitive(fold_classes)
-        .build()
-        .parse(pattern)
-        .ok()
-}
+        .build();
 
-pub(super) fn hir_to_bigram_query(hir: &Hir) -> BigramQuery {
-    decompose(hir).query
+    let hir = match parser.parse(pattern) {
+        Ok(h) => h,
+        Err(_) => return BigramQuery::Any,
+    };
+
+    decompose(&hir).query
 }
 
 fn decompose(hir: &Hir) -> HirInfo {
@@ -673,23 +653,6 @@ fn simplify_or(children: Vec<BigramQuery>) -> BigramQuery {
 mod tests {
     use super::*;
     use crate::index::bigram_filter::BigramIndexBuilder;
-
-    fn regex_to_bigram_query(pattern: &str) -> BigramQuery {
-        regex_filter_hir(pattern, false)
-            .as_ref()
-            .map_or(BigramQuery::Any, hir_to_bigram_query)
-    }
-
-    #[test]
-    fn insensitive_intersection_keeps_both_spellings() {
-        let idx = build_test_index(&[b"acde", b"bcde", b"other"]);
-        let hir = regex_filter_hir(r"[ab&&a\x42]cde", true).unwrap();
-        let candidates = hir_to_bigram_query(&hir).evaluate(&idx).unwrap();
-        assert!(BigramFilter::is_candidate(&candidates, 0));
-        assert!(BigramFilter::is_candidate(&candidates, 1));
-        assert!(!BigramFilter::is_candidate(&candidates, 2));
-        assert!(regex_filter_hir("(?iu:skate)", false).is_none());
-    }
 
     /// Build a tiny index from the given file contents for testing.
     fn build_test_index(files: &[&[u8]]) -> BigramFilter {
