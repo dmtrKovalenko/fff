@@ -687,7 +687,7 @@ Customise the panel via `hl`:
 
 ### File filtering
 
-FFF honours `.gitignore`. For picker-only ignores that do not touch git, add a sibling `.ignore` file:
+FFF honours `.gitignore`. For picker-only ignores that do not touch Git, add a sibling `.ignore` file:
 
 ```gitignore
 *.md

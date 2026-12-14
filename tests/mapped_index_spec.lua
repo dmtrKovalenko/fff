@@ -1,3 +1,4 @@
+local assert = require('luassert')
 local fff = require('fff')
 
 describe('mapped directory index', function()
@@ -9,9 +10,11 @@ describe('mapped directory index', function()
     index = tmp .. '/project.fff'
     vim.fn.mkdir(root, 'p')
     vim.fn.writefile({ 'original' }, root .. '/mapped_marker.rs')
-    vim.g.fff =
-      { base_path = root, frecency = { db_path = tmp .. '/frecency' }, history = { db_path = tmp .. '/history' } }
-    require('fff.conf').get().base_path = root
+    local config = require('fff.conf').get()
+    config.base_path = root
+    config.mapped_index = nil
+    config.frecency.db_path = tmp .. '/frecency'
+    config.history.db_path = tmp .. '/history'
   end)
 
   after_each(function()
@@ -25,6 +28,7 @@ describe('mapped directory index', function()
     vim.fn.writefile({ 'obsolete' }, index)
     local notify = vim.notify
     local reported = false
+    ---@diagnostic disable-next-line: duplicate-set-field
     vim.notify = function(message, level)
       if level == vim.log.levels.ERROR and message:find('Failed to open saved index', 1, true) then reported = true end
     end
