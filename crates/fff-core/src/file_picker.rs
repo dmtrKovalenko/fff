@@ -1970,7 +1970,7 @@ impl FilePicker {
         let restored = file.size_needs_stat();
         if restored {
             if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
-                file.set_binary(is_known_binary_extension_basename(name));
+                file.set_binary(restored_binary_hint(name));
             }
         } else if !file.is_binary() {
             let mut chunk = [0u8; crate::types::BINARY_CLASSIFICATION_CHUNK_SIZE];
@@ -2645,6 +2645,11 @@ pub(crate) fn is_binary_file(path: &Path) -> bool {
 pub(crate) fn is_ambiguous_binary_name(name: &str) -> bool {
     let name = name.as_bytes();
     name.len() > 4 && name[name.len() - 4..].eq_ignore_ascii_case(b".blp")
+}
+
+// Restored files defer ambiguous extensions to grep's checked content read.
+pub(crate) fn restored_binary_hint(name: &str) -> bool {
+    is_known_binary_extension_basename(name) && !is_ambiguous_binary_name(name)
 }
 
 pub(crate) fn starts_with_binary_content(path: &Path) -> bool {

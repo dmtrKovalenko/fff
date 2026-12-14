@@ -381,7 +381,7 @@ impl FileItem {
         self.set_size_needs_stat(true);
         if self.is_binary() {
             let name = self.path.filename_str(arena, scratch);
-            self.set_binary(crate::file_picker::is_known_binary_extension_basename(name));
+            self.set_binary(crate::file_picker::restored_binary_hint(name));
         }
         self.git_status = None;
         self.git_recency_score = 0;

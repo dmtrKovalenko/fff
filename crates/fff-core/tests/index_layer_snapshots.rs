@@ -641,7 +641,7 @@ fn restored_binary_hints_do_not_hide_current_text() {
     let out = TempDir::new().unwrap();
     let path = out.path().join("saved.fff");
     let source = TempDir::new().unwrap();
-    for name in ["changed.rs", "still.png", "actual.rs"] {
+    for name in ["changed.rs", "still.png", "actual.rs", "settings.blp"] {
         fs::write(source.path().join(name), b"binary\0").unwrap();
     }
     let source = picker(source.path());
@@ -664,6 +664,8 @@ fn restored_binary_hints_do_not_hide_current_text() {
     };
     for snap in restored_snapshots(&path) {
         for base in [false, true] {
+            let blueprint = root.path().join("settings.blp");
+            fs::write(&blueprint, "needle").unwrap();
             let mut p = unscanned(root.path());
             if base {
                 p.import_base(snap.clone(), None).unwrap();
@@ -677,12 +679,27 @@ fn restored_binary_hints_do_not_hide_current_text() {
                     .unwrap()
                     .is_binary()
             );
-            let result = p.grep(&query, &opts);
-            assert_eq!(result.matches.len(), 1);
+            let hits = |picker: &FilePicker| {
+                let result = picker.grep(&query, &opts);
+                let mut paths: Vec<_> = result
+                    .files
+                    .iter()
+                    .map(|f| f.relative_path(picker))
+                    .collect();
+                paths.sort_unstable();
+                paths
+            };
             assert_eq!(
-                result.files[result.matches[0].file_index].relative_path(&p),
-                "changed.rs"
+                hits(&p),
+                ["changed.rs", "settings.blp"],
+                "restored Blueprint"
             );
+            fs::write(&blueprint, b"BLP2\0needle").unwrap();
+            p.handle_create_or_modify(&blueprint).unwrap();
+            assert_eq!(hits(&p), ["changed.rs"], "binary texture");
+            fs::write(&blueprint, "edited needle").unwrap();
+            p.handle_create_or_modify(&blueprint).unwrap();
+            assert_eq!(hits(&p), ["changed.rs", "settings.blp"], "edited Blueprint");
         }
     }
 }
