@@ -7,7 +7,7 @@ use crate::index::{
     regex_candidates,
 };
 use crate::simd_string_utils::memmem;
-use crate::types::{ContentCacheBudget, FileItem, MmapSlot};
+use crate::types::{ContentCacheBudget, FileItem, SearchMaps};
 use fff_grep::{
     Searcher, SearcherBuilder, Sink, SinkMatch,
     matcher::{Match, Matcher, NoError},
@@ -635,7 +635,7 @@ where
                 // tested it out a few times, this is just fine for rayon worker in this specific
                 // case it doesn't reallocate this many times and it is actually faster than using
                 // scoped threads with a predefined local scratch buffers because of spawn cost
-                || (Vec::with_capacity(64 * 1024), MmapSlot::default(), false),
+                || (Vec::with_capacity(64 * 1024), SearchMaps::default(), false),
                 |(buf, mmap_slot, aborted), (local_idx, file)| {
                     // check the clock on every 8th file only; `aborted` latches for the
                     // rest of this worker's range. File 0 is never skipped so a page

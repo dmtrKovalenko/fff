@@ -35,7 +35,7 @@ use crate::frecency::{FrecencyReader, FrecencyTracker};
 use crate::git::Status;
 use crate::git_recency::GitRecencyConfig;
 use crate::grep::{GrepResult, GrepSearchOptions, grep_search, multi_grep_search};
-use crate::index::layers::{LayerArenas, LayerId, LayerStack, SESSION_LAYER};
+use crate::index::layers::{LayerArenas, LayerStack, SESSION_LAYER};
 use crate::index::{BigramFilter, BigramOverlay};
 use crate::query_tracker::QueryTracker;
 use crate::scan::{ScanConfig, ScanJob, ScanSignals};
@@ -97,12 +97,8 @@ pub struct FuzzySearchOptions<'a> {
     pub pagination: PaginationArgs,
 }
 
-type DetachedPaths<T> = [std::sync::OnceLock<ahash::AHashSet<T>>; crate::MAX_INDEX_LAYERS];
-
 #[derive(Debug, Clone)]
 pub(crate) struct FileSync {
-    detached_files: DetachedPaths<crate::simd_path::ChunkedString>,
-    detached_dirs: DetachedPaths<(crate::simd_path::ChunkedString, u16)>,
     pub(crate) git: Option<ScmWorkspace>,
     // Base path re-rooted into the main checkout when indexing a linked git worktree,
     // frecency and query history are keyed by it so all worktrees share one history
@@ -117,8 +113,6 @@ pub(crate) struct FileSync {
     base_count: usize,
     /// Number of active present files that exists in the file system
     pub(crate) live_count: usize,
-    // Files appended by watcher events since the last scan. Imported layers have their own reserve.
-    watcher_additions: usize,
     /// Sorted directory table. `StableVec` so post-scan snapshots can keep
     /// the allocation alive across a picker drop without copying, and so
     /// concurrent readers observe a consistent view via the same shared
@@ -128,10 +122,6 @@ pub(crate) struct FileSync {
     /// scan-built region, `dirs[base_dirs_count..]` holds watcher-appended dirs.
     dirs: StableVec<DirItem>,
     base_dirs_count: usize,
-    // Base directory IDs are slots. Overlay IDs map to slots that may move.
-    overlay_dir_slots: Vec<u32>,
-    overlay_dir_ids: Vec<u32>,
-    shadowed_base_files: Vec<usize>,
     /// Number of dirs with at least one live file (mirrors `live_count`).
     live_dirs_count: usize,
     /// Overlay layers stacked on the base arena. Each layer owns a contiguous
@@ -153,12 +143,6 @@ impl FileSync {
             indexable_count: 0,
             base_count: 0,
             live_count: 0,
-            watcher_additions: 0,
-            overlay_dir_slots: Vec::new(),
-            overlay_dir_ids: Vec::new(),
-            shadowed_base_files: Vec::new(),
-            detached_files: Default::default(),
-            detached_dirs: Default::default(),
             dirs: StableVec::from_vec_with_reserve(Vec::new(), MAX_OVERFLOW_FILES),
             base_dirs_count: 0,
             live_dirs_count: 0,
@@ -193,6 +177,25 @@ impl FileSync {
     #[inline]
     fn arena_for_file(&self, file: &FileItem) -> ArenaPtr {
         self.layer_arenas().get(file.layer_id())
+    }
+
+    fn checked_path<'a>(
+        &self,
+        layer: u8,
+        path: &crate::simd_path::ChunkedString,
+        buf: &'a mut [u8],
+    ) -> Option<&'a str> {
+        let (chunks, indices) = if layer == SESSION_LAYER {
+            self.layers.session()?.parts()
+        } else {
+            let store = if layer == 0 {
+                self.chunked_paths.as_ref()?
+            } else {
+                self.layers.sealed(layer)?
+            };
+            (store.chunks(), store.indices())
+        };
+        path.checked_str(chunks, indices, buf)
     }
 
     #[inline]
@@ -280,34 +283,34 @@ impl FileSync {
         let dir_rel = &relative_path[..parent_end];
         let filename = &relative_path[parent_end..];
 
-        // A tombstoned base slot loses to a layer entry for the same path,
-        // which a rescan leaves when an explicit path shows up on disk.
-        let base = find_dir(dir_rel)
-            .and_then(|dir_idx| self.find_base_file_index(dir_idx as u32, filename, arena));
-        if let Some(pos) = base
-            && !self.files[pos].is_deleted()
+        if let Some(pos) = find_dir(dir_rel)
+            .and_then(|dir_idx| self.find_base_file_index(dir_idx as u32, filename, arena))
         {
             return Some(pos);
         }
 
         let key = (dir_rel.as_bytes(), filename.as_bytes());
-        for (start, end, layer_arena, sorted, index) in self.layers.lookup_ranges(files_end) {
-            if start >= files_end {
-                break;
+        for (start, end, id, layer_arena) in self.layers.file_ranges(files_end) {
+            if start == end {
+                continue;
             }
-            let found = if sorted {
+            let found = if id != SESSION_LAYER {
                 let mut dir_buf = [0; PATH_BUF_SIZE];
-                self.files[start..end]
-                    .binary_search_by(|f| {
+                find_partitioned_file(
+                    &self.files[start..end],
+                    self.layers.indexable_count(id),
+                    |f| {
                         let path = f.path.read_to_buf(layer_arena, &mut dir_buf);
                         crate::index::snapshot::dir_name_key(path, f.path.filename_offset).cmp(&key)
-                    })
-                    .ok()
-                    .map(|pos| start + pos)
+                    },
+                )
+                .map(|pos| start + pos)
             } else {
-                index.lookup(start, end, relative_path, &mut |slot, buf| {
-                    self.files[slot].path.read_to_buf(layer_arena, buf).len()
-                })
+                self.layers
+                    .session_index()
+                    .lookup(start, end, relative_path, &mut |slot, buf| {
+                        self.files[slot].path.read_to_buf(layer_arena, buf).len()
+                    })
             };
 
             if found.is_some() {
@@ -315,33 +318,18 @@ impl FileSync {
             }
         }
 
-        base
+        None
     }
 
     fn find_base_file_index(&self, dir_idx: u32, filename: &str, arena: ArenaPtr) -> Option<usize> {
         let mut fname = String::new();
-        let mut cmp_key = |f: &FileItem| {
+        find_partitioned_file(&self.files[..self.base_count], self.indexable_count, |f| {
             f.parent_dir_index.cmp(&dir_idx).then_with(|| {
                 fname.clear();
                 f.write_file_name_from_arena(arena, &mut fname);
                 fname.as_str().cmp(filename)
             })
-        };
-
-        if self.indexable_count > 0
-            && let Ok(pos) = self.files[..self.indexable_count].binary_search_by(&mut cmp_key)
-        {
-            return Some(pos);
-        }
-
-        if self.indexable_count < self.base_count
-            && let Ok(rel_pos) =
-                self.files[self.indexable_count..self.base_count].binary_search_by(cmp_key)
-        {
-            return Some(self.indexable_count + rel_pos);
-        }
-
-        None
+        })
     }
 
     // Marks base files that `previous` already read as text with the same path, size and mtime,
@@ -440,7 +428,7 @@ impl FileSync {
 
     /// Restores a dir to the live state (file appeared under it again).
     fn revive_dir(&mut self, dir_id: u32) {
-        let slot = self.dir_slot(dir_id);
+        let slot = dir_id as usize;
         if let Some(dir) = self.dirs.get_mut(slot)
             && dir.set_deleted(false)
         {
@@ -476,18 +464,12 @@ impl FileSync {
     /// Finds or appends the DirItem for `dir_rel` in the session layer, returning its index.
     /// `None` when the dir table's overflow capacity is exhausted.
     fn find_or_add_dir(&mut self, dir_rel: &str) -> Option<u32> {
-        self.find_or_add_dir_in(SESSION_LAYER, dir_rel)
-    }
-
-    // A dir added to a layer below the session layer lands at the end of the
-    // table until `settle_appended` moves it into the layer's range.
-    fn find_or_add_dir_in(&mut self, layer: LayerId, dir_rel: &str) -> Option<u32> {
         if let Some(idx) = self.find_dir_index(dir_rel) {
-            return Some(self.dir_id(idx));
+            return Some(idx as u32);
         }
 
         self.ensure_capacity(0, 1);
-        let chunked = self.layers.builder(layer)?.add_dir_immediate(dir_rel);
+        let chunked = self.layers.session_mut().add_dir_immediate(dir_rel);
 
         let last_seg = if dir_rel.is_empty() {
             0
@@ -499,37 +481,14 @@ impl FileSync {
                 .unwrap_or(0) as u16
         };
 
-        self.push_overlay_dir(DirItem::new_in_layer(chunked, last_seg, layer))
-    }
-
-    fn dir_slot(&self, id: u32) -> usize {
-        let index = id as usize;
-        if index < self.base_dirs_count {
-            index
-        } else {
-            self.overlay_dir_slots
-                .get(index - self.base_dirs_count)
-                .copied()
-                .map_or(usize::MAX, |slot| slot as usize)
-        }
-    }
-
-    fn dir_id(&self, slot: usize) -> u32 {
-        if slot < self.base_dirs_count {
-            slot as u32
-        } else {
-            self.overlay_dir_ids[slot - self.base_dirs_count]
-        }
+        self.push_overlay_dir(DirItem::new_in_layer(chunked, last_seg, SESSION_LAYER))
     }
 
     fn push_overlay_dir(&mut self, dir: DirItem) -> Option<u32> {
         let slot = self.dirs.len() as u32;
-        self.detached_dirs[dir.layer_id() as usize].take();
         if !self.dirs.push(dir) {
             return None;
         }
-        self.overlay_dir_slots.push(slot);
-        self.overlay_dir_ids.push(slot);
         self.live_dirs_count += 1;
         Some(slot)
     }
@@ -753,7 +712,6 @@ pub struct FilePicker {
     pub base_path: PathBuf,
     sync_data: FileSync,
     restore_changes: Option<Vec<restore_changes::RestoreChange>>,
-    pub(crate) restored_unindexed: Vec<usize>,
     pub(crate) signals: ScanSignals,
     pub(crate) background_watcher: Option<BackgroundWatcher>,
     /// Single serialized writer for all git-status updates (scan, watcher,
@@ -796,36 +754,40 @@ impl std::fmt::Debug for FilePicker {
 impl FFFStringStorage for &FilePicker {
     #[inline]
     fn arena_for(&self, file: &FileItem) -> crate::simd_path::ArenaPtr {
-        let files = self.get_files();
-        if !files.as_ptr_range().contains(&std::ptr::from_ref(file)) {
-            assert!(
-                self.sync_data.detached_files[file.layer_id() as usize]
-                    .get_or_init(|| self
-                        .files_in_layer(file.layer_id())
-                        .iter()
-                        .map(|f| f.path.clone())
-                        .collect())
-                    .contains(&file.path),
-                "file path no longer belongs to this index"
-            );
+        if !self
+            .get_files()
+            .as_ptr_range()
+            .contains(&std::ptr::from_ref(file))
+        {
+            let sync = &self.sync_data;
+            let mut buf = [0; PATH_BUF_SIZE];
+            let current = sync
+                .checked_path(file.layer_id(), &file.path, &mut buf)
+                .and_then(|path| sync.find_relative_path_index(path))
+                .map(|i| &sync.files[i]);
+            if !current.is_some_and(|f| f.layer_id() == file.layer_id() && f.path == file.path) {
+                return ArenaPtr::null();
+            }
         }
         self.sync_data.arena_for_file(file)
     }
 
     #[inline]
     fn arena_for_dir(&self, dir: &DirItem) -> crate::simd_path::ArenaPtr {
-        let dirs = &self.sync_data.dirs;
-        if !dirs.as_ptr_range().contains(&std::ptr::from_ref(dir)) {
-            assert!(
-                self.sync_data.detached_dirs[dir.layer_id() as usize]
-                    .get_or_init(|| self
-                        .dirs_in_layer(dir.layer_id())
-                        .iter()
-                        .map(|d| (d.path.clone(), d.last_segment_offset()))
-                        .collect())
-                    .contains(&(dir.path.clone(), dir.last_segment_offset())),
-                "directory path no longer belongs to this index"
-            );
+        let sync = &self.sync_data;
+        if !sync.dirs.as_ptr_range().contains(&std::ptr::from_ref(dir)) {
+            let mut buf = [0; PATH_BUF_SIZE];
+            let current = sync
+                .checked_path(dir.layer_id(), &dir.path, &mut buf)
+                .and_then(|path| sync.find_dir_index(path))
+                .map(|i| &sync.dirs[i]);
+            if !current.is_some_and(|d| {
+                d.layer_id() == dir.layer_id()
+                    && d.path == dir.path
+                    && d.last_segment_offset() == dir.last_segment_offset()
+            }) {
+                return ArenaPtr::null();
+            }
         }
         self.arena_for_layer(dir.layer_id())
     }
@@ -925,7 +887,6 @@ impl FilePicker {
     }
 
     pub fn get_file_mut(&mut self, index: usize) -> Option<(ArenaPtr, &mut FileItem)> {
-        self.sync_data.detached_files = Default::default();
         self.sync_data.get_file_mut(index)
     }
 
@@ -986,7 +947,7 @@ impl FilePicker {
     // Files the watcher appended since the last scan; imported entries grow
     // the tables themselves and never count against the watcher cap.
     pub(crate) fn watcher_additions(&self) -> usize {
-        self.sync_data.watcher_additions
+        self.files_in_layer(SESSION_LAYER).len()
     }
 
     /// Get the directory table (sorted by path).
@@ -994,13 +955,13 @@ impl FilePicker {
         &self.sync_data.dirs
     }
 
-    /// Actual heap bytes used: (base arena, overlay layer arenas, 0).
+    /// Path storage bytes (owned or mapped) for the base arena, overlay arenas, and reserved slot.
     pub fn arena_bytes(&self) -> (usize, usize, usize) {
         let chunked = self
             .sync_data
             .chunked_paths
             .as_ref()
-            .map_or(0, |s| s.heap_bytes());
+            .map_or(0, |s| s.arena_bytes());
 
         (chunked, self.sync_data.layers.overlay_arena_bytes(), 0)
     }
@@ -1162,7 +1123,6 @@ impl FilePicker {
             scanned_files_count: Arc::new(AtomicUsize::new(0)),
             sync_data: FileSync::new(),
             restore_changes: None,
-            restored_unindexed: Vec::new(),
             enable_mmap_cache: options.enable_mmap_cache,
             enable_content_indexing: options.enable_content_indexing,
             watch: options.watch,
@@ -1743,12 +1703,29 @@ impl FilePicker {
     }
 
     pub(crate) fn set_bigram_index(&mut self, index: BigramFilter) {
-        self.sync_data.bigram_index = Some(Arc::new(index));
-        let mut overlay = BigramOverlay::new(self.sync_data.indexable_count);
-        for slot in self.restored_unindexed.drain(..) {
-            overlay.invalidate_file(slot);
+        self.ensure_bigram_overlay();
+        if !index.incomplete.is_empty()
+            && let Some(overlay) = &self.sync_data.bigram_overlay
+        {
+            let overlay = overlay.read();
+            for &(idx, size) in &index.incomplete {
+                if let Some(file) = self.sync_data.files.get_mut(idx)
+                    && !file.is_deleted()
+                    && !overlay.has_modified(idx)
+                {
+                    file.update_metadata(&self.cache_budget, None, Some(size));
+                }
+            }
         }
-        self.sync_data.bigram_overlay = Some(Arc::new(parking_lot::RwLock::new(overlay)));
+        self.sync_data.bigram_index = Some(Arc::new(index));
+    }
+
+    fn ensure_bigram_overlay(&mut self) {
+        self.sync_data.bigram_overlay.get_or_insert_with(|| {
+            Arc::new(parking_lot::RwLock::new(BigramOverlay::new(
+                self.sync_data.indexable_count,
+            )))
+        });
     }
 
     pub(crate) fn scan_signals(&self) -> crate::scan::ScanSignals {
@@ -1808,10 +1785,13 @@ impl FilePicker {
     // compare against it and drop it off the lock.
     pub(crate) fn commit_new_sync(&mut self, sync: FileSync) -> FileSync {
         let restore_changes = self.take_restore_changes();
-        self.restored_unindexed.clear();
         self.cache_budget.reset();
         let mut previous = std::mem::replace(&mut self.sync_data, sync);
         self.sync_data.adopt_overlays(&mut previous);
+        // Keep watcher edits made while the new files are indexed off-lock.
+        if self.enable_content_indexing {
+            self.ensure_bigram_overlay();
+        }
         self.replay_restore_changes(restore_changes);
         previous
     }
@@ -1873,7 +1853,7 @@ impl FilePicker {
             }
             let score = file.access_frecency_score as i32;
             let dir_id = file.parent_dir_index;
-            if let Some(dir) = self.sync_data.dirs.get(self.sync_data.dir_slot(dir_id)) {
+            if let Some(dir) = self.sync_data.dirs.get(dir_id as usize) {
                 dir.update_frecency_if_larger(score);
             }
         }
@@ -1930,7 +1910,7 @@ impl FilePicker {
             // Update parent dir frecency inline (atomic, &self access).
             let score = file.access_frecency_score as i32;
             let dir_id = file.parent_dir_index;
-            if let Some(dir) = self.sync_data.dirs.get(self.sync_data.dir_slot(dir_id)) {
+            if let Some(dir) = self.sync_data.dirs.get(dir_id as usize) {
                 dir.update_frecency_if_larger(score);
             }
         }
@@ -1962,40 +1942,22 @@ impl FilePicker {
         self.record_restore_upsert(path);
 
         if let Some(idx) = self.sync_data.find_file_index(path, &self.base_path) {
-            let slot = if idx < self.sync_data.base_count {
-                FileSlot::Base(idx)
-            } else {
-                FileSlot::Overflow(idx)
-            };
-
-            return self.handle_file_modify(path, slot);
+            return self.handle_file_modify(path, idx);
         }
 
         self.add_new_file_inner(path)
     }
 
     #[tracing::instrument(skip_all, fields(path = ?path), level = Level::DEBUG)]
-    fn handle_file_modify(&mut self, path: &Path, slot: FileSlot) -> Option<&FileItem> {
-        let overlay = self.sync_data.bigram_overlay.as_ref().map(Arc::clone);
-        let pos = slot.index();
-
-        // this is the only way to actually know if the file is on disk, we CAN NOT
-        // rely on the watcher to proive the latest state of the file, do the actual check
-        let metadata = match std::fs::metadata(path) {
-            Ok(m) => {
-                self.untombstone_file(pos);
-
-                m
-            }
-            Err(_) => {
-                self.tombstone_file(pos);
-                return None;
-            }
+    fn handle_file_modify(&mut self, path: &Path, pos: usize) -> Option<&FileItem> {
+        let Ok(metadata) = std::fs::metadata(path) else {
+            self.tombstone_file(pos);
+            return None;
         };
 
-        let indexable = pos < self.sync_data.indexable_count;
-        let (_arena, file) = self.sync_data.get_file_mut(pos)?;
-
+        self.untombstone_file(pos);
+        let sync = &mut self.sync_data;
+        let file = sync.files.get_mut(pos)?;
         let size = metadata.len();
         let modified_time = metadata
             .modified()
@@ -2005,36 +1967,27 @@ impl FilePicker {
 
         file.update_metadata(&self.cache_budget, modified_time, Some(size));
 
-        if file.size_needs_stat {
-            // Keep restored paths on the checked opener even after a watcher update.
-            if indexable && let Some(overlay) = overlay {
-                overlay.write().invalidate_file(pos);
-            }
+        let restored = file.size_needs_stat();
+        if restored {
             if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
-                file.set_binary(is_known_binary_extension_basename(name));
+                file.set_binary(restored_binary_hint(name));
             }
-            return self.sync_data.files().get(pos);
-        }
-
-        // Re-classify binary status from current content (chunked, fixed
-        // buffer). Already-binary files are left alone.
-        if !file.is_binary() {
+        } else if !file.is_binary() {
             let mut chunk = [0u8; crate::types::BINARY_CLASSIFICATION_CHUNK_SIZE];
             file.detect_binary_per_byte(path, &mut chunk);
         }
 
-        // Indexable base-region files feed fresh content to the bigram overlay.
-        if matches!(slot, FileSlot::Base(_))
-            && let Some(ref overlay) = overlay
+        if pos < sync.indexable_count
+            && let Some(overlay) = &sync.bigram_overlay
         {
-            let in_indexable = {
-                let guard = overlay.read();
-                pos < guard.base_file_count()
+            // Restored paths keep needs_stat for checked reads. After an edit, bypass
+            // the old bigrams until a full scan rebuilds the content index.
+            let keys = if restored {
+                None
+            } else {
+                read_overlay_bigrams(path, size)
             };
-
-            if in_indexable && let Ok(content) = std::fs::read(path) {
-                overlay.write().modify_file(pos, &content);
-            }
+            overlay.write().set_modified(pos, keys);
         }
 
         self.sync_data.files().get(pos)
@@ -2048,8 +2001,8 @@ impl FilePicker {
         self.add_new_file_inner(path)
     }
 
-    fn add_new_file_inner(&mut self, path: &Path) -> Option<&FileItem> {
-        if self.sync_data.watcher_additions >= MAX_OVERFLOW_FILES
+    fn reserve_session_slot(&mut self) -> Option<()> {
+        if self.watcher_additions() >= MAX_OVERFLOW_FILES
             || self.sync_data.files.len() == self.sync_data.files.capacity()
         {
             if !self.is_restoring_base() {
@@ -2060,6 +2013,11 @@ impl FilePicker {
             }
         }
 
+        Some(())
+    }
+
+    fn add_new_file_inner(&mut self, path: &Path) -> Option<&FileItem> {
+        self.reserve_session_slot()?;
         // On Windows `pathdiff::diff_paths` is byte-wise, so a short-name
         // input never shares a prefix with the canonicalized base_path and
         // the resulting relative path becomes absolute. Canonicalize first.
@@ -2103,20 +2061,18 @@ impl FilePicker {
         let chunked = self
             .sync_data
             .layers
-            .session_builder()
+            .session_mut()
             .add_file_immediate(rel_path, file_item.path.filename_offset);
 
         file_item.set_path(chunked);
         file_item.set_layer(SESSION_LAYER);
         file_item.parent_dir_index = parent_dir;
 
-        self.sync_data.detached_files[SESSION_LAYER as usize].take();
         if !self.sync_data.files.push(file_item) {
             return None;
         }
 
         self.sync_data.live_count += 1;
-        self.sync_data.watcher_additions += 1;
         // Dir may have been tombstoned by an earlier removal; a new file
         // under it proves it exists again.
         self.sync_data.revive_dir(parent_dir);
@@ -2339,20 +2295,6 @@ impl Drop for FilePicker {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-enum FileSlot {
-    Base(usize),
-    Overflow(usize),
-}
-
-impl FileSlot {
-    fn index(self) -> usize {
-        match self {
-            FileSlot::Base(i) | FileSlot::Overflow(i) => i,
-        }
-    }
-}
-
 /// Snapshot of FilePicker state for off-lock post-scan work.
 ///
 /// Each data field is an Arc-shared clone of the picker's backing
@@ -2535,7 +2477,7 @@ impl FileSync {
             total_time,
             files.len(),
             dirs.len(),
-            chunked_paths.heap_bytes() as f64 / 1_048_576.0,
+            chunked_paths.arena_bytes() as f64 / 1_048_576.0,
             files_vec_bytes as f64 / 1_048_576.0,
             dir_table_bytes as f64 / 1_048_576.0,
             file_item_size,
@@ -2549,12 +2491,6 @@ impl FileSync {
             indexable_count,
             base_count,
             live_count: base_count,
-            watcher_additions: 0,
-            overlay_dir_slots: Vec::new(),
-            overlay_dir_ids: Vec::new(),
-            shadowed_base_files: Vec::new(),
-            detached_files: Default::default(),
-            detached_dirs: Default::default(),
             dirs: StableVec::from_vec_with_reserve(dirs, MAX_OVERFLOW_FILES),
             base_dirs_count,
             live_dirs_count: base_dirs_count,
@@ -2711,6 +2647,11 @@ pub(crate) fn is_ambiguous_binary_name(name: &str) -> bool {
     name.len() > 4 && name[name.len() - 4..].eq_ignore_ascii_case(b".blp")
 }
 
+// Restored files defer ambiguous extensions to grep's checked content read.
+pub(crate) fn restored_binary_hint(name: &str) -> bool {
+    is_known_binary_extension_basename(name) && !is_ambiguous_binary_name(name)
+}
+
 pub(crate) fn starts_with_binary_content(path: &Path) -> bool {
     use std::io::Read;
     let mut chunk = [0u8; 4096];
@@ -2855,9 +2796,170 @@ pub(crate) fn hint_allocator_collect(pool: &rayon::ThreadPool) {
     }
 }
 
+fn find_partitioned_file(
+    files: &[FileItem],
+    mid: usize,
+    mut compare: impl FnMut(&FileItem) -> std::cmp::Ordering,
+) -> Option<usize> {
+    let (first, rest) = files.split_at(mid);
+    first
+        .binary_search_by(&mut compare)
+        .ok()
+        .or_else(|| rest.binary_search_by(compare).ok().map(|pos| mid + pos))
+}
+
+fn read_overlay_bigrams(path: &Path, size: u64) -> Option<Vec<u16>> {
+    use std::io::Read;
+
+    if size > crate::constants::MAX_INDEXABLE_FILE_SIZE as u64 {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let mut content = Vec::with_capacity(size as usize + 1);
+    file.take(size + 1).read_to_end(&mut content).ok()?;
+    if content.len() as u64 != size {
+        return None;
+    }
+    Some(crate::index::extract_bigrams(&content))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grep_grown_after_walk_agrees_with_scan() {
+        use crate::grep::{GrepMode, parse_grep_query};
+        use std::io::Write;
+
+        for size in [64, 1024 * 1024, crate::constants::MAX_INDEXABLE_FILE_SIZE] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("grown.txt");
+            // The prefix passes the bigram check for "abcdef" but lacks its four-grams.
+            let mut prefix = b"ab bc cd de ef a.c b.d c.e d.f\n".to_vec();
+            prefix.resize(size, b' ');
+            std::fs::write(&path, prefix).unwrap();
+            std::fs::write(dir.path().join("other.txt"), "marker").unwrap();
+            std::fs::write(dir.path().join("plain.txt"), "unrelated").unwrap();
+            let mut picker = FilePicker::new(FilePickerOptions {
+                base_path: dir.path().to_string_lossy().into_owned(),
+                watch: false,
+                ..Default::default()
+            })
+            .unwrap();
+            picker.collect_files().unwrap();
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap()
+                .write_all(b"\nabcdef marker\n")
+                .unwrap();
+
+            let opts = GrepSearchOptions::default();
+            let query = parse_grep_query("abcdef");
+            #[cfg(unix)]
+            if size as u64 >= crate::constants::FRESH_MMAP_THRESHOLD {
+                assert_eq!(picker.grep(&query, &opts).files_with_matches, 1);
+            }
+            let index = crate::index::build_bigram_index(
+                picker.get_files(),
+                picker.base_path(),
+                picker.arena_base_ptr(),
+                crate::parallelism::indexing_pool(),
+                picker.follows_symlinks(),
+            );
+            picker.set_bigram_index(index);
+            assert_eq!(picker.grep(&query, &opts).files_with_matches, 1);
+            assert_eq!(
+                picker
+                    .multi_grep(&["marker"], &[], &opts)
+                    .files_with_matches,
+                2
+            );
+            let opts = GrepSearchOptions {
+                mode: GrepMode::Regex,
+                ..opts
+            };
+            assert_eq!(
+                picker
+                    .grep(&parse_grep_query("marker$"), &opts)
+                    .files_with_matches,
+                2
+            );
+        }
+    }
+
+    #[test]
+    fn watcher_edits_survive_content_index_installation() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "earlier").unwrap();
+        std::fs::write(dir.path().join("b.txt"), "changed").unwrap();
+        std::fs::write(dir.path().join("c.txt"), "initial").unwrap();
+        std::fs::write(dir.path().join("d.txt"), "changed").unwrap();
+        let mut picker = FilePicker::new(FilePickerOptions {
+            base_path: dir.path().to_string_lossy().into_owned(),
+            enable_content_indexing: true,
+            watch: false,
+            ..Default::default()
+        })
+        .unwrap();
+        let sync = FileSync::walk_filesystem(
+            picker.base_path(),
+            None,
+            &picker.scanned_files_count,
+            &SharedFrecency::default(),
+            picker.mode,
+            false,
+            &picker.ignore_options,
+        )
+        .unwrap();
+        picker.commit_new_sync(sync);
+        let resized = picker.base_path().join("c.txt");
+        let missing = picker.base_path().join("d.txt");
+        std::fs::write(&resized, "x").unwrap();
+        std::fs::remove_file(&missing).unwrap();
+        let index = crate::index::build_bigram_index(
+            picker.get_files(),
+            picker.base_path(),
+            picker.arena_base_ptr(),
+            crate::parallelism::indexing_pool(),
+            picker.follows_symlinks(),
+        );
+        let path = picker.base_path().join("a.txt");
+        std::fs::write(&path, "changed").unwrap();
+        picker.handle_create_or_modify(&path).unwrap();
+        std::fs::write(&resized, "now changed").unwrap();
+        picker.handle_create_or_modify(&resized).unwrap();
+        std::fs::write(&missing, "changed").unwrap();
+        picker.set_bigram_index(index);
+        let matches = picker.grep(
+            &crate::grep::parse_grep_query("changed"),
+            &GrepSearchOptions::default(),
+        );
+        assert_eq!(matches.files_with_matches, 4);
+    }
+
+    #[test]
+    fn incomplete_overlay_reads_bypass_filtering_until_refreshed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        let mut overlay = BigramOverlay::new(1);
+        let needle = crate::index::extract_bigrams(b"needle");
+        overlay.modify_file(0, b"old");
+        overlay.set_modified(0, read_overlay_bigrams(&path, 3));
+        assert_eq!(overlay.query_modified(&needle), [0]);
+
+        std::fs::write(&path, b"new").unwrap();
+        for size in [2, 4, crate::constants::MAX_INDEXABLE_FILE_SIZE as u64 + 1] {
+            assert!(read_overlay_bigrams(&path, size).is_none());
+        }
+        overlay.set_modified(0, read_overlay_bigrams(&path, 3));
+        assert!(overlay.query_modified(&needle).is_empty());
+        assert_eq!(
+            overlay.query_modified(&crate::index::extract_bigrams(b"new")),
+            [0]
+        );
+    }
 
     #[test]
     fn blueprint_text_is_searchable_while_blp_textures_stay_binary() {

@@ -1,11 +1,14 @@
 use ahash::AHashMap;
+use memmap2::Mmap;
+use std::ops::Range;
+use std::sync::Arc;
 
 /// SIMD chunk size in bytes (matches NEON/SSE2 register width).
 /// This must stay in sync with neo_frizbee's internal chunk size.
 pub(crate) const SIMD_CHUNK_BYTES: usize = 16;
 
 /// Read-only view of a path store: 16-byte chunk arena plus the flat table of
-/// per-path chunk indices. Both point into the owning store's Vecs.
+/// per-path chunk indices. Both point into the owning store.
 #[derive(Clone, Copy)]
 pub struct ArenaPtr {
     chunks: *const u8,
@@ -48,7 +51,8 @@ impl std::fmt::Debug for ArenaPtr {
 }
 
 #[repr(C, align(16))]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, rkyv::Archive, rkyv::Serialize)]
+#[rkyv(attr(repr(align(16))))]
 pub(crate) struct SimdChunk(pub(crate) [u8; SIMD_CHUNK_BYTES]);
 
 impl Default for SimdChunk {
@@ -73,7 +77,7 @@ pub(crate) const MAX_PATH_CHUNKS: usize = PATH_BUF_SIZE.div_ceil(SIMD_CHUNK_BYTE
 
 /// A path stored as a run of chunk indices in the owning store's flat index
 /// table. 8 bytes; every read needs the store's `ArenaPtr`.
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct ChunkedString {
     index_offset: u32,
     pub byte_len: u16,
@@ -169,6 +173,22 @@ impl ChunkedString {
             return &[];
         }
         unsafe { core::slice::from_raw_parts(arena.indices.add(self.index_offset as usize), count) }
+    }
+
+    // A decoded or cloned descriptor must be checked before using pointer-based readers.
+    pub(crate) fn checked_str<'a>(
+        &self,
+        chunks: &[SimdChunk],
+        indices: &[u32],
+        buf: &'a mut [u8],
+    ) -> Option<&'a str> {
+        let start = self.index_offset as usize;
+        let indices = indices.get(start..start.checked_add(self.chunk_count())?)?;
+        let text = buf.get_mut(..self.byte_len as usize)?;
+        for (out, &index) in text.chunks_mut(SIMD_CHUNK_BYTES).zip(indices) {
+            out.copy_from_slice(&chunks.get(index as usize)?.0[..out.len()]);
+        }
+        std::str::from_utf8(text).ok()
     }
 
     #[inline]
@@ -336,50 +356,57 @@ const fn chunks_needed(byte_len: usize) -> usize {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct ChunkedPathStore {
-    arena: Vec<SimdChunk>,
-    indices: Vec<u32>,
+pub(crate) enum ChunkedPathStore {
+    Owned {
+        arena: Vec<SimdChunk>,
+        indices: Vec<u32>,
+    },
+    Mapped {
+        map: Arc<Mmap>,
+        chunks: Range<usize>,
+        words: Range<usize>,
+    },
 }
-
-// SAFETY: arena is immutable after construction. Pointers derived from it are
-// only read during scoring (no mutation, no reallocation).
-unsafe impl Send for ChunkedPathStore {}
-unsafe impl Sync for ChunkedPathStore {}
 
 impl ChunkedPathStore {
     pub fn empty() -> Self {
-        Self {
-            arena: Vec::new(),
-            indices: Vec::new(),
-        }
+        Self::from_parts(Vec::new(), Vec::new())
     }
 
     pub fn from_parts(arena: Vec<SimdChunk>, indices: Vec<u32>) -> Self {
-        Self { arena, indices }
+        Self::Owned { arena, indices }
     }
 
-    #[inline]
     pub fn chunks(&self) -> &[SimdChunk] {
-        &self.arena
+        match self {
+            Self::Owned { arena, .. } => arena,
+            // SAFETY: SimdChunk accepts all bit patterns. rkyv validates 16-byte alignment.
+            Self::Mapped { map, chunks, .. } => unsafe {
+                map[chunks.clone()].align_to::<SimdChunk>().1
+            },
+        }
     }
 
-    #[inline]
     pub fn indices(&self) -> &[u32] {
-        &self.indices
+        match self {
+            Self::Owned { indices, .. } => indices,
+            // SAFETY: all u32 bit patterns are valid. rkyv validates index alignment.
+            Self::Mapped { map, words, .. } => unsafe { map[words.clone()].align_to::<u32>().1 },
+        }
     }
 
-    pub fn heap_bytes(&self) -> usize {
-        self.arena.len() * SIMD_CHUNK_BYTES + self.indices.len() * std::mem::size_of::<u32>()
+    pub fn arena_bytes(&self) -> usize {
+        std::mem::size_of_val(self.chunks()) + std::mem::size_of_val(self.indices())
     }
 
     #[cfg(test)]
     fn unique_chunks(&self) -> usize {
-        self.arena.len()
+        self.chunks().len()
     }
 
     #[inline]
     pub fn as_arena_ptr(&self) -> ArenaPtr {
-        ArenaPtr::new(self.arena.as_ptr() as *const u8, self.indices.as_ptr())
+        ArenaPtr::new(self.chunks().as_ptr().cast(), self.indices().as_ptr())
     }
 }
 
@@ -404,26 +431,8 @@ impl ChunkedPathStoreBuilder {
         }
     }
 
-    // Reopens a sealed store: rebuilds the dedup table from its chunks so new
-    // paths keep sharing prefixes with the existing ones.
-    pub fn from_store(store: ChunkedPathStore, extra_files: usize) -> Self {
-        let ChunkedPathStore {
-            mut arena,
-            mut indices,
-        } = store;
-        let extra = extra_files * EST_CHUNKS_PER_PATH;
-        arena.reserve(extra / 2);
-        indices.reserve(extra);
-        let mut chunk_dedup = AHashMap::with_capacity(arena.len() + extra / 2);
-        for (idx, chunk) in arena.iter().enumerate() {
-            chunk_dedup.entry(chunk.0).or_insert(idx as u32);
-        }
-
-        Self {
-            arena,
-            indices,
-            chunk_dedup,
-        }
+    pub(crate) fn parts(&self) -> (&[SimdChunk], &[u32]) {
+        (&self.arena, &self.indices)
     }
 
     pub fn finish(self) -> ChunkedPathStore {
@@ -434,14 +443,14 @@ impl ChunkedPathStoreBuilder {
         } = self;
         arena.shrink_to_fit();
         indices.shrink_to_fit();
-        ChunkedPathStore { arena, indices }
+        ChunkedPathStore::from_parts(arena, indices)
     }
 
     pub fn as_arena_ptr(&self) -> ArenaPtr {
         ArenaPtr::new(self.arena.as_ptr() as *const u8, self.indices.as_ptr())
     }
 
-    /// Chunks + index table, like [`ChunkedPathStore::heap_bytes`]; the dedup
+    /// Chunks + index table, like [`ChunkedPathStore::arena_bytes`]; the dedup
     /// table is transient and dropped by `finish`.
     pub fn heap_bytes(&self) -> usize {
         self.arena.len() * SIMD_CHUNK_BYTES + self.indices.len() * std::mem::size_of::<u32>()
@@ -620,11 +629,15 @@ mod tests {
         }
         let expected = expected.finish();
         let actual = actual.finish();
-        assert_eq!(actual.indices, expected.indices);
+        assert_eq!(actual.indices(), expected.indices());
         assert_eq!(
-            actual.arena.iter().map(|chunk| chunk.0).collect::<Vec<_>>(),
+            actual
+                .chunks()
+                .iter()
+                .map(|chunk| chunk.0)
+                .collect::<Vec<_>>(),
             expected
-                .arena
+                .chunks()
                 .iter()
                 .map(|chunk| chunk.0)
                 .collect::<Vec<_>>(),

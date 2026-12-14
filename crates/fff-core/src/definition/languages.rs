@@ -16,11 +16,10 @@ pub(super) enum Fallback {
     Assignment,
     CFunction,
     Shell,
-    Haskell,
 }
 
 macro_rules! languages {
-    ($($language:ident {
+    ($($language:ident = $id:literal {
         extensions: [$($extension:literal),+ $(,)?],
         attributes: $attributes:ident,
         fallback: $fallback:ident,
@@ -29,7 +28,7 @@ macro_rules! languages {
     }),+ $(,)?) => {
         #[derive(Clone, Copy, PartialEq, Eq)]
         #[repr(u8)]
-        pub(crate) enum Language { Unsupported, $($language),+ }
+        pub(crate) enum Language { Unsupported = 0, $($language = $id),+ }
 
         const EXTENSIONS: &[(&[u8], Language)] = &[
             $($(($extension, Language::$language),)+)+
@@ -71,12 +70,13 @@ macro_rules! languages {
 
         $(super::rules::declaration!($language, $attributes, $fallback, [$($modifier),*], {$($($keyword)|+ => $rule),*});)+
 
-        const _: () = { $(assert!((Language::$language as u8) < 32);)+ };
+        const _: () = { $(assert!((Language::$language as u8) < 16);)+ };
     };
 }
 
+// Snapshots store these IDs in four bits.
 languages! {
-    Rust {
+    Rust = 1 {
         extensions: [b"rs"],
         attributes: Hash,
         fallback: None,
@@ -89,21 +89,21 @@ languages! {
             b"macro_rules" => Macro, b"impl" => Reject
         }
     },
-    Python {
+    Python = 2 {
         extensions: [b"py", b"pyi", b"pyw"],
         attributes: At,
         fallback: None,
         modifiers: [b"async"],
         rules: { b"def" => Function, b"class" => Name }
     },
-    Go {
+    Go = 3 {
         extensions: [b"go"],
         attributes: None,
         fallback: None,
         modifiers: [],
         rules: { b"func" => GoFunction, b"type" | b"const" | b"var" => Name }
     },
-    JavaScript {
+    JavaScript = 4 {
         extensions: [
             b"js", b"jsx", b"mjs", b"cjs", b"ts", b"tsx", b"mts", b"cts", b"vue", b"svelte",
             b"astro"
@@ -120,14 +120,14 @@ languages! {
             b"const" => ConstBinding, b"let" | b"var" => FunctionBinding, b"as" => Alias
         }
     },
-    Lua {
+    Lua = 5 {
         extensions: [b"lua", b"luau"],
         attributes: None,
         fallback: Assignment,
         modifiers: [b"local"],
         rules: { b"function" => Qualified }
     },
-    C {
+    C = 6 {
         extensions: [
             b"c", b"h", b"cc", b"cpp", b"cxx", b"c++", b"hpp", b"hh", b"hxx", b"h++", b"ino", b"m",
             b"mm", b"cu", b"cuh"
@@ -144,7 +144,7 @@ languages! {
             b"namespace" => Qualified, b"concept" => Name, b"typedef" => Typedef
         }
     },
-    Java {
+    Java = 7 {
         extensions: [b"java", b"cs", b"dart", b"groovy"],
         attributes: AtAndBrackets,
         fallback: CFunction,
@@ -159,7 +159,7 @@ languages! {
             b"namespace" => Qualified, b"def" => Function, b"extension" => Reject
         }
     },
-    Kotlin {
+    Kotlin = 8 {
         extensions: [b"kt", b"kts"],
         attributes: At,
         fallback: None,
@@ -174,7 +174,7 @@ languages! {
             b"class" | b"interface" | b"object" | b"typealias" | b"val" | b"var" => Name
         }
     },
-    Scala {
+    Scala = 9 {
         extensions: [b"scala", b"sc", b"sbt"],
         attributes: At,
         fallback: None,
@@ -188,7 +188,7 @@ languages! {
             b"extension" => Reject
         }
     },
-    Swift {
+    Swift = 10 {
         extensions: [b"swift"],
         attributes: At,
         fallback: None,
@@ -203,14 +203,7 @@ languages! {
             b"extension" => Reject
         }
     },
-    Ruby {
-        extensions: [b"rb", b"rake", b"gemspec", b"ru"],
-        attributes: None,
-        fallback: None,
-        modifiers: [b"private", b"protected", b"public"],
-        rules: { b"def" | b"class" | b"module" => Qualified }
-    },
-    Elixir {
+    Elixir = 11 {
         extensions: [b"ex", b"exs"],
         attributes: None,
         fallback: None,
@@ -221,14 +214,14 @@ languages! {
             b"defimpl" | b"defstruct" | b"defexception" => Reject
         }
     },
-    Zig {
+    Zig = 12 {
         extensions: [b"zig"],
         attributes: None,
         fallback: None,
         modifiers: [b"pub", b"export", b"inline", b"noinline", b"threadlocal"],
         rules: { b"extern" => Abi, b"fn" => Function, b"const" | b"var" => Name }
     },
-    Php {
+    Php = 13 {
         extensions: [b"php"],
         attributes: Hash,
         fallback: None,
@@ -238,14 +231,14 @@ languages! {
             b"class" | b"interface" | b"trait" | b"enum" => Name
         }
     },
-    Shell {
+    Shell = 14 {
         extensions: [b"sh", b"bash", b"zsh", b"fish", b"ksh", b"bashrc", b"zshrc"],
         attributes: None,
         fallback: Shell,
         modifiers: [],
         rules: { b"function" => Qualified }
     },
-    Ml {
+    Ml = 15 {
         extensions: [b"ml", b"mli", b"re", b"rei", b"res", b"resi", b"fs", b"fsi", b"fsx"],
         attributes: None,
         fallback: None,
@@ -253,16 +246,6 @@ languages! {
         rules: {
             b"let" | b"module" | b"external" | b"val" | b"exception" => Name,
             b"type" => MlType
-        }
-    },
-    Haskell {
-        extensions: [b"hs"],
-        attributes: None,
-        fallback: Haskell,
-        modifiers: [],
-        rules: {
-            b"data" | b"newtype" | b"type" | b"class" => Name,
-            b"module" => Qualified, b"instance" => Reject
         }
     }
 }
@@ -296,6 +279,11 @@ mod tests {
             "",
             "rs",
             "x.",
+            "file.rb",
+            "file.rake",
+            "file.gemspec",
+            "file.ru",
+            "file.hs",
             "Gemfile",
             "Rakefile",
             "Podfile",

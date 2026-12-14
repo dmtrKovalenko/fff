@@ -58,7 +58,6 @@ import type {
   FileItem,
   GrepMatch,
   GrepResult,
-  LayerEntry,
   LayerInfo,
   Location,
   MixedItem,
@@ -419,6 +418,23 @@ export function ffiCreate(
     freeResultMemory: false,
   }) as JsExternal;
 
+  return readCreateResult(rawPtr);
+}
+
+export function ffiOpenMapped(basePath: string, indexPath: string): Result<NativeHandle> {
+  loadLibrary();
+  const rawPtr = load({
+    library: LIBRARY_KEY,
+    funcName: "fff_open_mapped_index",
+    retType: DataType.External,
+    paramsType: [DataType.String, DataType.String],
+    paramsValue: [basePath, indexPath],
+    freeResultMemory: false,
+  }) as JsExternal;
+  return readCreateResult(rawPtr);
+}
+
+function readCreateResult(rawPtr: JsExternal): Result<NativeHandle> {
   const [structData] = restorePointer({
     retType: [FFF_RESULT_STRUCT],
     paramsValue: wrapPointer([rawPtr]),
@@ -430,7 +446,7 @@ export function ffiCreate(
     if (success) {
       const handle = structData.handle;
       if (isNullPointer(handle)) {
-        return err("fff_create_instance_with returned null handle");
+        return err("Native finder creation returned a null handle");
       }
       return { ok: true, value: handle };
     } else {
@@ -1870,26 +1886,6 @@ export function ffiWatchCleanupAfterDestroy(
 }
 
 /**
- * Seal the writable index layer and open a new one. Returns the new id.
- */
-export function ffiLayerCreate(handle: NativeHandle, label?: string): Result<number> {
-  // ffi-rs rejects null for String params: U64(0) stands in for a null char*.
-  const labelType = label === undefined ? DataType.U64 : DataType.String;
-  return callIntResult(
-    "fff_layer_create",
-    [DataType.External, labelType],
-    [handle, label === undefined ? 0 : label],
-  );
-}
-
-/**
- * Id of the layer new files are written into.
- */
-export function ffiLayerCurrent(handle: NativeHandle): Result<number> {
-  return callIntResult("fff_layer_current", [DataType.External], [handle]);
-}
-
-/**
  * Live file count of `layer` (0 = base scan).
  */
 export function ffiLayerFileCount(handle: NativeHandle, layer: number): Result<number> {
@@ -1914,45 +1910,6 @@ export function ffiLayerList(handle: NativeHandle): Result<LayerInfo[]> {
 }
 
 /**
- * Append paths to the writable layer. One FFI call per batch: paths travel
- * as a single NUL-terminated path list, metadata as two little-endian u64 arrays.
- */
-export function ffiLayerAddPaths(
-  handle: NativeHandle,
-  entries: Array<string | LayerEntry>,
-): Result<number> {
-  const encoded = encodeLayerBatch(entries);
-  if (!encoded.ok) return encoded;
-  const batch = encoded.value;
-  const [types, values] = layerBatchParams(batch);
-  return callIntResult(
-    "fff_layer_add_paths",
-    [DataType.External, ...types],
-    [handle, ...values],
-  );
-}
-
-/**
- * Build a layer file from `entries` without an instance. Returns bytes written.
- */
-export function ffiLayerBuild(
-  label: string | undefined,
-  entries: Array<string | LayerEntry>,
-  outPath: string,
-): Result<number> {
-  const encoded = encodeLayerBatch(entries);
-  if (!encoded.ok) return encoded;
-  const batch = encoded.value;
-  const [types, values] = layerBatchParams(batch);
-  const labelType = label === undefined ? DataType.U64 : DataType.String;
-  return callIntResult(
-    "fff_layer_build",
-    [labelType, ...types, DataType.String],
-    [label === undefined ? 0 : label, ...values, outPath],
-  );
-}
-
-/**
  * Write `layer` (0 = base scan) to `filePath`. Returns bytes written.
  */
 export function ffiLayerSave(
@@ -1970,9 +1927,13 @@ export function ffiLayerSave(
 /**
  * Load a layer file as a new sealed overlay. Returns its id.
  */
-export function ffiLayerLoad(handle: NativeHandle, filePath: string): Result<number> {
+export function ffiLayerLoad(
+  handle: NativeHandle,
+  filePath: string,
+  mapped = false,
+): Result<number> {
   return callIntResult(
-    "fff_layer_load",
+    mapped ? "fff_layer_map" : "fff_layer_load",
     [DataType.External, DataType.String],
     [handle, filePath],
   );
@@ -1987,67 +1948,6 @@ export function ffiBaseLoad(handle: NativeHandle, filePath: string): Result<numb
     [DataType.External, DataType.String],
     [handle, filePath],
   );
-}
-
-interface LayerBatch {
-  paths: Buffer;
-  sizes: Buffer | null;
-  modified: Buffer | null;
-  count: number;
-}
-
-/** Packs entries into the buffers `fff_layer_add_paths` / `fff_layer_build` take. */
-function encodeLayerBatch(entries: Array<string | LayerEntry>): Result<LayerBatch> {
-  const count = entries.length;
-  let hasMeta = false;
-  const lines: string[] = Array.from({ length: count }, () => "");
-  for (let i = 0; i < count; i++) {
-    const entry = entries[i];
-    if (typeof entry === "string") {
-      lines[i] = entry;
-    } else {
-      lines[i] = entry.path;
-      for (const value of [entry.size, entry.modified]) {
-        if (value !== undefined) {
-          if (!Number.isSafeInteger(value) || value < 0)
-            return err("Layer size and modified must be nonnegative safe integers");
-          hasMeta = true;
-        }
-      }
-    }
-  }
-
-  const paths = Buffer.from(count === 0 ? "" : lines.join("\0") + "\0", "utf8");
-  if (!hasMeta) return { ok: true, value: { paths, sizes: null, modified: null, count } };
-
-  const sizes = Buffer.alloc(count * 8);
-  const modified = Buffer.alloc(count * 8);
-  for (let i = 0; i < count; i++) {
-    const entry = entries[i];
-    if (typeof entry === "string") continue;
-    sizes.writeBigUInt64LE(BigInt(entry.size ?? 0), i * 8);
-    modified.writeBigUInt64LE(BigInt(entry.modified ?? 0), i * 8);
-  }
-  return { ok: true, value: { paths, sizes, modified, count } };
-}
-
-/** `(paths, paths_len, sizes, modified, count)` params; U64(0) stands in for null. */
-function layerBatchParams(batch: LayerBatch): [FieldType[], unknown[]] {
-  const types: FieldType[] = [];
-  const values: unknown[] = [];
-  const optional = (buf: Buffer | null) => {
-    types.push(buf === null ? DataType.U64 : DataType.U8Array);
-    values.push(buf === null ? 0 : buf);
-  };
-
-  optional(batch.count === 0 ? null : batch.paths);
-  types.push(DataType.U64);
-  values.push(batch.paths.byteLength);
-  optional(batch.sizes);
-  optional(batch.modified);
-  types.push(DataType.U64);
-  values.push(batch.count);
-  return [types, values];
 }
 
 /**

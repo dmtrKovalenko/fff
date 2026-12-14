@@ -1,5 +1,5 @@
 use crate::match_offsets::char_indices_to_byte_offsets;
-use crate::types::{ContentCacheBudget, FileItem, MmapSlot};
+use crate::types::{ContentCacheBudget, FileItem, SearchMaps};
 use fff_grep::lines::LineStep;
 use rayon::prelude::*;
 use std::path::Path;
@@ -151,7 +151,7 @@ pub(super) fn fuzzy_grep_search<'a>(
                     (
                         matcher.clone(),
                         Vec::with_capacity(64 * 1024),
-                        MmapSlot::default(),
+                        SearchMaps::default(),
                     )
                 },
                 |(matcher, buf, mmap_slot), (local_idx, file)| {

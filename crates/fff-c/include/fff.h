@@ -1408,23 +1408,6 @@ uint32_t fff_grep_result_get_next_file_offset(const struct FffGrepResult *r);
 const char *fff_grep_result_get_regex_fallback_error(const struct FffGrepResult *r);
 
 /**
- * Seal the open layer, open a new one for `fff_layer_add_paths`, and return its ID in `int_value`.
- * Layer IDs and labels never change. Fails when every layer ID is in use or while a scan or
- * post-scan indexing is running.
- * # Safety
- * Provide a live instance and a NULL or NUL-terminated UTF-8 label.
- */
-struct FffResult *fff_layer_create(void *fff_handle, const char *label);
-
-/**
- * Return the ID of the layer `fff_layer_add_paths` writes to in `int_value`. This is 1, the
- * session layer where the watcher writes, until a layer is open.
- * # Safety
- * Provide a live instance.
- */
-struct FffResult *fff_layer_current(void *fff_handle);
-
-/**
  * Return the number of live files in the layer (0 for the base scan).
  * # Safety
  * Provide a live instance.
@@ -1439,39 +1422,29 @@ struct FffResult *fff_layer_file_count(void *fff_handle, uint8_t layer);
 struct FffResult *fff_layer_list(void *fff_handle);
 
 /**
- * Append a batch of base-relative paths to the open layer and return the number of files added.
- * Opens an unlabeled layer when none is open.
- * # Safety
- * Provide a live instance and `paths_len` readable bytes containing exactly `count` NUL-terminated UTF-8 paths.
- * For an empty batch `paths` may be NULL. Each metadata array is NULL or holds `count` readable little-endian u64s (unaligned allowed).
- */
-struct FffResult *fff_layer_add_paths(void *fff_handle,
-                                      const char *paths,
-                                      uintptr_t paths_len,
-                                      const uint64_t *sizes,
-                                      const uint64_t *modified,
-                                      uintptr_t count);
-
-/**
- * Write a snapshot from a path batch and return the number of bytes written.
- * Fails without writing when a path is not a relative file path.
- * # Safety
- * Use the buffers specified by `fff_layer_add_paths`. Provide a NUL-terminated UTF-8 output path and an optional NUL-terminated UTF-8 label.
- */
-struct FffResult *fff_layer_build(const char *label,
-                                  const char *paths,
-                                  uintptr_t paths_len,
-                                  const uint64_t *sizes,
-                                  const uint64_t *modified,
-                                  uintptr_t count,
-                                  const char *out_path);
-
-/**
  * Save a layer (0 for the base scan) and return the number of bytes written.
  * # Safety
  * Provide a live instance and a NUL-terminated UTF-8 path.
  */
 struct FffResult *fff_layer_save(void *fff_handle, uint8_t layer, const char *path);
+
+/**
+ * Open a saved directory index for immediate search without walking or watching the root.
+ * # Safety
+ * Supply two NUL-terminated UTF-8 paths. Only map intact snapshots saved by this build
+ * on this platform. Replace the file atomically while readers hold it.
+ */
+struct FffResult *fff_open_mapped_index(const char *base_path,
+                                        const char *index_path);
+
+/**
+ * Attach an immutable memory-mapped layer and return its id.
+ * # Safety
+ * Provide a live handle and NUL-terminated UTF-8 path. Only map intact snapshots saved by
+ * this build on this platform. Replace the file atomically while readers hold it.
+ */
+struct FffResult *fff_layer_map(void *fff_handle,
+                                const char *path);
 
 /**
  * Load a sealed overlay and return its layer ID. Fails when every layer ID is in use.

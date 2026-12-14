@@ -15,7 +15,6 @@ use super::{WatcherOptions, handle_debounced_events};
 use crate::constants::MAX_OVERFLOW_FILES;
 use crate::file_picker::{FFFMode, FilePicker, FilePickerOptions};
 use crate::frecency::FrecencyTracker;
-use crate::index::snapshot::IndexEntry;
 use crate::rescan_stats::{RescanReason, RescanStats};
 use crate::shared::{SharedFilePicker, SharedFrecency};
 use crate::watch::{WatchEvent, WatchEventKind, WatchOptions};
@@ -31,6 +30,61 @@ fn saving_an_indexed_file_stays_incremental() {
     let delta = f.feed([modify(f.path("src/main.rs"))]);
 
     f.assert_no_rescan(&delta, "saving a tracked file");
+}
+
+#[test]
+fn full_session_still_updates_restored_files() {
+    use crate::grep::{GrepMode, GrepSearchOptions, parse_grep_query};
+
+    let f = Fixture::new();
+    f.write("target.txt", "old text");
+    f.write("anchor.txt", "magentasparrow");
+    for i in 0..128 {
+        f.write(&format!("base{i}.txt"), "ordinary background");
+    }
+    let mut picker = FilePicker::new(FilePickerOptions {
+        base_path: f.base.to_string_lossy().into_owned(),
+        watch: false,
+        enable_content_indexing: true,
+        enable_mmap_cache: false,
+        ..Default::default()
+    })
+    .unwrap();
+    picker.collect_files().unwrap();
+    let snapshot = picker.export_layer(0).unwrap();
+    *f.picker.write().unwrap() = Some(picker);
+    f.picker.import_base(snapshot, &f.frecency).unwrap();
+    assert!(f.picker.wait_for_indexing_complete(Duration::from_secs(10)));
+
+    let query = parse_grep_query("magentasparrow");
+    let opts = GrepSearchOptions {
+        mode: GrepMode::PlainText,
+        time_budget_ms: 0,
+        ..Default::default()
+    };
+    {
+        let mut guard = f.picker.write().unwrap();
+        let picker = guard.as_mut().unwrap();
+        assert!(picker.bigram_index().is_some());
+        assert_eq!(picker.grep(&query, &opts).matches.len(), 1);
+        for i in 0..MAX_OVERFLOW_FILES {
+            let name = format!("new{i}.txt");
+            f.write(&name, "filler");
+            picker.handle_create_or_modify(f.path(&name)).unwrap();
+        }
+    }
+
+    f.write("target.txt", "new magentasparrow");
+    let delta = f.feed([modify(f.path("target.txt"))]);
+    f.assert_no_rescan(&delta, "editing a restored file");
+    let guard = f.picker.read().unwrap();
+    let picker = guard.as_ref().unwrap();
+    assert_eq!(picker.watcher_additions(), MAX_OVERFLOW_FILES);
+    assert_eq!(
+        picker.get_file_by_path(f.path("target.txt")).unwrap().size,
+        18
+    );
+    assert_eq!(picker.grep(&query, &opts).matches.len(), 2);
 }
 
 #[test]
@@ -389,22 +443,34 @@ fn imported_entries_do_not_count_toward_the_watcher_cap() {
     f.write("src/main.rs", "fn main() {}");
     f.index();
 
-    let entries: Vec<String> = (0..MAX_OVERFLOW_FILES * 2)
+    let entries: Vec<String> = (0..MAX_OVERFLOW_FILES)
         .map(|i| format!("virtual/entry{i}.rs"))
         .collect();
+    let snapshot = crate::index::snapshot::tests::snapshot(
+        &entries.iter().map(String::as_str).collect::<Vec<_>>(),
+    );
     {
         let mut guard = f.picker.write().unwrap();
         let picker = guard.as_mut().unwrap();
-        picker
-            .add_entries(entries.iter().map(|path| IndexEntry::new(path)))
-            .expect("add entries");
+        picker.import_layer(snapshot).expect("add entries");
     }
 
-    f.write("src/created.rs", "");
-    let delta = f.feed([create(f.path("src/created.rs"))]);
-    f.assert_no_rescan(&delta, "a created file after a bulk import");
-    assert!(f.is_indexed("src/created.rs"));
-    assert!(f.is_indexed("virtual/entry0.rs"));
+    let check_create = |path: &str| {
+        f.write(path, "");
+        let delta = f.feed([create(f.path(path))]);
+        f.assert_no_rescan(&delta, "a created file after a bulk import");
+        assert!(f.is_indexed(path));
+        assert!(f.is_indexed("virtual/entry0.rs"));
+    };
+    check_create("src/created.rs");
+    f.picker
+        .write()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .collect_files()
+        .unwrap();
+    check_create("src/after_rescan.rs");
 }
 
 #[test]

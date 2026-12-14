@@ -242,7 +242,6 @@ impl ScanJob {
         // 2. Populate the file list
         let scm_status_worker;
         let previous;
-        let classify_adopted;
         if let Ok(mut guard) = shared_picker.write()
             && let Some(picker) = guard.as_mut()
         {
@@ -256,7 +255,6 @@ impl ScanJob {
             }
             let live_count = sync.live_count;
             previous = picker.commit_new_sync(sync);
-            classify_adopted = picker.has_adopted_binary_classification();
             scm_status_worker = Arc::clone(&picker.scm_status_worker);
 
             if config.auto_cache_budget && !picker.has_explicit_cache_budget() {
@@ -311,12 +309,6 @@ impl ScanJob {
             && let Some(snap) = snapshot.as_ref()
         {
             Self::run_post_scan(&shared_picker, &signals, &config, snap, &known_text);
-            if classify_adopted
-                && let Ok(mut guard) = shared_picker.write()
-                && let Some(picker) = guard.as_mut().filter(|picker| signals.owns(picker))
-            {
-                picker.finish_adopted_binary_classification();
-            }
         }
 
         drop(snapshot); // SNAPSHOT SHOULD NOT BE USED AFTER THIS POINT
@@ -400,7 +392,7 @@ impl ScanJob {
             let indexable_count = unsafe_snapshot.indexable_count.min(files.len());
             let (indexable_files, non_indexable_files) = files.split_at(indexable_count);
             let pool = indexing_pool();
-            let (index, skipped) = build_bigram_index(
+            let index = build_bigram_index(
                 indexable_files,
                 &unsafe_snapshot.base_path,
                 arena,
@@ -414,7 +406,6 @@ impl ScanJob {
                 && signals.owns(picker)
                 && picker.base_path() == unsafe_snapshot.base_path
             {
-                picker.restored_unindexed.extend(skipped);
                 picker.set_bigram_index(index);
             }
             crate::index::release_thread_buffers(pool);
@@ -693,8 +684,10 @@ mod tests {
     }
 
     #[test]
-    fn post_scan_marks_the_live_overlay_binary() {
+    fn post_scan_classifies_the_base_file_that_replaced_an_import() {
         let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("a.png"), "image").unwrap();
+        std::fs::write(root.path().join("z.txt"), "text").unwrap();
         for enable_content_indexing in [false, true] {
             let path = root.path().join("payload.unknown");
             let mut picker = FilePicker::new(FilePickerOptions {
@@ -705,7 +698,9 @@ mod tests {
             })
             .unwrap();
             picker
-                .add_entries([crate::IndexEntry::new("payload.unknown")])
+                .import_layer(crate::index::snapshot::tests::snapshot(&[
+                    "payload.unknown",
+                ]))
                 .unwrap();
             std::fs::write(&path, b"binary\x00").unwrap();
             let shared = SharedFilePicker::default();
@@ -717,8 +712,16 @@ mod tests {
                 .run();
             let guard = shared.read().unwrap();
             let file = guard.as_ref().unwrap().get_file_by_path(&path).unwrap();
-            assert!(file.is_overflow());
+            assert!(!file.is_overflow());
             assert!(file.is_binary());
+
+            let snapshot = guard.as_ref().unwrap().export_layer(0).unwrap();
+            assert_eq!(snapshot.indexable_count(), 1);
+            assert!(
+                snapshot
+                    .relative_paths()
+                    .eq(["z.txt", "a.png", "payload.unknown"])
+            );
             std::fs::remove_file(path).unwrap();
         }
     }

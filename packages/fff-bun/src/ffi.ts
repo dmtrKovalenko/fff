@@ -26,7 +26,6 @@ import type {
   FileItem,
   GrepMatch,
   GrepResult,
-  LayerEntry,
   LayerInfo,
   Location,
   MixedItem,
@@ -266,38 +265,12 @@ const ffiDefinition = {
   },
 
   // Index layers
-  fff_layer_create: {
-    args: [FFIType.ptr, FFIType.ptr],
-    returns: FFIType.ptr,
-  },
-  fff_layer_current: {
-    args: [FFIType.ptr],
-    returns: FFIType.ptr,
-  },
   fff_layer_file_count: {
     args: [FFIType.ptr, FFIType.u8],
     returns: FFIType.ptr,
   },
   fff_layer_list: {
     args: [FFIType.ptr],
-    returns: FFIType.ptr,
-  },
-  fff_layer_add_paths: {
-    // handle, paths, paths_len, sizes, modified, count
-    args: [FFIType.ptr, FFIType.ptr, FFIType.u64, FFIType.ptr, FFIType.ptr, FFIType.u64],
-    returns: FFIType.ptr,
-  },
-  fff_layer_build: {
-    // label, paths, paths_len, sizes, modified, count, out_path
-    args: [
-      FFIType.ptr,
-      FFIType.ptr,
-      FFIType.u64,
-      FFIType.ptr,
-      FFIType.ptr,
-      FFIType.u64,
-      FFIType.cstring,
-    ],
     returns: FFIType.ptr,
   },
   fff_layer_save: {
@@ -386,24 +359,41 @@ const ffiDefinition = {
   },
 } as const;
 
+const mappedDefinition = {
+  fff_open_mapped_index: {
+    args: [FFIType.cstring, FFIType.cstring],
+    returns: FFIType.ptr,
+  },
+  fff_layer_map: {
+    args: [FFIType.ptr, FFIType.cstring],
+    returns: FFIType.ptr,
+  },
+} as const;
+
 type FFFLibrary = ReturnType<typeof dlopen<typeof ffiDefinition>>;
 
 let lib: FFFLibrary | null = null;
+let mappedLib: ReturnType<typeof dlopen<typeof mappedDefinition>> | null = null;
 
 /**
  * Load the native library
  */
 function loadLibrary(): FFFLibrary {
-  if (lib) return lib;
+  return (lib ??= dlopen(libraryPath(), ffiDefinition));
+}
 
+function mappedLibrary() {
+  return (mappedLib ??= dlopen(libraryPath(), mappedDefinition));
+}
+
+function libraryPath(): string {
   const isEmbedded = embeddedLibPath?.includes("$bunfs") ?? false;
   const binaryPath = isEmbedded ? embeddedLibPath : (findBinary() ?? embeddedLibPath);
   if (!binaryPath) {
     throw new Error(libNotFoundMessage());
   }
 
-  lib = dlopen(binaryPath, ffiDefinition);
-  return lib;
+  return binaryPath;
 }
 
 function libNotFoundMessage(): string {
@@ -636,6 +626,22 @@ export function ffiCreate(
 
   const resultPtr = library.symbols.fff_create_instance_with(ptr(opts));
 
+  return readCreateResult(library, resultPtr);
+}
+
+export function ffiOpenMapped(basePath: string, indexPath: string): Result<NativeHandle> {
+  const library = loadLibrary();
+  const result = mappedLibrary().symbols.fff_open_mapped_index(
+    ptr(encodeString(basePath)),
+    ptr(encodeString(indexPath)),
+  );
+  return readCreateResult(library, result);
+}
+
+function readCreateResult(
+  library: FFFLibrary,
+  resultPtr: Pointer | null,
+): Result<NativeHandle> {
   if (resultPtr === null) {
     return err("FFI returned null pointer");
   }
@@ -648,7 +654,7 @@ export function ffiCreate(
     library.symbols.fff_free_result(resultPtr);
 
     if (!handle || handle === (0 as unknown as Pointer)) {
-      return err("fff_create_instance_with returned null handle");
+      return err("Native finder creation returned a null handle");
     }
 
     return { ok: true, value: handle };
@@ -1627,24 +1633,6 @@ export function ffiHealthCheck(
 }
 
 /**
- * Seal the writable index layer and open a new one. Returns the new id.
- */
-export function ffiLayerCreate(handle: NativeHandle, label?: string): Result<number> {
-  const library = loadLibrary();
-  const labelPtr = label === undefined ? null : ptr(encodeString(label));
-  const resultPtr = library.symbols.fff_layer_create(handle, labelPtr);
-  return parseIntResult(resultPtr);
-}
-
-/**
- * Id of the layer new files are written into.
- */
-export function ffiLayerCurrent(handle: NativeHandle): Result<number> {
-  const library = loadLibrary();
-  return parseIntResult(library.symbols.fff_layer_current(handle));
-}
-
-/**
  * Live file count of `layer` (0 = base scan).
  */
 export function ffiLayerFileCount(handle: NativeHandle, layer: number): Result<number> {
@@ -1662,53 +1650,6 @@ export function ffiLayerList(handle: NativeHandle): Result<LayerInfo[]> {
   );
   if (!parsed.ok) return parsed;
   return { ok: true, value: parsed.value ?? [] };
-}
-
-/**
- * Append paths to the writable layer. One FFI call per batch: paths travel
- * as a single NUL-terminated path list, metadata as two little-endian u64 arrays.
- */
-export function ffiLayerAddPaths(
-  handle: NativeHandle,
-  entries: Array<string | LayerEntry>,
-): Result<number> {
-  const library = loadLibrary();
-  const encoded = encodeLayerBatch(entries);
-  if (!encoded.ok) return encoded;
-  const batch = encoded.value;
-  const resultPtr = library.symbols.fff_layer_add_paths(
-    handle,
-    batch.count === 0 ? null : ptr(batch.paths),
-    batch.paths.byteLength,
-    batch.sizes === null ? null : ptr(batch.sizes),
-    batch.modified === null ? null : ptr(batch.modified),
-    batch.count,
-  );
-  return parseIntResult(resultPtr);
-}
-
-/**
- * Build a layer file from `entries` without an instance. Returns bytes written.
- */
-export function ffiLayerBuild(
-  label: string | undefined,
-  entries: Array<string | LayerEntry>,
-  outPath: string,
-): Result<number> {
-  const library = loadLibrary();
-  const encoded = encodeLayerBatch(entries);
-  if (!encoded.ok) return encoded;
-  const batch = encoded.value;
-  const resultPtr = library.symbols.fff_layer_build(
-    label === undefined ? null : ptr(encodeString(label)),
-    batch.count === 0 ? null : ptr(batch.paths),
-    batch.paths.byteLength,
-    batch.sizes === null ? null : ptr(batch.sizes),
-    batch.modified === null ? null : ptr(batch.modified),
-    batch.count,
-    ptr(encodeString(outPath)),
-  );
-  return parseIntResult(resultPtr);
 }
 
 /**
@@ -1731,9 +1672,15 @@ export function ffiLayerSave(
 /**
  * Load a layer file as a new sealed overlay. Returns its id.
  */
-export function ffiLayerLoad(handle: NativeHandle, filePath: string): Result<number> {
-  const library = loadLibrary();
-  const resultPtr = library.symbols.fff_layer_load(handle, ptr(encodeString(filePath)));
+export function ffiLayerLoad(
+  handle: NativeHandle,
+  filePath: string,
+  mapped = false,
+): Result<number> {
+  const load = mapped
+    ? mappedLibrary().symbols.fff_layer_map
+    : loadLibrary().symbols.fff_layer_load;
+  const resultPtr = load(handle, ptr(encodeString(filePath)));
   return parseIntResult(resultPtr);
 }
 
@@ -1766,44 +1713,4 @@ export function isAvailable(): boolean {
   } catch {
     return false;
   }
-}
-
-/** Packs entries into the buffers `fff_layer_add_paths` / `fff_layer_build` take. */
-function encodeLayerBatch(entries: Array<string | LayerEntry>): Result<{
-  paths: Uint8Array;
-  sizes: Buffer | null;
-  modified: Buffer | null;
-  count: number;
-}> {
-  const count = entries.length;
-  let hasMeta = false;
-  const lines: string[] = Array.from({ length: count }, () => "");
-  for (let i = 0; i < count; i++) {
-    const entry = entries[i];
-    if (typeof entry === "string") {
-      lines[i] = entry;
-    } else {
-      lines[i] = entry.path;
-      for (const value of [entry.size, entry.modified]) {
-        if (value !== undefined) {
-          if (!Number.isSafeInteger(value) || value < 0)
-            return err("Layer size and modified must be nonnegative safe integers");
-          hasMeta = true;
-        }
-      }
-    }
-  }
-
-  const paths = Buffer.from(count === 0 ? "" : lines.join("\0") + "\0");
-  if (!hasMeta) return { ok: true, value: { paths, sizes: null, modified: null, count } };
-
-  const sizes = Buffer.alloc(count * 8);
-  const modified = Buffer.alloc(count * 8);
-  for (let i = 0; i < count; i++) {
-    const entry = entries[i];
-    if (typeof entry === "string") continue;
-    sizes.writeBigUInt64LE(BigInt(entry.size ?? 0), i * 8);
-    modified.writeBigUInt64LE(BigInt(entry.modified ?? 0), i * 8);
-  }
-  return { ok: true, value: { paths, sizes, modified, count } };
 }

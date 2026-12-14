@@ -1,8 +1,5 @@
-use ahash::{AHashMap, AHashSet};
+use ahash::AHashMap;
 use rayon::prelude::*;
-use smallvec::SmallVec;
-use std::borrow::Cow;
-use std::cell::RefCell;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -12,68 +9,18 @@ use super::{FilePicker, FileSync, is_indexable};
 use crate::constants::{MAX_OVERFLOW_FILES, PATH_BUF_SIZE};
 use crate::error::Error;
 use crate::frecency::FrecencyTracker;
-use crate::index::layers::{LayerId, LayerInfo, LayerStack, SESSION_LAYER};
-use crate::index::snapshot::{
-    IndexEntry, LayerSnapshot, SnapshotLayout, dir_name_key, filename_offset, last_segment_offset,
-    normalize_relative_path,
-};
+use crate::index::layers::{LayerArenas, LayerId, LayerInfo, LayerStack, SESSION_LAYER};
+use crate::index::snapshot::{LayerSnapshot, dir_name_key};
 use crate::parallelism::BACKGROUND_THREAD_POOL;
-use crate::simd_path::{ChunkedPathStore, ChunkedPathStoreBuilder};
+use crate::simd_path::{ArenaPtr, ChunkedPathStoreBuilder};
 use crate::stable_vec::StableVec;
 use crate::types::{ContentCacheBudget, DirItem, FileItem};
 
 impl FileSync {
-    // Seals the open layer and opens an empty one under the session layer.
-    // Fails instead of merging when every id is taken, so ids never move.
-    fn create_layer(&mut self, label: Option<&str>) -> Result<LayerId, Error> {
-        let id = self.layers.free_id().ok_or(Error::LayerLimit)?;
-        self.seal_open_layer();
-        self.layers.insert_open(id, label);
-
-        Ok(id)
-    }
-
-    // Sealing drops the layer's chunk dedup table, keeping only the packed arena.
-    fn seal_open_layer(&mut self) {
-        if let Some(id) = self.layers.open_layer() {
-            self.sort_layer(id);
-            self.layers.seal(id);
-        }
-    }
-
-    // Sorting by `(dir, name)` turns every later lookup into a binary search.
-    fn sort_layer(&mut self, id: LayerId) {
-        if self.layers.is_sorted(id) {
-            return;
-        }
-        let Some((start, end)) = self.layers.file_range(id, self.files.len()) else {
-            return;
-        };
-
-        if end - start > 1 {
-            let arenas = self.layer_arenas();
-            let (mut buf_a, mut buf_b) = ([0u8; PATH_BUF_SIZE], [0u8; PATH_BUF_SIZE]);
-            self.files.range_mut(start..end).sort_unstable_by(|a, b| {
-                let pa = a.path.read_to_buf(arenas.get(a.layer_id()), &mut buf_a);
-                let pb = b.path.read_to_buf(arenas.get(b.layer_id()), &mut buf_b);
-                dir_name_key(pa, a.path.filename_offset)
-                    .cmp(&dir_name_key(pb, b.path.filename_offset))
-            });
-        }
-        self.layers.set_sorted(id, true);
-    }
-
-    // Moves the files and dirs pushed past `files_len` / `dirs_len` to the end
-    // of layer `id`, shifting every layer above it. Only those upper layers and
-    // the new slots move, so growing the newest layer moves the session only.
-    fn settle_appended(&mut self, id: LayerId, files_len: usize, dirs_len: usize) {
-        let (Some((_, files_end)), Some((_, dirs_end))) = (
-            self.layers.file_range(id, files_len),
-            self.layers.dir_range(id, dirs_len),
-        ) else {
-            return;
-        };
-        self.detached_files[id as usize].take();
+    // Imported records are appended after the session. Move only the session above them.
+    fn settle_import(&mut self, files_len: usize, dirs_len: usize, indexable_count: usize) {
+        let (files_end, _) = self.layers.file_range(SESSION_LAYER, files_len).unwrap();
+        let (dirs_end, _) = self.layers.dir_range(SESSION_LAYER, dirs_len).unwrap();
         let added_files = self.files.len() - files_len;
         let added_dirs = self.dirs.len() - dirs_len;
 
@@ -82,11 +29,15 @@ impl FileSync {
             self.dirs
                 .range_mut(dirs_end..dirs_total)
                 .rotate_right(added_dirs);
-            let moved_ids = &mut self.overlay_dir_ids[dirs_end - self.base_dirs_count..];
-            moved_ids.rotate_right(added_dirs);
-            for (offset, &id) in moved_ids.iter().enumerate() {
-                self.overlay_dir_slots[id as usize - self.base_dirs_count] =
-                    (dirs_end + offset) as u32;
+            // Earlier imports can also reference a directory owned by the session.
+            let total = self.files.len();
+            for file in self.files.range_mut(self.base_count..total) {
+                let parent = file.parent_dir_index as usize;
+                if parent >= dirs_len {
+                    file.parent_dir_index -= (dirs_len - dirs_end) as u32;
+                } else if parent >= dirs_end {
+                    file.parent_dir_index += added_dirs as u32;
+                }
             }
         }
         if added_files > 0 && files_end < files_len {
@@ -96,7 +47,8 @@ impl FileSync {
                 .rotate_right(added_files);
         }
 
-        self.layers.shift_above(id, added_files, added_dirs);
+        self.layers
+            .finish_import(added_files, added_dirs, indexable_count);
     }
 
     // Brings a tombstoned slot back; `false` when it was already live.
@@ -113,24 +65,6 @@ impl FileSync {
         true
     }
 
-    fn revive_entry(&mut self, index: usize, size: u64, modified: u64, binary: bool) -> bool {
-        if !self.revive_file(index) {
-            return false;
-        }
-        // Tombstoning already evicted the old cached contents.
-        let file = &mut self.files[index];
-        file.size = size;
-        file.size_needs_stat = true;
-        file.modified = modified;
-        file.set_binary(binary);
-        if index < self.indexable_count
-            && let Some(overlay) = &self.bigram_overlay
-        {
-            overlay.write().invalidate_file(index);
-        }
-        true
-    }
-
     // `true` when the file table was reallocated, which drops its mmap caches.
     // Dirs hold no mappings, so growing them alone keeps the cache budget.
     pub(super) fn ensure_capacity(&mut self, files_extra: usize, dirs_extra: usize) -> bool {
@@ -143,141 +77,31 @@ impl FileSync {
         }
         self.files = self
             .files
-            .reallocate_with_reserve(files_extra + MAX_OVERFLOW_FILES);
+            .reallocate_with_reserve(files_extra.max(MAX_OVERFLOW_FILES));
 
         true
     }
 
-    // Explicit paths never go to the session layer, which a rescan rebuilds
-    // from disk. A layer is opened for the first new path, so a batch of
-    // duplicates does not take an id.
-    fn add_entries<'a>(
-        &mut self,
-        entries: impl IntoIterator<Item = IndexEntry<'a>>,
-        cache_budget: &ContentCacheBudget,
-    ) -> Result<usize, Error> {
-        let mut paths = SmallVec::<[LayerAddition<'a>; 4]>::new();
-        let mut revivals = SmallVec::<[_; 4]>::new();
-        let mut seen = AHashSet::new();
-        for entry in entries {
-            let Some(path) = normalize_relative_path(entry.relative_path) else {
-                continue;
-            };
-            let existing = self.find_relative_path_index(&path);
-            match existing {
-                Some(idx) if self.files[idx].is_deleted() => revivals.push((idx, path, entry)),
-                Some(_) => {}
-                None => {
-                    if !paths.is_empty() {
-                        if seen.is_empty() {
-                            seen.insert(paths[0].path.clone());
-                        }
-                        if !seen.insert(path.clone()) {
-                            continue;
-                        }
-                    }
-                    paths.push(LayerAddition {
-                        path,
-                        size: entry.size,
-                        modified: entry.modified,
-                        binary: entry.is_binary(),
-                    });
-                }
-            }
-        }
-
-        let layer = if paths.is_empty() {
-            None
-        } else if let Some(id) = self.layers.open_layer() {
-            Some(id)
-        } else {
-            Some(self.create_layer(None)?)
-        };
-        if self.ensure_capacity(paths.len(), 0) {
-            cache_budget.reset();
-        }
-
-        let mut added = 0;
-        for (idx, path, entry) in revivals {
-            if self.revive_entry(idx, entry.size, entry.modified, entry.is_binary()) {
-                self.revive_ancestor_dirs(&path[..filename_offset(&path)]);
-                added += 1;
-            }
-        }
-        let Some(layer) = layer else {
-            return Ok(added);
-        };
-        let (files_len, dirs_len) = (self.files.len(), self.dirs.len());
-        let mut parents = AHashMap::new();
-        for entry in &paths {
-            let path = entry.path.as_ref();
-            let offset = filename_offset(path) as u16;
-            let parent = &path[..offset as usize];
-            let dir_id = if paths.len() == 1 {
-                self.add_ancestor_dirs(layer, parent)
-            } else {
-                *parents
-                    .entry(parent)
-                    .or_insert_with(|| self.add_ancestor_dirs(layer, parent))
-            };
-            let builder = self.layers.builder(layer).expect("writable layer");
-
-            let mut file =
-                FileItem::new_raw(offset, entry.size, entry.modified, None, entry.binary);
-            file.size_needs_stat = true;
-            file.mark_definition_language(path);
-            file.set_path(builder.add_file_immediate(path, offset));
-            file.set_layer(layer);
-            file.parent_dir_index = dir_id;
-
-            assert!(self.files.push(file), "reserved space for new files");
-            self.live_count += 1;
-            added += 1;
-        }
-
-        self.settle_appended(layer, files_len, dirs_len);
-        Ok(added)
+    fn reserve_import(&mut self, files: usize, dirs: usize) -> bool {
+        let (start, end) = self
+            .layers
+            .file_range(SESSION_LAYER, self.files.len())
+            .unwrap();
+        let remaining = MAX_OVERFLOW_FILES.saturating_sub(end - start);
+        self.ensure_capacity(files + remaining, dirs)
     }
 
-    fn add_ancestor_dirs(&mut self, layer: LayerId, parent: &str) -> u32 {
-        let mut dirs = ancestor_dirs(parent);
-        let mut add_dir = |dir| {
-            let id = self.find_or_add_dir_in(layer, dir).expect("writable layer");
-            self.revive_dir(id);
-            id
-        };
-        let parent_id = add_dir(dirs.next().expect("parent directory"));
-        for dir in dirs {
-            add_dir(dir);
-        }
-        parent_id
-    }
-
-    fn revive_ancestor_dirs(&mut self, parent: &str) {
-        for dir in ancestor_dirs(parent) {
-            if let Some(slot) = self.find_dir_index(dir) {
-                self.revive_dir(self.dir_id(slot));
-            }
-        }
-    }
-
-    // Attaches `snapshot` as layer `id`. An import skips files the index already
-    // has. A rescan keeps them in the layer, which owned them first, and
-    // tombstones the base copy instead. Returns the files added.
     fn attach_snapshot(&mut self, id: LayerId, snapshot: LayerSnapshot, attach: Attach) -> usize {
         let LayerSnapshot {
             label,
             store,
             files,
             dirs,
-            layout,
+            indexable_count,
         } = snapshot;
-        let arena = store.as_arena_ptr();
         let (files_len, dirs_len) = (self.files.len(), self.dirs.len());
-        // Registered up front so lookups below can resolve the new dirs' arena.
-        self.layers
-            .insert_sealed(id, label, store, layout == SnapshotLayout::Sorted);
-
+        let arena = store.as_arena_ptr();
+        self.layers.insert_sealed(id, label, store);
         let mut dir_map: Vec<u32> = Vec::with_capacity(dirs.len());
         let mut dir_buf = [0u8; PATH_BUF_SIZE];
         for mut dir in dirs {
@@ -286,86 +110,61 @@ impl FileSync {
             }
             let path = dir.read_relative_path(arena, &mut dir_buf);
             let idx = match self.find_dir_index(path) {
-                Some(idx) => self.dir_id(idx),
+                Some(idx) => idx as u32,
                 None => {
                     dir.set_layer(id);
-                    let Some(dir_id) = self.push_overlay_dir(dir) else {
-                        break;
-                    };
-                    dir_id
+                    self.push_overlay_dir(dir)
+                        .expect("reserved snapshot directory capacity")
                 }
             };
             dir_map.push(idx);
         }
 
-        let mut added = 0;
+        let mut added_indexable = 0;
         let mut path_buf = [0u8; PATH_BUF_SIZE];
-        for mut file in files {
+        let mut name = String::new();
+        for (pos, mut file) in files.into_iter().enumerate() {
             if attach == Attach::Import {
-                file.reset_worktree_metadata();
-                file.size_needs_stat = true;
+                file.prepare_for_restore(arena, &mut name);
             }
             let path = file.path.read_to_buf(arena, &mut path_buf);
             // A rescan leaves out the parents the index already has.
             let dir_idx = match dir_map.get(file.parent_dir_index as usize) {
                 Some(&idx) => idx,
                 None => match self.find_dir_index(&path[..file.path.filename_offset as usize]) {
-                    Some(idx) => self.dir_id(idx),
+                    Some(idx) => idx as u32,
                     None => continue,
                 },
             };
-            if let Some(idx) = self.lookup_relative_path(path, files_len) {
-                let existing = &self.files[idx];
-                if attach == Attach::Import || idx >= self.base_count || existing.is_deleted() {
-                    added +=
-                        self.revive_entry(idx, file.size, file.modified, file.is_binary()) as usize;
-                    continue;
-                }
-                file.git_status = existing.git_status;
-                file.size = existing.size;
-                file.modified = existing.modified;
-                file.set_binary(existing.is_binary());
-                file.size_needs_stat = existing.size_needs_stat;
-                file.pending_binary = !existing.is_binary();
-                self.shadowed_base_files.push(idx);
-                existing.set_deleted(true);
-                self.live_count -= 1;
+            if self.lookup_relative_path(path, files_len).is_some() {
+                continue;
             }
 
             file.set_layer(id);
             file.set_deleted(false);
             file.parent_dir_index = dir_idx;
-            if !self.files.push(file) {
-                break;
-            }
+            assert!(self.files.push(file), "reserved snapshot file capacity");
             self.live_count += 1;
             self.revive_dir(dir_idx);
-            added += 1;
+            added_indexable += usize::from(pos < indexable_count);
         }
 
-        self.settle_appended(id, files_len, dirs_len);
-        // Every sealed layer must be binary searchable.
-        self.sort_layer(id);
-        if attach == (Attach::Adopt { open: true }) {
-            self.layers.reopen(id);
-        }
-
-        added
+        self.settle_import(files_len, dirs_len, added_indexable);
+        self.files.len() - files_len
     }
 
-    // Live files of `layer` (0 = base) as a self-contained snapshot; the arena
-    // is shared unless the layer's dirs live in another layer's arena.
     fn export_layer(&self, layer: LayerId) -> Option<LayerSnapshot> {
         if layer == 0 {
             return self.export_base();
         }
-
-        let export = self.export_layer_parts(layer)?;
-        let store = self.layers.store_snapshot(layer)?;
-        Some(export.into_snapshot(store, &self.dirs, |_| false))
+        self.export_overlay(layer, |_| false)
     }
 
-    fn export_layer_parts(&self, layer: LayerId) -> Option<LayerExport> {
+    fn export_overlay(
+        &self,
+        layer: LayerId,
+        known: impl Fn(&str) -> bool,
+    ) -> Option<LayerSnapshot> {
         let (start, end) = self.layers.file_range(layer, self.files.len())?;
         let (dir_start, dir_end) = self.layers.dir_range(layer, self.dirs.len())?;
         let arenas = self.layer_arenas();
@@ -373,75 +172,90 @@ impl FileSync {
         // Local dir table: the layer's own dirs plus every foreign parent.
         let mut local_of: AHashMap<u32, u32> = AHashMap::new();
         let mut local_dirs: Vec<(String, u32)> = Vec::new();
-        let mut register = |global: u32, dirs: &StableVec<DirItem>| -> Option<u32> {
-            if let Some(&local) = local_of.get(&global) {
-                return Some(local);
+        let mut register = |global: u32| -> Option<()> {
+            if let std::collections::hash_map::Entry::Vacant(slot) = local_of.entry(global) {
+                let dir = self.dirs.get(global as usize)?;
+                local_dirs.push((dir.relative_path(arenas.get(dir.layer_id())), global));
+                slot.insert(u32::MAX);
             }
-            let dir = dirs.get(global as usize)?;
-            let local = local_dirs.len() as u32;
-            local_dirs.push((dir.relative_path(arenas.get(dir.layer_id())), global));
-            local_of.insert(global, local);
-            Some(local)
+            Some(())
         };
 
         for global in dir_start..dir_end {
             if !self.dirs[global].is_deleted() {
-                register(global as u32, &self.dirs);
+                register(global as u32);
             }
         }
         let mut files: Vec<FileItem> = Vec::with_capacity(end - start);
-        for file in self.files[start..end].iter().filter(|f| !f.is_deleted()) {
-            let Some(local) = register(self.dir_slot(file.parent_dir_index) as u32, &self.dirs)
-            else {
+        let split = self.layers.indexable_count(layer);
+        let mut needs_sort = layer == SESSION_LAYER;
+        for (pos, file) in self.files[start..end].iter().enumerate() {
+            if file.is_deleted() {
+                continue;
+            }
+            let global = file.parent_dir_index;
+            let Some(()) = register(global) else {
                 continue;
             };
-            let mut copy = file.clone();
-            copy.parent_dir_index = local;
-            copy.set_layer(0);
-            files.push(copy);
+            let item = file.clone();
+            needs_sort |= is_indexable(&item) != (pos < split);
+            files.push(item);
         }
 
-        // Sorted local table, remapping the parents assigned above.
-        let mut order: Vec<u32> = (0..local_dirs.len() as u32).collect();
-        order.sort_unstable_by(|&a, &b| local_dirs[a as usize].0.cmp(&local_dirs[b as usize].0));
-        let mut sorted_pos = vec![0u32; local_dirs.len()];
-        for (pos, &old) in order.iter().enumerate() {
-            sorted_pos[old as usize] = pos as u32;
+        local_dirs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let mut store = self.layers.sealed(layer).cloned();
+        let mut dirs = Vec::with_capacity(local_dirs.len());
+        for (path, global) in local_dirs {
+            let dir = &self.dirs[global as usize];
+            let slot = local_of.get_mut(&global).unwrap();
+            if dir.layer_id() != layer {
+                if known(&path) {
+                    continue;
+                }
+                store = None;
+            }
+            *slot = dirs.len() as u32;
+            dirs.push(dir.clone());
+        }
+        let store =
+            store.unwrap_or_else(|| Arc::new(pack_paths(&mut files, &mut dirs, arenas).finish()));
+        if needs_sort {
+            sort_paths(&mut files, store.as_arena_ptr());
         }
         for file in &mut files {
-            file.parent_dir_index = sorted_pos[file.parent_dir_index as usize];
+            file.parent_dir_index = local_of[&file.parent_dir_index];
+            file.set_layer(0);
         }
-
-        let dirs = order
-            .iter()
-            .map(|&i| std::mem::take(&mut local_dirs[i as usize]))
-            .collect();
-
-        Some(LayerExport {
-            layer,
+        for dir in &mut dirs {
+            dir.set_layer(0);
+            dir.set_deleted(false);
+        }
+        Some(LayerSnapshot {
             label: self.layers.label(layer),
+            store,
+            indexable_count: files.partition_point(is_indexable),
             files,
             dirs,
-            sorted: self.layers.is_sorted(layer),
         })
     }
 
     fn export_base(&self) -> Option<LayerSnapshot> {
         let store = Arc::clone(self.chunked_paths.as_ref()?);
-        let mut layout = SnapshotLayout::BasePartitioned;
-        let files = self.files[..self.base_count]
+        let mut changed_partition = false;
+        let mut files: Vec<_> = self.files[..self.base_count]
             .iter()
             .enumerate()
             .filter(|(_, f)| !f.is_deleted())
             .map(|(index, file)| {
-                if is_indexable(file) != (index < self.indexable_count) {
-                    layout = SnapshotLayout::Unsorted;
-                }
-                file.clone()
+                let item = file.clone();
+                changed_partition |= is_indexable(&item) != (index < self.indexable_count);
+                item
             })
             .collect();
+        if changed_partition {
+            sort_base(&mut files, store.as_arena_ptr());
+        }
         let mut dirs: Vec<_> = self.dirs[..self.base_dirs_count].to_vec();
-        let mut files: Vec<_> = files;
         if dirs.iter().any(DirItem::is_deleted) {
             // A live child still needs a parent record for path lookup.
             for file in &files {
@@ -463,34 +277,21 @@ impl FileSync {
         Some(LayerSnapshot {
             label: None,
             store,
+            indexable_count: files.partition_point(is_indexable),
             files,
             dirs,
-            layout,
         })
     }
 
-    // Moves every explicit layer of `old` onto this sync with its id, label and
-    // open state. The session layer stays behind: a rescan re-discovers its files.
+    // Rescans rebuild the session from disk and retain imported IDs.
     pub(super) fn adopt_overlays(&mut self, old: &mut FileSync) {
-        let exports: Vec<(LayerId, Option<LayerExport>)> = old
-            .layers
-            .ids()
-            .filter(|&id| id != SESSION_LAYER)
-            .map(|id| (id, old.export_layer_parts(id)))
-            .collect();
-        // Taking the stack leaves each arena uniquely owned, so a layer with
-        // foreign dirs reopens it in place instead of copying it.
-        let base_only = LayerStack::new(old.base_count, old.base_dirs_count);
-        let mut stores = std::mem::replace(&mut old.layers, base_only).into_stores();
-        for (id, export) in exports {
-            let (Some(export), Some(pos)) = (export, stores.iter().position(|s| s.0 == id)) else {
+        for id in old.layers.ids().filter(|&id| id != SESSION_LAYER) {
+            let Some(snapshot) = old.export_overlay(id, |dir| self.find_dir_index(dir).is_some())
+            else {
                 continue;
             };
-            let (_, store, open) = stores.swap_remove(pos);
-            let snapshot =
-                export.into_snapshot(store, &old.dirs, |dir| self.find_dir_index(dir).is_some());
-            self.ensure_capacity(snapshot.files.len(), snapshot.dirs.len());
-            let added = self.attach_snapshot(id, snapshot, Attach::Adopt { open });
+            self.reserve_import(snapshot.files.len(), snapshot.dirs.len());
+            let added = self.attach_snapshot(id, snapshot, Attach::Adopt);
             debug!(layer = id, added, "Adopted index layer across rescan");
         }
     }
@@ -507,41 +308,15 @@ impl FileSync {
             store,
             mut files,
             dirs,
-            layout,
+            indexable_count,
             ..
         } = snapshot;
         let arena = store.as_arena_ptr();
 
-        match layout {
-            SnapshotLayout::BasePartitioned => {}
-            // Stable: keeps `(dir, name)` order inside each partition.
-            SnapshotLayout::Sorted => files.sort_by_key(|f| !is_indexable(f)),
-            SnapshotLayout::Unsorted => BACKGROUND_THREAD_POOL.install(|| {
-                files.par_sort_unstable_by(|a, b| {
-                    (!is_indexable(a)).cmp(&!is_indexable(b)).then_with(|| {
-                        COMPARE_BUFS.with_borrow_mut(|bufs| {
-                            let [buf_a, buf_b] = &mut **bufs;
-                            let pa = a.path.read_to_buf(arena, buf_a);
-                            let pb = b.path.read_to_buf(arena, buf_b);
-                            dir_name_key(pa, a.path.filename_offset)
-                                .cmp(&dir_name_key(pb, b.path.filename_offset))
-                        })
-                    })
-                });
-            }),
-        }
-        let indexable_count = files.partition_point(is_indexable);
-
         // An in-memory snapshot carries the source worktree's status and ranking.
         let mut name = String::new();
         for file in &mut files {
-            file.reset_worktree_metadata();
-            file.size_needs_stat = true;
-            if file.is_binary() {
-                name.clear();
-                file.write_file_name_from_arena(arena, &mut name);
-                file.set_binary(super::is_known_binary_extension_basename(&name));
-            }
+            file.prepare_for_restore(arena, &mut name);
         }
         for dir in &dirs {
             dir.reset_frecency();
@@ -577,12 +352,6 @@ impl FileSync {
             indexable_count,
             base_count,
             live_count: base_count,
-            watcher_additions: 0,
-            overlay_dir_slots: Vec::new(),
-            overlay_dir_ids: Vec::new(),
-            shadowed_base_files: Vec::new(),
-            detached_files: Default::default(),
-            detached_dirs: Default::default(),
             dirs: StableVec::from_vec_with_reserve(dirs, MAX_OVERFLOW_FILES),
             base_dirs_count,
             live_dirs_count: base_dirs_count,
@@ -597,116 +366,14 @@ impl FileSync {
     }
 }
 
-struct LayerAddition<'a> {
-    path: Cow<'a, str>,
-    size: u64,
-    modified: u64,
-    binary: bool,
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Attach {
     Import,
     // Re-attaching a layer of the previous index after a rescan.
-    Adopt { open: bool },
-}
-
-// An exported layer minus its arena, so the arena can be handed over once
-// the source stack has been consumed.
-struct LayerExport {
-    layer: LayerId,
-    label: Option<Box<str>>,
-    files: Vec<FileItem>,
-    // `(path, global dir index)` sorted by path.
-    dirs: Vec<(String, u32)>,
-    sorted: bool,
-}
-
-impl LayerExport {
-    // Own dirs keep their paths in `store`. A foreign parent is copied into it
-    // unless `known` says the target index has it: attaching then finds it by
-    // path, so repeated rescans do not grow the arena.
-    fn into_snapshot(
-        self,
-        store: Arc<ChunkedPathStore>,
-        dirs: &StableVec<DirItem>,
-        known: impl Fn(&str) -> bool,
-    ) -> LayerSnapshot {
-        let mut store = Some(store);
-        let mut builder: Option<ChunkedPathStoreBuilder> = None;
-        let mut slots = Vec::with_capacity(self.dirs.len());
-        let mut kept = Vec::with_capacity(self.dirs.len());
-        for (path, global) in &self.dirs {
-            let dir = &dirs[*global as usize];
-            let item = if dir.layer_id() == self.layer {
-                let mut dir = dir.clone();
-                dir.set_layer(0);
-                dir.set_deleted(false);
-                dir
-            } else if known(path) {
-                slots.push(u32::MAX);
-                continue;
-            } else {
-                let builder = builder.get_or_insert_with(|| {
-                    let store = store.take().expect("the arena is taken once");
-                    let owned = Arc::try_unwrap(store).unwrap_or_else(|arc| (*arc).clone());
-                    ChunkedPathStoreBuilder::from_store(owned, 0)
-                });
-                DirItem::new(builder.add_dir_immediate(path), last_segment_offset(path))
-            };
-            slots.push(kept.len() as u32);
-            kept.push(item);
-        }
-
-        let mut files = self.files;
-        for file in &mut files {
-            file.parent_dir_index = slots[file.parent_dir_index as usize];
-        }
-        let store = match builder {
-            Some(builder) => Arc::new(builder.finish()),
-            None => store.expect("the arena is kept when no dir was copied"),
-        };
-
-        LayerSnapshot {
-            label: self.label,
-            store,
-            files,
-            dirs: kept,
-            layout: if self.sorted {
-                SnapshotLayout::Sorted
-            } else {
-                SnapshotLayout::Unsorted
-            },
-        }
-    }
+    Adopt,
 }
 
 impl FilePicker {
-    /// Seals the open layer and opens a new one for [`add_entries`](Self::add_entries),
-    /// returning its id.
-    ///
-    /// A layer keeps its id and label until the picker is dropped, rescans
-    /// included. The watcher only writes to [`SESSION_LAYER`](crate::SESSION_LAYER),
-    /// so a layer holds exactly the paths added or imported into it.
-    ///
-    /// Returns [`Error::LayerLimit`] when all [`MAX_OVERLAY_LAYERS`](crate::MAX_OVERLAY_LAYERS)
-    /// overlays exist and [`Error::IndexBusy`] during a scan or post-scan indexing.
-    pub fn create_layer(&mut self, label: Option<&str>) -> Result<LayerId, Error> {
-        self.ensure_index_idle()?;
-        let id = self.sync_data.create_layer(label)?;
-        debug!(layer = id, ?label, "Opened new index layer");
-
-        Ok(id)
-    }
-
-    /// Layer [`add_entries`](Self::add_entries) appends to. Until a layer is
-    /// open this is [`SESSION_LAYER`](crate::SESSION_LAYER), where the watcher
-    /// writes, and `add_entries` opens an unlabeled layer itself.
-    #[inline]
-    pub fn current_layer(&self) -> LayerId {
-        self.sync_data.layers.open_layer().unwrap_or(SESSION_LAYER)
-    }
-
     /// Overlay layers by id, so the session layer comes first. The base scan
     /// (layer 0) is not included — it is the whole of [`get_files`](Self::get_files)
     /// below `base_count`.
@@ -742,35 +409,8 @@ impl FilePicker {
         }
     }
 
-    /// Appends entries to the open layer without touching the filesystem,
-    /// opening an unlabeled layer when none is open. Entries survive rescans,
-    /// also when the scan finds them on disk. Paths already in the index are
-    /// skipped and tombstoned ones are revived.
-    /// Returns the number added.
-    ///
-    /// Grows the file table when needed. Returns [`Error::LayerLimit`] when a
-    /// layer must be opened but all exist, and [`Error::IndexBusy`] during a
-    /// scan or post-scan indexing.
-    pub fn add_entries<'a>(
-        &mut self,
-        entries: impl IntoIterator<Item = IndexEntry<'a>>,
-    ) -> Result<usize, Error> {
-        self.ensure_index_idle()?;
-        let added = self.sync_data.add_entries(entries, &self.cache_budget)?;
-        debug!(
-            added,
-            layer = self.current_layer(),
-            "Added entries to index layer"
-        );
-
-        Ok(added)
-    }
-
-    /// Attaches `snapshot` as a new sealed layer and returns its id. Files
-    /// already present in the index are skipped. The open layer stays open.
-    ///
-    /// Returns [`Error::LayerLimit`] when all [`MAX_OVERLAY_LAYERS`](crate::MAX_OVERLAY_LAYERS)
-    /// overlays exist.
+    /// Attaches a read-only snapshot. Existing paths and session deletions take precedence.
+    /// Returns [`Error::LayerLimit`] when both snapshot slots are occupied.
     pub fn import_layer(&mut self, snapshot: LayerSnapshot) -> Result<LayerId, Error> {
         self.ensure_index_idle()?;
         let id = self.sync_data.layers.free_id().ok_or(Error::LayerLimit)?;
@@ -781,26 +421,40 @@ impl FilePicker {
         Ok(id)
     }
 
-    pub(crate) fn finish_adopted_binary_classification(&mut self) {
-        let sync = &mut self.sync_data;
-        let arena = sync.arena_base_ptr();
-        let mut buf = [0; PATH_BUF_SIZE];
-        for index in std::mem::take(&mut sync.shadowed_base_files) {
-            let base = &sync.files[index];
-            let binary = base.is_binary();
-            let path = base.path.read_to_buf(arena, &mut buf);
-            if let Some(slot) = sync.find_relative_path_index(path)
-                && let Some(file) = sync.files.get_mut(slot)
-                && file.pending_binary
-            {
-                file.pending_binary = false;
-                file.set_binary(binary);
-            }
+    /// Opens a searchable snapshot without a directory walk, watcher, or background content index.
+    pub fn new_from_snapshot(
+        shared: crate::SharedFilePicker,
+        frecency: &crate::SharedFrecency,
+        options: super::FilePickerOptions,
+        snapshot: LayerSnapshot,
+    ) -> Result<(), Error> {
+        let mut picker = Self::with_scm_pause(
+            super::FilePickerOptions {
+                watch: false,
+                enable_mmap_cache: false,
+                enable_content_indexing: false,
+                ..options
+            },
+            Default::default(),
+            shared.git_status_pause_flag(),
+        )?;
+        if !picker.base_path().is_dir() {
+            return Err(Error::InvalidPath(picker.base_path().to_owned()));
         }
-    }
-
-    pub(crate) fn has_adopted_binary_classification(&self) -> bool {
-        !self.sync_data.shadowed_base_files.is_empty()
+        let file_count = snapshot.file_count();
+        picker.import_base(snapshot, frecency.read()?.as_ref())?;
+        picker
+            .scanned_files_count
+            .store(file_count, Ordering::Relaxed);
+        shared.rebase_watches(picker.base_path());
+        let worker = picker
+            .scm_workspace()
+            .map(|_| Arc::clone(&picker.scm_status_worker));
+        *shared.write()? = Some(picker);
+        if let Some(worker) = worker {
+            worker.on_workspace_scan(shared.weaken(), frecency.clone());
+        }
+        Ok(())
     }
 
     /// Replaces the base scan with `snapshot`, keeping explicit overlay layers.
@@ -856,7 +510,7 @@ impl FilePicker {
 
     fn reserve_index(&mut self, files: usize, dirs: usize) -> Result<(), Error> {
         self.ensure_index_idle()?;
-        if self.sync_data.ensure_capacity(files, dirs) {
+        if self.sync_data.reserve_import(files, dirs) {
             self.cache_budget.reset();
         }
 
@@ -878,23 +532,57 @@ impl FilePicker {
     }
 }
 
-fn ancestor_dirs(parent: &str) -> impl Iterator<Item = &str> {
-    std::iter::successors(Some(parent), |dir| {
-        (!dir.is_empty()).then(|| &dir[..last_segment_offset(dir) as usize])
-    })
+fn pack_paths(
+    files: &mut [FileItem],
+    dirs: &mut [DirItem],
+    arenas: LayerArenas,
+) -> ChunkedPathStoreBuilder {
+    let mut builder = ChunkedPathStoreBuilder::new(files.len());
+    let mut buf = [0; PATH_BUF_SIZE];
+    for file in files {
+        let path = file.path.read_to_buf(arenas.get(file.layer_id()), &mut buf);
+        file.path = builder.add_file_immediate(path, file.path.filename_offset);
+    }
+    for dir in dirs {
+        let path = dir.path.read_to_buf(arenas.get(dir.layer_id()), &mut buf);
+        dir.path = builder.add_dir_immediate(path);
+    }
+    builder
 }
 
-thread_local! {
-    // Heap-backed scratch for parallel path comparisons: zeroing two 4 KiB
-    // stack buffers per compare dominated the sort.
-    static COMPARE_BUFS: RefCell<Box<[[u8; PATH_BUF_SIZE]; 2]>> =
-        RefCell::new(Box::new([[0; PATH_BUF_SIZE]; 2]));
+fn sort_paths(files: &mut [FileItem], arena: ArenaPtr) {
+    let (mut a, mut b) = ([0; PATH_BUF_SIZE], [0; PATH_BUF_SIZE]);
+    files.sort_unstable_by(|left, right| {
+        let order = is_indexable(right).cmp(&is_indexable(left));
+        if !order.is_eq() {
+            return order;
+        }
+        let lhs = left.path.read_to_buf(arena, &mut a);
+        let rhs = right.path.read_to_buf(arena, &mut b);
+        dir_name_key(lhs, left.path.filename_offset)
+            .cmp(&dir_name_key(rhs, right.path.filename_offset))
+    });
+}
+
+fn sort_base(files: &mut [FileItem], arena: ArenaPtr) {
+    let (mut left, mut right) = (String::new(), String::new());
+    files.sort_by(|a, b| {
+        (!is_indexable(a))
+            .cmp(&!is_indexable(b))
+            .then_with(|| a.parent_dir_index.cmp(&b.parent_dir_index))
+            .then_with(|| {
+                a.path
+                    .filename_str(arena, &mut left)
+                    .cmp(b.path.filename_str(arena, &mut right))
+            })
+    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::file_picker::FilePickerOptions;
+    use crate::index::snapshot::tests::snapshot;
 
     fn scanned(root: &Path) -> FilePicker {
         std::fs::write(root.join("scanned.rs"), "").unwrap();
@@ -918,10 +606,9 @@ mod tests {
         picker
             .sync_data
             .ensure_capacity(free + MAX_OVERFLOW_FILES, 0);
-        let paths: Vec<String> = (0..free).map(|i| format!("v{i}/f.rs")).collect();
-        picker
-            .add_entries(paths.iter().map(|p| IndexEntry::new(p)))
-            .unwrap();
+        for i in 0..free {
+            picker.sync_data.find_or_add_dir(&format!("v{i}/")).unwrap();
+        }
         assert_eq!(
             picker.sync_data.dirs.len(),
             picker.sync_data.dirs.capacity()
@@ -951,51 +638,6 @@ mod tests {
         let free_files = sync.files.capacity() - sync.files.len();
         picker.reserve_index(free_files + 1, 0).unwrap();
         assert_eq!(picker.cache_budget.cached_count.load(Ordering::Relaxed), 0);
-    }
-
-    #[test]
-    fn appending_to_the_open_layer_leaves_an_imported_layer_in_place() {
-        let tmp = tempfile::tempdir().unwrap();
-        let mut picker = scanned(tmp.path());
-        let open = picker.create_layer(Some("open")).unwrap();
-        picker.add_entries([IndexEntry::new("open/a.rs")]).unwrap();
-        let mut builder = crate::LayerBuilder::new(Some("import"));
-        for path in ["imp/b.rs", "imp/deep/c.rs"] {
-            assert!(builder.push(&IndexEntry::new(path)));
-        }
-        let imported = picker.import_layer(builder.finish()).unwrap();
-        let session_file = tmp.path().join("sess/x.rs");
-        std::fs::create_dir_all(session_file.parent().unwrap()).unwrap();
-        std::fs::write(&session_file, "").unwrap();
-        assert!(picker.add_new_file(&session_file).is_some());
-
-        let range = |picker: &FilePicker| {
-            let sync = &picker.sync_data;
-            (
-                sync.layers.file_range(imported, sync.files.len()),
-                sync.layers.dir_range(imported, sync.dirs.len()),
-            )
-        };
-        let before = range(&picker);
-        picker
-            .add_entries([IndexEntry::new("open/new/d.rs")])
-            .unwrap();
-
-        assert_eq!(range(&picker), before);
-        assert_eq!(picker.current_layer(), open);
-        for path in [
-            "open/a.rs",
-            "open/new/d.rs",
-            "imp/b.rs",
-            "imp/deep/c.rs",
-            "sess/x.rs",
-        ] {
-            let idx = picker.sync_data.find_relative_path_index(path).unwrap();
-            assert_eq!(picker.sync_data.files[idx].relative_path(&picker), path);
-        }
-        for dir in ["open/", "open/new/", "imp/", "imp/deep/", "sess/"] {
-            assert!(picker.sync_data.find_dir_index(dir).is_some(), "{dir}");
-        }
     }
 
     #[test]
@@ -1036,7 +678,7 @@ mod tests {
                 ),
                 (0, 0, 0)
             );
-            let parent = &picker.get_dirs()[picker.sync_data.dir_slot(file.parent_dir_index)];
+            let parent = &picker.get_dirs()[file.parent_dir_index as usize];
             assert_eq!(parent.max_access_frecency(), 0);
         }
     }
@@ -1055,78 +697,17 @@ mod tests {
         picker.collect_files().unwrap();
 
         // A root-level entry makes the layer's only dir foreign (it lives in the base arena).
-        let kept = picker.create_layer(Some("kept")).unwrap();
-        picker.add_entries([IndexEntry::new("virtual.rs")]).unwrap();
-        picker.create_layer(None).unwrap();
+        let kept = picker.import_layer(snapshot(&["virtual.rs"])).unwrap();
         let before = picker.sync_data.layer_arenas().get(kept).as_ptr();
 
         picker.collect_files().unwrap();
 
-        let kept = picker
-            .layers()
-            .iter()
-            .find(|layer| layer.label.as_deref() == Some("kept"))
-            .map(|layer| layer.id)
-            .expect("explicit layer survives the rescan");
         assert_eq!(picker.sync_data.layer_arenas().get(kept).as_ptr(), before);
         assert_eq!(picker.files_in_layer(kept).len(), 1);
     }
 
     #[test]
-    fn growing_an_older_layer_keeps_parents_and_ranges_consistent() {
-        let tmp = tempfile::tempdir().unwrap();
-        std::fs::write(tmp.path().join("scanned.rs"), "").unwrap();
-        let mut picker = FilePicker::new(FilePickerOptions {
-            base_path: tmp.path().to_string_lossy().into_owned(),
-            watch: false,
-            enable_home_dir_scanning: true,
-            ..Default::default()
-        })
-        .unwrap();
-        picker.collect_files().unwrap();
-
-        picker.create_layer(Some("old")).unwrap();
-        picker.add_entries([IndexEntry::new("old/a.rs")]).unwrap();
-        let mut builder = crate::LayerBuilder::new(Some("import"));
-        assert!(builder.push(&IndexEntry::new("imp/b.rs")));
-        picker.import_layer(builder.finish()).unwrap();
-        for path in ["sess/c.rs", "sess/deep/d.rs"] {
-            let full = tmp.path().join(path);
-            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
-            std::fs::write(&full, "").unwrap();
-            assert!(picker.add_new_file(&full).is_some());
-        }
-        picker
-            .add_entries([
-                IndexEntry::new("old/new/e.rs"),
-                IndexEntry::new("sess/f.rs"),
-                IndexEntry::new("imp/g.rs"),
-            ])
-            .unwrap();
-
-        let sync = &picker.sync_data;
-        let arenas = sync.layer_arenas();
-        let (mut file_buf, mut dir_buf) = ([0u8; PATH_BUF_SIZE], [0u8; PATH_BUF_SIZE]);
-        for file in &sync.files[sync.base_count..] {
-            let path = file
-                .path
-                .read_to_buf(arenas.get(file.layer_id()), &mut file_buf);
-            let dir = &sync.dirs[sync.dir_slot(file.parent_dir_index)];
-            let dir_path = dir.read_relative_path(arenas.get(dir.layer_id()), &mut dir_buf);
-            assert_eq!(dir_path, &path[..file.path.filename_offset as usize]);
-        }
-        for id in [SESSION_LAYER, 2, 3] {
-            let (start, end) = sync.layers.file_range(id, sync.files.len()).unwrap();
-            assert!(sync.files[start..end].iter().all(|f| f.layer_id() == id));
-            let (start, end) = sync.layers.dir_range(id, sync.dirs.len()).unwrap();
-            assert!(sync.dirs[start..end].iter().all(|d| d.layer_id() == id));
-        }
-        assert_eq!(picker.files_in_layer(2).len(), 4);
-        assert_eq!(picker.files_in_layer(SESSION_LAYER).len(), 2);
-    }
-
-    #[test]
-    fn creating_a_layer_is_refused_during_post_scan_indexing() {
+    fn import_is_refused_during_post_scan_indexing() {
         let tmp = tempfile::tempdir().unwrap();
         let mut picker = FilePicker::new(FilePickerOptions {
             base_path: tmp.path().to_string_lossy().into_owned(),
@@ -1141,11 +722,17 @@ mod tests {
             .signals
             .post_scan_indexing_active
             .store(true, Ordering::Release);
-        assert!(matches!(picker.create_layer(None), Err(Error::IndexBusy)));
+        assert!(matches!(
+            picker.import_layer(snapshot(&["virtual.rs"])),
+            Err(Error::IndexBusy)
+        ));
         picker
             .signals
             .post_scan_indexing_active
             .store(false, Ordering::Release);
-        assert_eq!(picker.create_layer(None).unwrap(), SESSION_LAYER + 1);
+        assert_eq!(
+            picker.import_layer(snapshot(&["virtual.rs"])).unwrap(),
+            SESSION_LAYER + 1
+        );
     }
 }

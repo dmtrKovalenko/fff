@@ -89,6 +89,7 @@ local M = {}
 --- @field select_window fun(current_buf: integer, action: FffSelectAction): integer|nil
 
 --- @class FffConfig
+--- @field mapped_index? string Trusted, intact index saved by this build. Replace it only by atomic rename.
 --- @field base_path string
 --- @field prompt string
 --- @field title string

@@ -114,6 +114,8 @@ fn definition_only_keeps_unknown_language_files_out_of_fallbacks() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("docs.txt"), "Needle\n").unwrap();
     std::fs::write(dir.path().join("definition.rs"), "fn Needle() {}\n").unwrap();
+    std::fs::write(dir.path().join("example.rb"), "class Needle\n").unwrap();
+    std::fs::write(dir.path().join("example.hs"), "Needle :: Int\n").unwrap();
     let mut picker = FilePicker::new(FilePickerOptions {
         base_path: dir.path().to_string_lossy().into_owned(),
         enable_content_indexing: false,
@@ -124,6 +126,14 @@ fn definition_only_keeps_unknown_language_files_out_of_fallbacks() {
     .unwrap();
     picker.collect_files().unwrap();
     let parser = fff_query_parser::QueryParser::new(fff_query_parser::AiGrepConfig);
+    let regular = picker.grep(
+        &parser.parse("Needle"),
+        &GrepSearchOptions {
+            mode: GrepMode::PlainText,
+            ..Default::default()
+        },
+    );
+    assert_eq!(regular.matches.len(), 4);
     for mode in [GrepMode::PlainText, GrepMode::Regex, GrepMode::Fuzzy] {
         let options = GrepSearchOptions {
             mode,
@@ -131,7 +141,13 @@ fn definition_only_keeps_unknown_language_files_out_of_fallbacks() {
             time_budget_ms: 0,
             ..Default::default()
         };
-        for raw in ["docs.txt Needle", "missing.rs Needle", "*.txt Needle"] {
+        for raw in [
+            "docs.txt Needle",
+            "missing.rs Needle",
+            "*.txt Needle",
+            "*.hs Needle",
+            "*.rb Needle",
+        ] {
             let parsed = parser.parse(raw);
             let result = picker.grep(&parsed, &options);
             assert!(result.matches.is_empty(), "{raw}");
@@ -1044,12 +1060,7 @@ fn metadata_only_revival_keeps_a_base_file_searchable() {
     picker.set_bigram_index(index);
     assert!(picker.remove_file_by_path(&path));
     std::fs::write(&path, "different text").unwrap();
-    assert_eq!(
-        picker
-            .add_entries([crate::IndexEntry::new("changed.txt").with_metadata(14, 1)])
-            .unwrap(),
-        1
-    );
+    picker.handle_create_or_modify(&path).unwrap();
     let result = picker.grep(
         &super::parse_grep_query("different"),
         &GrepSearchOptions::default(),

@@ -3,7 +3,7 @@ use std::ffi::OsStr;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 #[cfg(not(target_os = "windows"))]
-use std::sync::atomic::AtomicPtr;
+mod cache;
 use std::sync::atomic::{AtomicI32, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 #[cfg(not(target_os = "windows"))]
@@ -19,10 +19,10 @@ use fff_query_parser::{FFFQuery, FuzzyQuery, Location};
 /// implements as a deduplicated 16-bytes alined heap
 /// can be stored in RAM or on disk
 pub trait FFFStringStorage {
-    /// Resolve the arena for a [`FileItem`] (handles base vs overflow split).
+    /// A picker returns a null arena if a clone no longer resolves in its layer.
     fn arena_for(&self, file: &FileItem) -> ArenaPtr;
 
-    /// Resolve the arena for a directory from this index.
+    /// A picker returns a null arena for an unresolvable directory clone.
     fn arena_for_dir(&self, dir: &DirItem) -> ArenaPtr {
         self.arena_for_layer(dir.layer_id())
     }
@@ -80,7 +80,6 @@ impl FileItemFlags {
     pub const DELETED: u8 = 1 << 1;
     /// Mask for files owned by any overlay.
     pub const OVERFLOW: u8 = 1 << 2;
-    pub(crate) const LANGUAGE_SHIFT: u8 = 3;
 }
 
 pub struct DirFlags;
@@ -210,8 +209,10 @@ impl DirItem {
     /// Relative dir path as owned String (cold path).
     pub fn relative_path(&self, arena: impl FFFStringStorage) -> String {
         let mut out = String::new();
-        self.path
-            .write_to_string(arena.arena_for_dir(self), &mut out);
+        let arena = arena.arena_for_dir(self);
+        if !arena.as_ptr().is_null() {
+            self.path.write_to_string(arena, &mut out);
+        }
         out
     }
 
@@ -220,7 +221,7 @@ impl DirItem {
         out.clear();
         let total = self.path.byte_len as usize;
         let offset = self.last_segment_offset as usize;
-        if offset >= total {
+        if offset >= total || arena.as_ptr().is_null() {
             return;
         }
         // Read the full path, then slice from last_segment_offset
@@ -238,6 +239,10 @@ impl DirItem {
 
     /// A path = base_path + "/" + relative. Cold path, allocates.
     pub fn absolute_path(&self, arena: impl FFFStringStorage, base_path: &Path) -> PathBuf {
+        let arena = arena.arena_for_dir(self);
+        if arena.as_ptr().is_null() {
+            return PathBuf::new();
+        }
         let rel = self.relative_path(arena);
         if rel.is_empty() {
             base_path.to_path_buf()
@@ -283,19 +288,16 @@ pub struct FileItem {
     pub(crate) path: crate::simd_path::ChunkedString,
     pub(crate) parent_dir_index: u32,
     flags: AtomicU8,
-    layer: LayerId,
-    pub(crate) size_needs_stat: bool,
-    pub(crate) pending_binary: bool,
-    /// Lazy mmap cache (boxed, set once). Only populated by the actual file
-    /// read, controlled by the budget. Null while empty.
+    // Bit 0 marks a deferred stat, 2–3 select the layer, 4–7 identify the language.
+    state: u8,
     #[cfg(not(target_os = "windows"))]
-    content: AtomicPtr<memmap2::Mmap>,
+    content: cache::Handle,
 }
 
 #[cfg(not(target_os = "windows"))]
 impl Drop for FileItem {
     fn drop(&mut self) {
-        self.take_content();
+        self.content.clear();
     }
 }
 
@@ -310,13 +312,11 @@ impl Clone for FileItem {
             modification_frecency_score: self.modification_frecency_score,
             git_recency_score: self.git_recency_score,
             git_status: self.git_status,
-            layer: self.layer,
-            size_needs_stat: self.size_needs_stat,
-            pending_binary: self.pending_binary,
+            state: self.state,
             flags: AtomicU8::new(self.flags.load(Ordering::Relaxed)),
             // on clone we have to reset the content cache
             #[cfg(not(target_os = "windows"))]
-            content: AtomicPtr::new(std::ptr::null_mut()),
+            content: cache::Handle::empty(),
         }
     }
 }
@@ -359,22 +359,30 @@ impl FileItem {
             git_recency_score: 0,
             git_status,
             flags: AtomicU8::new(flags),
-            layer: 0,
-            size_needs_stat: false,
-            pending_binary: false,
+            state: 0,
             #[cfg(not(target_os = "windows"))]
-            content: AtomicPtr::new(std::ptr::null_mut()),
+            content: cache::Handle::empty(),
         }
     }
 
     /// Returns an absolute path of the file
     pub fn absolute_path(&self, arena: impl FFFStringStorage, base_path: &Path) -> PathBuf {
         let mut buf = [0u8; PATH_BUF_SIZE];
-        let rel = self.path.read_to_buf(arena.arena_for(self), &mut buf);
+        let arena = arena.arena_for(self);
+        if arena.as_ptr().is_null() {
+            return PathBuf::new();
+        }
+        let rel = self.path.read_to_buf(arena, &mut buf);
         base_path.join(rel)
     }
 
-    pub(crate) fn reset_worktree_metadata(&mut self) {
+    pub(crate) fn prepare_for_restore(&mut self, arena: ArenaPtr, scratch: &mut String) {
+        // Content may differ between worktrees. Grep checks the current bytes on demand.
+        self.set_size_needs_stat(true);
+        if self.is_binary() {
+            let name = self.path.filename_str(arena, scratch);
+            self.set_binary(crate::file_picker::restored_binary_hint(name));
+        }
         self.git_status = None;
         self.git_recency_score = 0;
         self.access_frecency_score = 0;
@@ -387,7 +395,10 @@ impl FileItem {
 
     pub fn dir_str(&self, arena: impl FFFStringStorage) -> String {
         let mut s = String::with_capacity(64);
-        self.path.write_dir_to(arena.arena_for(self), &mut s);
+        let arena = arena.arena_for(self);
+        if !arena.as_ptr().is_null() {
+            self.path.write_dir_to(arena, &mut s);
+        }
         s
     }
 
@@ -397,7 +408,10 @@ impl FileItem {
 
     pub fn file_name(&self, arena: impl FFFStringStorage) -> String {
         let mut s = String::with_capacity(32);
-        self.path.write_filename_to(arena.arena_for(self), &mut s);
+        let arena = arena.arena_for(self);
+        if !arena.as_ptr().is_null() {
+            self.path.write_filename_to(arena, &mut s);
+        }
         s
     }
 
@@ -407,7 +421,10 @@ impl FileItem {
 
     pub fn relative_path(&self, arena: impl FFFStringStorage) -> String {
         let mut s = String::with_capacity(64);
-        self.path.write_to_string(arena.arena_for(self), &mut s);
+        let arena = arena.arena_for(self);
+        if !arena.as_ptr().is_null() {
+            self.path.write_to_string(arena, &mut s);
+        }
         s
     }
 
@@ -491,106 +508,33 @@ impl FileItem {
         self.access_frecency_score > 0 || self.git_status.is_some()
     }
 
-    /// Reads a fixed bytes count from the file optimized for quick speed of opening
-    #[inline]
-    pub(crate) fn read_trimmed_into_buf(
-        &self,
-        base_fd: i32,
-        base_path: &Path,
-        arena: ArenaPtr,
-        path_buf: &mut [u8; PATH_BUF_SIZE],
-        buf: &mut [u8],
-    ) -> usize {
-        #[cfg(unix)]
-        {
-            self.read_into_buf_unix(base_fd, base_path, arena, path_buf, buf)
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = base_fd;
-            self.read_into_buf_std(base_path, arena, path_buf, buf)
-        }
-    }
-
-    #[cfg(unix)]
-    fn read_into_buf_unix(
-        &self,
-        base_fd: libc::c_int,
-        base_path: &Path,
-        arena: ArenaPtr,
-        path_buf: &mut [u8; PATH_BUF_SIZE],
-        buf: &mut [u8],
-    ) -> usize {
-        let fd = if base_fd >= 0 {
-            let relative_path = self.write_relative_cstr(arena, path_buf);
-            // SAFETY: `relative_path` is NUL-terminated, `base_fd` is a
-            // valid directory descriptor owned by the caller.
-            unsafe { libc::openat(base_fd, relative_path.as_ptr(), libc::O_RDONLY) }
-        } else {
-            use std::os::unix::io::IntoRawFd;
-            let abs = self.write_absolute_path(arena, base_path, path_buf);
-            match std::fs::File::open(abs) {
-                Ok(f) => f.into_raw_fd(),
-                Err(e) => {
-                    tracing::error!(?e, "Failed to fopen file");
-                    return 0;
-                }
-            }
-        };
-        if fd < 0 {
-            return 0;
-        }
-
-        let mut filled = 0usize;
-        while filled < buf.len() {
-            // SAFETY: `fd` is an owned descriptor, `buf[filled..]` is a
-            // valid writable slice for `buf.len() - filled` bytes.
-            let n = unsafe {
-                libc::read(
-                    fd,
-                    buf[filled..].as_mut_ptr() as *mut libc::c_void,
-                    (buf.len() - filled) as libc::size_t,
-                )
-            };
-            if n <= 0 {
-                break;
-            }
-            filled += n as usize;
-        }
-
-        // SAFETY: matching close for the owned descriptor.
-        unsafe { libc::close(fd) };
-        filled
-    }
-
-    #[cfg(not(unix))]
-    fn read_into_buf_std(
+    // On an incomplete read, return the current size for the unfiltered search path.
+    pub(crate) fn read_for_index(
         &self,
         base_path: &Path,
         arena: ArenaPtr,
-        path_buf: &mut [u8; PATH_BUF_SIZE],
+        base_dir: Option<&std::fs::File>,
         buf: &mut [u8],
-    ) -> usize {
-        let abs = self.write_absolute_path(arena, base_path, path_buf);
-        let Ok(mut f) = std::fs::File::open(abs) else {
-            return 0;
-        };
-        let mut filled = 0usize;
-        while filled < buf.len() {
-            match f.read(&mut buf[filled..]) {
-                Ok(0) => break,
-                Ok(n) => filled += n,
-                Err(_) => return 0,
-            }
+    ) -> Result<(), u64> {
+        let mut file = self
+            .open_for_search(arena, base_path, base_dir)
+            .ok_or(self.size)?;
+        if file.read_exact(buf).is_ok() && matches!(file.read(&mut [0]), Ok(0)) {
+            return Ok(());
         }
-        filled
+        Err(file.metadata().map_or(self.size, |m| m.len()))
     }
 
     pub(crate) fn mark_definition_language(&mut self, filename: &str) {
-        let language = crate::definition::Language::from_filename(filename) as u8;
-        let flags = self.flags.get_mut();
-        *flags = (*flags & ((1 << FileItemFlags::LANGUAGE_SHIFT) - 1))
-            | (language << FileItemFlags::LANGUAGE_SHIFT);
+        self.set_definition_language(crate::definition::Language::from_filename(filename) as u8);
+    }
+
+    pub(crate) fn definition_language(&self) -> u8 {
+        self.state >> 4
+    }
+
+    pub(crate) fn set_definition_language(&mut self, language: u8) {
+        self.state = (self.state & 0x0f) | (language << 4);
     }
 
     /// Classify a returned match using the language recorded during indexing.
@@ -608,7 +552,7 @@ impl FileItem {
         let flags = self.flags.load(Ordering::Relaxed);
         flags & (FileItemFlags::BINARY | FileItemFlags::DELETED) == 0
             && crate::definition::is_definition_match(
-                flags >> FileItemFlags::LANGUAGE_SHIFT,
+                self.definition_language(),
                 line,
                 ranges,
                 fuzzy,
@@ -617,7 +561,7 @@ impl FileItem {
 
     #[inline]
     pub(crate) fn supports_definitions(&self) -> bool {
-        self.flags.load(Ordering::Relaxed) >> FileItemFlags::LANGUAGE_SHIFT != 0
+        self.definition_language() != 0
     }
 
     #[inline]
@@ -706,11 +650,20 @@ impl FileItem {
         }
     }
 
+    const NEEDS_STAT: u8 = 1;
+
+    pub(crate) fn size_needs_stat(&self) -> bool {
+        self.state & Self::NEEDS_STAT != 0
+    }
+    pub(crate) fn set_size_needs_stat(&mut self, value: bool) {
+        self.state = (self.state & !Self::NEEDS_STAT) | u8::from(value);
+    }
+
     /// Arena layer owning this file's path. `0` is the base scan, higher ids
     /// are overlay layers stacked in creation order.
     #[inline(always)]
     pub(crate) fn layer_id(&self) -> LayerId {
-        self.layer
+        (self.state & LAYER_MASK) >> LAYER_SHIFT
     }
 
     /// Moves the file onto `layer`. Only the picker may call this — the path
@@ -718,7 +671,7 @@ impl FileItem {
     #[inline]
     pub(crate) fn set_layer(&mut self, layer: LayerId) {
         debug_assert!((layer as usize) < crate::MAX_INDEX_LAYERS);
-        self.layer = layer;
+        self.state = (self.state & !LAYER_MASK) | (layer << LAYER_SHIFT);
         let flags = self.flags.get_mut();
         if layer == 0 {
             *flags &= !FileItemFlags::OVERFLOW;
@@ -737,25 +690,10 @@ impl FileItem {
     /// invalidating ensures a fresh read on the next access.
     #[cfg(not(target_os = "windows"))]
     pub fn invalidate_mmap(&mut self, budget: &ContentCacheBudget) {
-        if self.take_content().is_some() {
+        if self.content.clear() {
             budget.cached_count.fetch_sub(1, Ordering::Relaxed);
             budget.cached_bytes.fetch_sub(self.size, Ordering::Relaxed);
         }
-    }
-
-    #[cfg(not(target_os = "windows"))]
-    #[inline]
-    fn cached_content(&self) -> Option<&[u8]> {
-        let ptr = self.content.load(Ordering::Acquire);
-        // SAFETY: a non-null pointer is a leaked Box owned by this item until `take_content`.
-        (!ptr.is_null()).then(|| unsafe { (&*ptr).as_ref() })
-    }
-
-    #[cfg(not(target_os = "windows"))]
-    fn take_content(&mut self) -> Option<Box<memmap2::Mmap>> {
-        let ptr = self.content.swap(std::ptr::null_mut(), Ordering::AcqRel);
-        // SAFETY: non-null pointers always come from `Box::into_raw` in `get_cached_content`.
-        (!ptr.is_null()).then(|| unsafe { Box::from_raw(ptr) })
     }
 
     #[cfg(target_os = "windows")]
@@ -777,7 +715,6 @@ impl FileItem {
 
         if let Some(size) = new_size {
             self.size = size;
-            self.pending_binary = false;
         }
     }
 
@@ -786,8 +723,6 @@ impl FileItem {
     /// Returns `None` if the file is too large, empty, can't be opened, **or
     /// the cache budget is exhausted**. Callers that need content regardless
     /// of the budget should use [`get_content_for_search`].
-    ///
-    /// After the first call, this is lock-free (just an atomic load + pointer deref).
     ///
     /// On Windows we never back this cache — `memmap2` would require a full
     /// `std::fs::read` heap copy and the OS page cache already absorbs repeat
@@ -803,17 +738,14 @@ impl FileItem {
         None
     }
 
-    /// Returns a reference to a cached mmap of the file's contents.
-    ///
-    /// SAFETY-CRITICAL: callers must hold the picker read lock for as long as the returned slice is in use.
     #[cfg(not(target_os = "windows"))]
     pub(crate) fn get_cached_content(
         &self,
         arena: ArenaPtr,
         base_path: &Path,
         budget: &ContentCacheBudget,
-    ) -> Option<&[u8]> {
-        if let Some(content) = self.cached_content() {
+    ) -> Option<cache::Cached> {
+        if let Some(content) = self.content.get() {
             return Some(content);
         }
 
@@ -836,22 +768,11 @@ impl FileItem {
         // file updates; the only risk is SIGBUS on a concurrent truncate,
         // which the watcher mitigates by invalidating on modification.
         let mmap = unsafe { memmap2::Mmap::map(&file) }.ok()?;
-        let fresh = Box::into_raw(Box::new(mmap));
-        match self.content.compare_exchange(
-            std::ptr::null_mut(),
-            fresh,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => {
-                budget.cached_count.fetch_add(1, Ordering::Relaxed);
-                budget.cached_bytes.fetch_add(self.size, Ordering::Relaxed);
-            }
-            // Lost the race: another thread cached first, keep theirs.
-            Err(_) => drop(unsafe { Box::from_raw(fresh) }),
+        if self.content.install(mmap) {
+            budget.cached_count.fetch_add(1, Ordering::Relaxed);
+            budget.cached_bytes.fetch_add(self.size, Ordering::Relaxed);
         }
-
-        self.cached_content()
+        self.content.get()
     }
 
     // Uncached files remain searchable after the persistent cache budget fills.
@@ -860,7 +781,7 @@ impl FileItem {
     pub(crate) fn get_content_for_search<'a>(
         &'a self,
         buf: &'a mut Vec<u8>,
-        #[cfg_attr(target_os = "windows", allow(unused_variables))] mmap_slot: &'a mut MmapSlot,
+        #[cfg_attr(target_os = "windows", allow(unused_variables))] mmap_slot: &'a mut SearchMaps,
         arena: ArenaPtr,
         base_path: &Path,
         budget: &ContentCacheBudget,
@@ -872,7 +793,7 @@ impl FileItem {
         if self.is_binary() {
             return None;
         }
-        if self.size_needs_stat {
+        if self.size_needs_stat() {
             self.read_current_file(arena, base_path, base_dir, follow_symlinks, limit, buf)?;
             return (!detect_binary_content(buf)).then_some(buf.as_slice());
         }
@@ -883,11 +804,8 @@ impl FileItem {
 
         #[cfg(not(target_os = "windows"))]
         {
-            // Fast path: persistent cache hit (zero-copy). Safe here because
-            // grep callers hold the picker read lock for the lifetime of the
-            // returned slice — see [`Self::get_cached_content`] safety note.
             if let Some(cached) = self.get_cached_content(arena, base_path, budget) {
-                return self.searchable_contents(cached);
+                return Some(mmap_slot.cached.insert(cached));
             }
         }
 
@@ -896,8 +814,8 @@ impl FileItem {
         #[cfg(not(target_os = "windows"))]
         if self.size >= FRESH_MMAP_THRESHOLD {
             let mmap = unsafe { memmap2::Mmap::map(&file) }.ok()?;
-            let stored = mmap_slot.insert(mmap);
-            return self.searchable_contents(stored);
+            let stored = mmap_slot.fresh.insert(mmap);
+            return Some(stored);
         } else {
             let _ = (mmap_slot, arena);
         }
@@ -906,12 +824,7 @@ impl FileItem {
         buf.resize(len, 0);
 
         file.read_exact(buf).ok()?;
-        self.searchable_contents(buf)
-    }
-
-    #[inline]
-    fn searchable_contents<'a>(&self, content: &'a [u8]) -> Option<&'a [u8]> {
-        (!self.pending_binary || !detect_binary_content(content)).then_some(content)
+        Some(buf)
     }
 
     pub(crate) fn read_current_file(
@@ -1100,6 +1013,16 @@ fn open_file_at(
 pub type MmapSlot = Option<memmap2::Mmap>;
 #[cfg(target_os = "windows")]
 pub type MmapSlot = ();
+
+#[cfg(not(target_os = "windows"))]
+#[derive(Default)]
+pub(crate) struct SearchMaps {
+    fresh: MmapSlot,
+    cached: Option<cache::Cached>,
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) type SearchMaps = ();
 
 impl Constrainable for FileItem {
     #[inline]
@@ -1342,6 +1265,29 @@ mod content_cache_budget_tests {
     use super::*;
 
     #[test]
+    fn file_item_fits_48_bytes() {
+        #[cfg(all(target_pointer_width = "64", not(windows)))]
+        assert_eq!(size_of::<FileItem>(), 48);
+        assert!(size_of::<FileItem>() <= 48);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn cloned_files_do_not_share_cached_maps() {
+        let mut f = FileItem::new_raw(0, 0, 0, None, false);
+        let map = memmap2::MmapMut::map_anon(8192)
+            .unwrap()
+            .make_read_only()
+            .unwrap();
+        assert!(f.content.install(map));
+        assert!(f.clone().content.get().is_none());
+        let held = f.content.get().unwrap();
+        assert!(f.content.clear());
+        assert!(f.content.get().is_none());
+        assert_eq!(held.len(), 8192);
+    }
+
+    #[test]
     fn absolute_paths_preserve_the_complete_os_path_across_the_stack_limit() {
         let relative = "é.rs";
         let mut file = FileItem::new_raw(0, 0, 0, None, false);
@@ -1371,6 +1317,39 @@ mod content_cache_budget_tests {
 
     #[cfg(unix)]
     #[test]
+    fn parallel_cache_fill_and_invalidation_count_once() {
+        let root = tempfile::tempdir().unwrap();
+        let budget = ContentCacheBudget::default();
+        let path = "cached.txt";
+        let bytes = vec![42; MMAP_THRESHOLD as usize + 1];
+        std::fs::write(root.path().join(path), &bytes).unwrap();
+        let mut file = FileItem::new_raw(0, bytes.len() as u64, 0, None, false);
+        let (store, paths) = crate::simd_path::build_chunked_path_store_from_strings(
+            &[path.into()],
+            std::slice::from_ref(&file),
+        );
+        file.set_path(paths.into_iter().next().unwrap());
+        for _ in 0..2 {
+            std::thread::scope(|scope| {
+                for _ in 0..8 {
+                    scope.spawn(|| {
+                        let contents = file
+                            .get_cached_content(store.as_arena_ptr(), root.path(), &budget)
+                            .unwrap();
+                        assert_eq!(&contents[..], bytes.as_slice());
+                    });
+                }
+            });
+            assert_eq!(budget.cached_count.load(Ordering::Relaxed), 1);
+            assert_eq!(budget.cached_bytes.load(Ordering::Relaxed), file.size);
+            file.invalidate_mmap(&budget);
+            assert_eq!(budget.cached_count.load(Ordering::Relaxed), 0);
+            assert_eq!(budget.cached_bytes.load(Ordering::Relaxed), 0);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn uncached_search_reads_relative_and_absolute_paths() {
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir(root.path().join("nested")).unwrap();
@@ -1388,7 +1367,7 @@ mod content_cache_budget_tests {
             file.set_path(strings.into_iter().next().unwrap());
             for base_dir in [Some(&directory), None] {
                 let mut buf = Vec::new();
-                let mut mmap = MmapSlot::default();
+                let mut mmap = SearchMaps::default();
                 let actual = file
                     .get_content_for_search(
                         &mut buf,
@@ -1482,6 +1461,7 @@ mod definition_flag_tests {
                 for layer in 0..crate::MAX_INDEX_LAYERS as u8 {
                     let mut file = FileItem::new_raw(0, 0, 0, None, binary);
                     file.set_deleted(deleted);
+                    file.set_size_needs_stat(true);
                     file.set_layer(layer);
                     assert!(!file.supports_definitions());
                     for filename in ["file.rs", "file.py", "file.txt", "file.ml", "file.rs"] {
@@ -1489,6 +1469,7 @@ mod definition_flag_tests {
                         assert_eq!(file.is_binary(), binary);
                         assert_eq!(file.is_deleted(), deleted);
                         assert_eq!(file.layer_id(), layer);
+                        assert!(file.size_needs_stat());
                         assert_eq!(file.supports_definitions(), filename != "file.txt");
                     }
 

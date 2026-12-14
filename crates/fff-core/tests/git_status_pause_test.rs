@@ -170,6 +170,31 @@ fn symlinked_picker_base_preserves_status_and_recency() {
     assert_eq!(status_of(&shared, &alias, "file"), Some(Status::WT_DELETED));
 }
 
+#[test]
+fn snapshot_picker_refreshes_git_status_on_resume() {
+    let (_tmp, base) = init_repo();
+    fs::write(base.join("tracked.rs"), "original").unwrap();
+    git(&base, &["add", "-A"]);
+    git(&base, &["commit", "-m", "init", "--no-gpg-sign"]);
+    let options = || FilePickerOptions {
+        base_path: base.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let mut source = FilePicker::new(options()).unwrap();
+    source.collect_files().unwrap();
+    let snapshot = source.export_layer(0).unwrap();
+    fs::write(base.join("tracked.rs"), "modified file").unwrap();
+
+    let shared = SharedFilePicker::default();
+    shared.pause_git_status();
+    FilePicker::new_from_snapshot(shared.clone(), &SharedFrecency::noop(), options(), snapshot)
+        .unwrap();
+    assert_eq!(status_of(&shared, &base, "tracked.rs"), None);
+    shared.resume_git_status();
+    assert!(shared.wait_for_git_status(TIMEOUT));
+    assert!(is_modified(status_of(&shared, &base, "tracked.rs")));
+}
+
 fn start_picker(base: &Path, watch: bool) -> SharedFilePicker {
     start_picker_on(SharedFilePicker::default(), base, watch)
 }

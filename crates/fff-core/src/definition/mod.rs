@@ -47,8 +47,6 @@ mod tests {
             ("names.scala", "extension (value: user_file)", false),
             ("names.swift", "public struct user_file {", true),
             ("names.swift", "extension user_file {", false),
-            ("names.rb", "def self.user_file?", true),
-            ("names.rb", "def user_file.other", false),
             ("names.ex", "defp user_file?(arg) do", true),
             ("names.ex", "defimpl user_file, for: Other do", false),
             ("names.zig", "pub const user_file = struct {", true),
@@ -59,11 +57,12 @@ mod tests {
             ("names.sh", "echo user_file", false),
             ("names.ml", "type 'a user_file = 'a list", true),
             ("names.ml", "let other = user_file value", false),
-            ("names.hs", "user_file :: Int -> Int", true),
         ] {
             let start = line.find("user_file").unwrap() as u32;
             let ranges = [(start, start + 9)];
-            let language = Language::from_filename(filename) as u8;
+            let language = Language::from_filename(filename);
+            assert!(language != Language::Unsupported, "{filename}");
+            let language = language as u8;
             for fuzzy in [false, true] {
                 assert_eq!(
                     is_definition_match(language, line.as_bytes(), &ranges, fuzzy),

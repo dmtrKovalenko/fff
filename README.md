@@ -348,6 +348,43 @@ Both `file_search` and `content_search` honour an optional `cwd` field. The firs
 - Invalid or non-existent `cwd` paths return an empty result and emit an error via `vim.notify`.
 - A `cwd` inside a linked git worktree shares frecency and query history with the main checkout, so new worktrees don't start cold.
 
+### Persisting index
+
+Add this to your Neovim config before FFF initializes. The first session scans
+the working directory. On exit, FFF atomically replaces the project's saved
+index with the completed base scan. Later sessions load it from disk.
+
+```lua
+local root = vim.fn.getcwd()
+local dir = vim.fn.stdpath('cache') .. '/fff/indexes'
+local index = dir .. '/' .. vim.fn.sha256(root) .. '.fff'
+vim.fn.mkdir(dir, 'p')
+
+local config = vim.g.fff or {}
+config.base_path = root
+config.mapped_index = vim.fn.filereadable(index) == 1 and index or nil
+vim.g.fff = config
+
+vim.api.nvim_create_autocmd('VimLeavePre', {
+  group = vim.api.nvim_create_augroup('FFFSaveIndex', { clear = true }),
+  callback = function()
+    local fff = package.loaded['fff.fuzzy']
+    if not fff or require('fff.conf').get().base_path ~= root then return end
+    local ok, progress = pcall(fff.get_scan_progress)
+    if not ok or progress.is_scanning then return end
+
+    local saved, err = pcall(require('fff').save_index, index)
+    if not saved then vim.notify(tostring(err), vim.log.levels.WARN) end
+  end,
+})
+```
+
+If FFF rejects the saved index, it reports the error and scans the directory.
+Mapped mode uses a fixed file list and disables the watcher. Saving the base
+scan excludes session changes. To pick up new or removed files, delete the
+project's `.fff` file after quitting Neovim and reopen the project. Rebuild
+the index the same way after changing FFF builds. Only load snapshots you trust.
+
 ### Autocmds
 
 The picker fires `User` autocmds when it opens and closes. `FFFOpen` runs with the prompt window focused, `FFFClose` runs after every picker window is gone — so hide global UI, not window-local options of the picker itself:
@@ -375,6 +412,7 @@ Defaults are sensible. Override only what you care about.
 ```lua
 require('fff').setup({
   base_path = vim.fn.getcwd(),
+  mapped_index = nil, -- optional saved .fff index for this directory
   prompt = '🪿 ',
   title = 'FFFiles',
   max_results = 100,
@@ -542,7 +580,7 @@ Definition filtering occurs before page and per-file result limits. A timed-out 
 
 Definition classification accepts source lines up to 256 bytes, including indentation and excluding line endings. Longer lines stay ordinary matches and are excluded from `definition_only`. The limit uses the original source bytes, regardless of display truncation or whitespace trimming. For multiline regex matches, it applies to the first physical line.
 
-Supported language families are Rust, Python, Go, JavaScript/TypeScript, Lua, C/C++/Objective-C, Java/C#/Dart/Groovy, Kotlin, Scala, Swift, Ruby, Elixir, Zig, PHP, shell, OCaml/ReScript/F#, and Haskell. The byte-keyword rules in [`definition/languages.rs`](crates/fff-core/src/definition/languages.rs) compile into per-language checkers. Each checker has fixed grammar constants and returns a boolean without a runtime rule dispatcher. Language detection checks at most the last eight filename bytes against a compile-time suffix table. Unknown extensions and extensionless filenames are not classified. `definition_only` excludes them before sorting, pagination, or content reads, and preserves explicit file constraints on empty results.
+Supported language families are Rust, Python, Go, JavaScript/TypeScript, Lua, C/C++/Objective-C, Java/C#/Dart/Groovy, Kotlin, Scala, Swift, Elixir, Zig, PHP, shell, and OCaml/ReScript/F#. The byte-keyword rules in [`definition/languages.rs`](crates/fff-core/src/definition/languages.rs) compile into per-language checkers. Each checker has fixed grammar constants and returns a boolean without a runtime rule dispatcher. Language detection checks at most the last eight filename bytes against a compile-time suffix table. Unknown extensions and extensionless filenames are not classified. `definition_only` excludes them before sorting, pagination, or content reads, and preserves explicit file constraints on empty results.
 
 Identifier scanning uses compile-time byte tables for short tokens, then checks 16 bytes at a time with NEON on little-endian ARM64 or SSE2 on x86-64. Other targets use the scalar table. Loads stay within the source slice, including the final partial block. The parser uses `memchr` for quotes and bracket groups and does not allocate.
 
@@ -705,8 +743,7 @@ const ready = await finder.value.waitForIndexReady(10_000);
 if (!ready.ok) throw new Error(ready.error);
 if (!ready.value) throw new Error("Indexing timed out");
 
-const built = FileFinder.buildLayerFile(["build/out/a.js", "build/out/b.js"], "/tmp/prebuilt.fff");
-if (!built.ok) throw new Error(built.error);
+// Attach an index previously saved from a different tree.
 const layer = finder.value.loadLayer("/tmp/prebuilt.fff");
 if (!layer.ok) throw new Error(layer.error);
 
@@ -897,19 +934,42 @@ FffResult *res = fff_glob(handle, "**/*.rs", "", 0, 0, 100);
 
 ### Index layers
 
-`fff_layer_create` / `fff_layer_add_paths` append paths the scanner can't see;
-`fff_layer_save` writes any layer (0 = base scan) to a file and
-`fff_layer_load` attaches it back as a sealed overlay. Layer IDs never change, and the
-watcher writes only to layer 1. `fff_base_load` installs
-it as the base scan in the background (wait with `fff_wait_for_scan`).
-`fff_layer_build` packs a layer file without an instance. Pass NUL-terminated UTF-8 paths in one buffer, with optional parallel `sizes` / `modified` arrays (NULL to omit).
+Save a scan with `fff_layer_save` (layer 0). Attach a saved file with
+`fff_layer_load` or `fff_layer_map`. Layers 2 and 3 are immutable snapshots.
+Layer 1 holds new paths. Existing paths take precedence on import.
+Use `fff_base_load` to replace the base scan and `fff_wait_for_scan` before searching.
 
-```c
-const char paths[] = "build/out/a.js\0build/out/b.js";
-struct FffResult *added = fff_layer_add_paths(handle, paths, sizeof(paths), NULL, NULL, 2);
-if (!added->success) fprintf(stderr, "%s\n", added->error);
-fff_free_result(added);
+### Open a saved directory index
+
+Save the base scan outside the indexed tree. Snapshots store relative paths,
+so open them with the same project root. For Neovim, see [Persisting index](#persisting-index).
+
+Node and Bun can open the same file and search immediately.
+
+```ts
+// In a normal finder, after waitForIndexReady(), call finder.saveLayer(0, indexPath).
+const result = FileFinder.openMapped("/path/to/project", indexPath);
+if (!result.ok) throw new Error(result.error);
+try {
+  console.log(result.value.fileSearch("src/main"));
+} finally {
+  result.value.destroy();
+}
 ```
+
+Only map an intact snapshot saved by this build on the same platform. FFF checks the
+archive structure but trusts the path records. Corrupt records can crash the process.
+The mapped finder uses the saved file list without walking or watching the directory.
+Grep reads current file contents under the supplied root. To add a mapped overlay to
+a running Node or Bun finder, use `finder.mapLayer(indexPath)`. The C equivalents
+are `fff_open_mapped_index` and `fff_layer_map`. Rust callers can pass
+`LayerSnapshot::map` to `import_base` or `import_layer`.
+
+The chunked paths and their index table are file-backed. Each finder owns its mutable
+file and directory metadata. Publish changes with `saveLayer`,
+`save_index`, or atomic rename. Writing to or truncating a mapped file can crash the process.
+An open finder keeps its original snapshot after replacement. Mapped indices require a
+little-endian host.
 
 ### Notes
 
