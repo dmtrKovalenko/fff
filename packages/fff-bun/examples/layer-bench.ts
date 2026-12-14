@@ -1,6 +1,13 @@
 #!/usr/bin/env bun
 import { performance } from "node:perf_hooks";
-import { mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync, readFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+  readFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { FileFinder, type Result } from "../src/index";

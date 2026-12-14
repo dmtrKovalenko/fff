@@ -1993,7 +1993,8 @@ impl FilePicker {
         if pos < sync.indexable_count
             && let Some(overlay) = &sync.bigram_overlay
         {
-            // Restored paths must use the checked reader. Bypass stale filters until reindexing.
+            // Restored paths keep needs_stat for checked reads. After an edit, bypass
+            // the old bigrams until a full scan rebuilds the content index.
             let keys = if restored {
                 None
             } else {
