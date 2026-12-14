@@ -346,12 +346,19 @@ fn detached_paths_are_checked_after_a_rescan() {
 
     // The rescan rebuilds the session layer, so the copies no longer resolve.
     picker.collect_files().expect("rescan");
+    assert!(file.relative_path(&picker).is_empty());
+    assert!(file.file_name(&picker).is_empty());
+    assert!(file.dir_str(&picker).is_empty());
     assert!(
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| file.relative_path(&picker)))
-            .is_err()
+        file.absolute_path(&picker, root.path())
+            .as_os_str()
+            .is_empty()
     );
+    assert!(dir.relative_path(&picker).is_empty());
+    assert!(dir.dir_name(&picker).is_empty());
     assert!(
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| dir.relative_path(&picker)))
-            .is_err()
+        dir.absolute_path(&picker, root.path())
+            .as_os_str()
+            .is_empty()
     );
 }

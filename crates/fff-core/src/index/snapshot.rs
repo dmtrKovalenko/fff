@@ -553,18 +553,9 @@ fn read_chunked<'a>(
     let index_offset = cur.u32()?;
     let byte_len = cur.u16()?;
     let path = ChunkedString::new(index_offset, byte_len, 0);
-    let start = index_offset as usize;
-    let len = byte_len as usize;
-    let indices = start
-        .checked_add(path.chunk_count())
-        .and_then(|end| indices.get(start..end))
-        .filter(|_| len < PATH_BUF_SIZE)
-        .ok_or(Error::LayerFormat("inconsistent path record"))?;
-    for (out, &index) in buf[..len].chunks_mut(SIMD_CHUNK_BYTES).zip(indices) {
-        out.copy_from_slice(&chunks[index as usize].0[..out.len()]);
-    }
-    let text =
-        std::str::from_utf8(&buf[..len]).map_err(|_| Error::LayerFormat("path is not utf-8"))?;
+    let text = path
+        .checked_str(chunks, indices, &mut buf[..PATH_BUF_SIZE - 1])
+        .ok_or(Error::LayerFormat("invalid path record or UTF-8"))?;
     Ok((path, text))
 }
 

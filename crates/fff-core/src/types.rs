@@ -19,10 +19,10 @@ use fff_query_parser::{FFFQuery, FuzzyQuery, Location};
 /// implements as a deduplicated 16-bytes alined heap
 /// can be stored in RAM or on disk
 pub trait FFFStringStorage {
-    /// Resolve the arena for a [`FileItem`] (handles base vs overflow split).
+    /// A picker returns a null arena if a clone no longer resolves in its layer.
     fn arena_for(&self, file: &FileItem) -> ArenaPtr;
 
-    /// Resolve the arena for a directory from this index.
+    /// A picker returns a null arena for an unresolvable directory clone.
     fn arena_for_dir(&self, dir: &DirItem) -> ArenaPtr {
         self.arena_for_layer(dir.layer_id())
     }
@@ -209,8 +209,10 @@ impl DirItem {
     /// Relative dir path as owned String (cold path).
     pub fn relative_path(&self, arena: impl FFFStringStorage) -> String {
         let mut out = String::new();
-        self.path
-            .write_to_string(arena.arena_for_dir(self), &mut out);
+        let arena = arena.arena_for_dir(self);
+        if !arena.as_ptr().is_null() {
+            self.path.write_to_string(arena, &mut out);
+        }
         out
     }
 
@@ -219,7 +221,7 @@ impl DirItem {
         out.clear();
         let total = self.path.byte_len as usize;
         let offset = self.last_segment_offset as usize;
-        if offset >= total {
+        if offset >= total || arena.as_ptr().is_null() {
             return;
         }
         // Read the full path, then slice from last_segment_offset
@@ -237,6 +239,10 @@ impl DirItem {
 
     /// A path = base_path + "/" + relative. Cold path, allocates.
     pub fn absolute_path(&self, arena: impl FFFStringStorage, base_path: &Path) -> PathBuf {
+        let arena = arena.arena_for_dir(self);
+        if arena.as_ptr().is_null() {
+            return PathBuf::new();
+        }
         let rel = self.relative_path(arena);
         if rel.is_empty() {
             base_path.to_path_buf()
@@ -282,7 +288,7 @@ pub struct FileItem {
     pub(crate) path: crate::simd_path::ChunkedString,
     pub(crate) parent_dir_index: u32,
     flags: AtomicU8,
-    // Bits 0–1 track deferred work, 2–3 select the layer, 4–7 identify the language.
+    // Bit 0 marks a deferred stat, 2–3 select the layer, 4–7 identify the language.
     state: u8,
     #[cfg(not(target_os = "windows"))]
     content: cache::Handle,
@@ -362,14 +368,17 @@ impl FileItem {
     /// Returns an absolute path of the file
     pub fn absolute_path(&self, arena: impl FFFStringStorage, base_path: &Path) -> PathBuf {
         let mut buf = [0u8; PATH_BUF_SIZE];
-        let rel = self.path.read_to_buf(arena.arena_for(self), &mut buf);
+        let arena = arena.arena_for(self);
+        if arena.as_ptr().is_null() {
+            return PathBuf::new();
+        }
+        let rel = self.path.read_to_buf(arena, &mut buf);
         base_path.join(rel)
     }
 
     pub(crate) fn prepare_for_restore(&mut self, arena: ArenaPtr, scratch: &mut String) {
         // Content may differ between worktrees. Grep checks the current bytes on demand.
         self.set_size_needs_stat(true);
-        self.set_pending_binary(false);
         if self.is_binary() {
             let name = self.path.filename_str(arena, scratch);
             self.set_binary(crate::file_picker::is_known_binary_extension_basename(name));
@@ -386,7 +395,10 @@ impl FileItem {
 
     pub fn dir_str(&self, arena: impl FFFStringStorage) -> String {
         let mut s = String::with_capacity(64);
-        self.path.write_dir_to(arena.arena_for(self), &mut s);
+        let arena = arena.arena_for(self);
+        if !arena.as_ptr().is_null() {
+            self.path.write_dir_to(arena, &mut s);
+        }
         s
     }
 
@@ -396,7 +408,10 @@ impl FileItem {
 
     pub fn file_name(&self, arena: impl FFFStringStorage) -> String {
         let mut s = String::with_capacity(32);
-        self.path.write_filename_to(arena.arena_for(self), &mut s);
+        let arena = arena.arena_for(self);
+        if !arena.as_ptr().is_null() {
+            self.path.write_filename_to(arena, &mut s);
+        }
         s
     }
 
@@ -406,7 +421,10 @@ impl FileItem {
 
     pub fn relative_path(&self, arena: impl FFFStringStorage) -> String {
         let mut s = String::with_capacity(64);
-        self.path.write_to_string(arena.arena_for(self), &mut s);
+        let arena = arena.arena_for(self);
+        if !arena.as_ptr().is_null() {
+            self.path.write_to_string(arena, &mut s);
+        }
         s
     }
 
@@ -621,20 +639,12 @@ impl FileItem {
     }
 
     const NEEDS_STAT: u8 = 1;
-    const PENDING_BINARY: u8 = 2;
 
     pub(crate) fn size_needs_stat(&self) -> bool {
         self.state & Self::NEEDS_STAT != 0
     }
     pub(crate) fn set_size_needs_stat(&mut self, value: bool) {
         self.state = (self.state & !Self::NEEDS_STAT) | u8::from(value);
-    }
-
-    pub(crate) fn pending_binary(&self) -> bool {
-        self.state & Self::PENDING_BINARY != 0
-    }
-    pub(crate) fn set_pending_binary(&mut self, value: bool) {
-        self.state = (self.state & !Self::PENDING_BINARY) | (u8::from(value) << 1);
     }
 
     /// Arena layer owning this file's path. `0` is the base scan, higher ids
@@ -693,7 +703,6 @@ impl FileItem {
 
         if let Some(size) = new_size {
             self.size = size;
-            self.set_pending_binary(false);
         }
     }
 
@@ -784,7 +793,7 @@ impl FileItem {
         #[cfg(not(target_os = "windows"))]
         {
             if let Some(cached) = self.get_cached_content(arena, base_path, budget) {
-                return self.searchable_contents(mmap_slot.cached.insert(cached));
+                return Some(mmap_slot.cached.insert(cached));
             }
         }
 
@@ -794,7 +803,7 @@ impl FileItem {
         if self.size >= FRESH_MMAP_THRESHOLD {
             let mmap = unsafe { memmap2::Mmap::map(&file) }.ok()?;
             let stored = mmap_slot.fresh.insert(mmap);
-            return self.searchable_contents(stored);
+            return Some(stored);
         } else {
             let _ = (mmap_slot, arena);
         }
@@ -803,12 +812,7 @@ impl FileItem {
         buf.resize(len, 0);
 
         file.read_exact(buf).ok()?;
-        self.searchable_contents(buf)
-    }
-
-    #[inline]
-    fn searchable_contents<'a>(&self, content: &'a [u8]) -> Option<&'a [u8]> {
-        (!self.pending_binary() || !detect_binary_content(content)).then_some(content)
+        Some(buf)
     }
 
     pub(crate) fn read_current_file(
@@ -1446,7 +1450,6 @@ mod definition_flag_tests {
                     let mut file = FileItem::new_raw(0, 0, 0, None, binary);
                     file.set_deleted(deleted);
                     file.set_size_needs_stat(true);
-                    file.set_pending_binary(true);
                     file.set_layer(layer);
                     assert!(!file.supports_definitions());
                     for filename in ["file.rs", "file.py", "file.txt", "file.ml", "file.rs"] {
@@ -1455,7 +1458,6 @@ mod definition_flag_tests {
                         assert_eq!(file.is_deleted(), deleted);
                         assert_eq!(file.layer_id(), layer);
                         assert!(file.size_needs_stat());
-                        assert!(file.pending_binary());
                         assert_eq!(file.supports_definitions(), filename != "file.txt");
                     }
 

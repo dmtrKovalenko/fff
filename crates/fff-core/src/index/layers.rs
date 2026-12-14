@@ -128,6 +128,10 @@ impl LayerStack {
             .map_or_else(ArenaPtr::null, ChunkedPathStoreBuilder::as_arena_ptr)
     }
 
+    pub fn session(&self) -> Option<&ChunkedPathStoreBuilder> {
+        self.session.as_ref()
+    }
+
     pub fn session_mut(&mut self) -> &mut ChunkedPathStoreBuilder {
         self.session
             .get_or_insert_with(|| ChunkedPathStoreBuilder::new(MAX_OVERFLOW_FILES))

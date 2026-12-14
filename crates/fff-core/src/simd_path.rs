@@ -174,6 +174,22 @@ impl ChunkedString {
         unsafe { core::slice::from_raw_parts(arena.indices.add(self.index_offset as usize), count) }
     }
 
+    // A decoded or cloned descriptor must be checked before using pointer-based readers.
+    pub(crate) fn checked_str<'a>(
+        &self,
+        chunks: &[SimdChunk],
+        indices: &[u32],
+        buf: &'a mut [u8],
+    ) -> Option<&'a str> {
+        let start = self.index_offset as usize;
+        let indices = indices.get(start..start.checked_add(self.chunk_count())?)?;
+        let text = buf.get_mut(..self.byte_len as usize)?;
+        for (out, &index) in text.chunks_mut(SIMD_CHUNK_BYTES).zip(indices) {
+            out.copy_from_slice(&chunks.get(index as usize)?.0[..out.len()]);
+        }
+        std::str::from_utf8(text).ok()
+    }
+
     #[inline]
     pub fn index_offset(&self) -> u32 {
         self.index_offset
@@ -412,6 +428,10 @@ impl ChunkedPathStoreBuilder {
             indices: Vec::with_capacity(est_indices),
             chunk_dedup: AHashMap::with_capacity(est_indices / 2),
         }
+    }
+
+    pub(crate) fn parts(&self) -> (&[SimdChunk], &[u32]) {
+        (&self.arena, &self.indices)
     }
 
     pub fn finish(self) -> ChunkedPathStore {

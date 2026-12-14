@@ -122,7 +122,6 @@ pub(crate) struct FileSync {
     /// scan-built region, `dirs[base_dirs_count..]` holds watcher-appended dirs.
     dirs: StableVec<DirItem>,
     base_dirs_count: usize,
-    shadowed_base_files: Vec<usize>,
     /// Number of dirs with at least one live file (mirrors `live_count`).
     live_dirs_count: usize,
     /// Overlay layers stacked on the base arena. Each layer owns a contiguous
@@ -144,7 +143,6 @@ impl FileSync {
             indexable_count: 0,
             base_count: 0,
             live_count: 0,
-            shadowed_base_files: Vec::new(),
             dirs: StableVec::from_vec_with_reserve(Vec::new(), MAX_OVERFLOW_FILES),
             base_dirs_count: 0,
             live_dirs_count: 0,
@@ -179,6 +177,25 @@ impl FileSync {
     #[inline]
     fn arena_for_file(&self, file: &FileItem) -> ArenaPtr {
         self.layer_arenas().get(file.layer_id())
+    }
+
+    fn checked_path<'a>(
+        &self,
+        layer: u8,
+        path: &crate::simd_path::ChunkedString,
+        buf: &'a mut [u8],
+    ) -> Option<&'a str> {
+        let (chunks, indices) = if layer == SESSION_LAYER {
+            self.layers.session()?.parts()
+        } else {
+            let store = if layer == 0 {
+                self.chunked_paths.as_ref()?
+            } else {
+                self.layers.sealed(layer)?
+            };
+            (store.chunks(), store.indices())
+        };
+        path.checked_str(chunks, indices, buf)
     }
 
     #[inline]
@@ -266,19 +283,14 @@ impl FileSync {
         let dir_rel = &relative_path[..parent_end];
         let filename = &relative_path[parent_end..];
 
-        // A tombstoned base slot loses to a layer entry for the same path,
-        // which a rescan leaves when an explicit path shows up on disk.
-        let base = find_dir(dir_rel)
-            .and_then(|dir_idx| self.find_base_file_index(dir_idx as u32, filename, arena));
-        if let Some(pos) = base
-            && !self.files[pos].is_deleted()
+        if let Some(pos) = find_dir(dir_rel)
+            .and_then(|dir_idx| self.find_base_file_index(dir_idx as u32, filename, arena))
         {
             return Some(pos);
         }
 
         let key = (dir_rel.as_bytes(), filename.as_bytes());
-        // A session edit shadows its original snapshot row.
-        for (start, end, id, layer_arena) in self.layers.file_ranges(files_end).into_iter().rev() {
+        for (start, end, id, layer_arena) in self.layers.file_ranges(files_end) {
             if start == end {
                 continue;
             }
@@ -304,7 +316,7 @@ impl FileSync {
             }
         }
 
-        base
+        None
     }
 
     fn find_base_file_index(&self, dir_idx: u32, filename: &str, arena: ArenaPtr) -> Option<usize> {
@@ -755,31 +767,41 @@ impl std::fmt::Debug for FilePicker {
 impl FFFStringStorage for &FilePicker {
     #[inline]
     fn arena_for(&self, file: &FileItem) -> crate::simd_path::ArenaPtr {
-        assert!(
-            self.get_files()
-                .as_ptr_range()
-                .contains(&std::ptr::from_ref(file))
-                || self
-                    .files_in_layer(file.layer_id())
-                    .iter()
-                    .any(|f| f.path == file.path),
-            "file path no longer belongs to this index"
-        );
+        if !self
+            .get_files()
+            .as_ptr_range()
+            .contains(&std::ptr::from_ref(file))
+        {
+            let sync = &self.sync_data;
+            let mut buf = [0; PATH_BUF_SIZE];
+            let current = sync
+                .checked_path(file.layer_id(), &file.path, &mut buf)
+                .and_then(|path| sync.find_relative_path_index(path))
+                .map(|i| &sync.files[i]);
+            if !current.is_some_and(|f| f.layer_id() == file.layer_id() && f.path == file.path) {
+                return ArenaPtr::null();
+            }
+        }
         self.sync_data.arena_for_file(file)
     }
 
     #[inline]
     fn arena_for_dir(&self, dir: &DirItem) -> crate::simd_path::ArenaPtr {
-        assert!(
-            self.sync_data
-                .dirs
-                .as_ptr_range()
-                .contains(&std::ptr::from_ref(dir))
-                || self.dirs_in_layer(dir.layer_id()).iter().any(|d| {
-                    d.path == dir.path && d.last_segment_offset() == dir.last_segment_offset()
-                }),
-            "directory path no longer belongs to this index"
-        );
+        let sync = &self.sync_data;
+        if !sync.dirs.as_ptr_range().contains(&std::ptr::from_ref(dir)) {
+            let mut buf = [0; PATH_BUF_SIZE];
+            let current = sync
+                .checked_path(dir.layer_id(), &dir.path, &mut buf)
+                .and_then(|path| sync.find_dir_index(path))
+                .map(|i| &sync.dirs[i]);
+            if !current.is_some_and(|d| {
+                d.layer_id() == dir.layer_id()
+                    && d.path == dir.path
+                    && d.last_segment_offset() == dir.last_segment_offset()
+            }) {
+                return ArenaPtr::null();
+            }
+        }
         self.arena_for_layer(dir.layer_id())
     }
 
@@ -1940,30 +1962,15 @@ impl FilePicker {
     }
 
     #[tracing::instrument(skip_all, fields(path = ?path), level = Level::DEBUG)]
-    fn handle_file_modify(&mut self, path: &Path, mut pos: usize) -> Option<&FileItem> {
+    fn handle_file_modify(&mut self, path: &Path, pos: usize) -> Option<&FileItem> {
         let Ok(metadata) = std::fs::metadata(path) else {
             self.tombstone_file(pos);
             return None;
         };
 
-        let original = &self.sync_data.files[pos];
-        if original.layer_id() != SESSION_LAYER
-            && (original.is_overflow() || original.size_needs_stat())
-        {
-            let copy = original.clone();
-            let relative = original.relative_path(&*self);
-            copy.set_deleted(false);
-            self.reserve_session_slot()?;
-            self.append_session_file(copy, &relative)?;
-            self.tombstone_file(pos);
-            pos = self.sync_data.files.len() - 1;
-        } else {
-            self.untombstone_file(pos);
-        }
-
-        let base = pos < self.sync_data.base_count;
-        let overlay = self.sync_data.bigram_overlay.as_ref().map(Arc::clone);
-        let (_arena, file) = self.sync_data.get_file_mut(pos)?;
+        self.untombstone_file(pos);
+        let sync = &mut self.sync_data;
+        let file = sync.files.get_mut(pos)?;
         let size = metadata.len();
         let modified_time = metadata
             .modified()
@@ -1973,31 +1980,26 @@ impl FilePicker {
 
         file.update_metadata(&self.cache_budget, modified_time, Some(size));
 
-        if file.size_needs_stat() {
+        let restored = file.size_needs_stat();
+        if restored {
             if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
                 file.set_binary(is_known_binary_extension_basename(name));
             }
-            return self.sync_data.files().get(pos);
-        }
-
-        // Re-classify binary status from current content (chunked, fixed
-        // buffer). Already-binary files are left alone.
-        if !file.is_binary() {
+        } else if !file.is_binary() {
             let mut chunk = [0u8; crate::types::BINARY_CLASSIFICATION_CHUNK_SIZE];
             file.detect_binary_per_byte(path, &mut chunk);
         }
 
-        // Indexable base-region files feed fresh content to the bigram overlay.
-        if base && let Some(ref overlay) = overlay {
-            let in_indexable = {
-                let guard = overlay.read();
-                pos < guard.base_file_count()
+        if pos < sync.indexable_count
+            && let Some(overlay) = &sync.bigram_overlay
+        {
+            // Restored paths must use the checked reader. Bypass stale filters until reindexing.
+            let keys = if restored {
+                None
+            } else {
+                read_overlay_bigrams(path, size)
             };
-
-            if in_indexable {
-                let bigrams = read_overlay_bigrams(path, size);
-                overlay.write().set_modified(pos, bigrams);
-            }
+            overlay.write().set_modified(pos, keys);
         }
 
         self.sync_data.files().get(pos)
@@ -2501,7 +2503,6 @@ impl FileSync {
             indexable_count,
             base_count,
             live_count: base_count,
-            shadowed_base_files: Vec::new(),
             dirs: StableVec::from_vec_with_reserve(dirs, MAX_OVERFLOW_FILES),
             base_dirs_count,
             live_dirs_count: base_dirs_count,

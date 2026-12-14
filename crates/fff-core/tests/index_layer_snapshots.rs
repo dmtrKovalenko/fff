@@ -171,8 +171,8 @@ fn imported_layer_is_searchable_and_sealed_lookups_work() {
     picker
         .handle_create_or_modify(&path)
         .expect("update indexed file");
-    assert_eq!(layer_paths(&picker, layer).len(), 2999);
-    assert_eq!(layer_paths(&picker, SESSION_LAYER), ["out/pkg7/mod2999.ts"]);
+    assert_eq!(layer_paths(&picker, layer).len(), 3000);
+    assert!(picker.files_in_layer(SESSION_LAYER).is_empty());
     assert_eq!(
         search_paths(&picker, "mod2999")
             .iter()
@@ -192,21 +192,19 @@ fn imported_layer_is_searchable_and_sealed_lookups_work() {
     picker
         .handle_create_or_modify(&fresh)
         .expect("update indexed file");
-    assert_eq!(layer_paths(&picker, layer).len(), 2999);
-    assert_eq!(
-        layer_paths(&picker, SESSION_LAYER),
-        ["out/pkg7/mod2999.ts", "out/pkg0/new.ts"]
-    );
+    assert_eq!(layer_paths(&picker, layer).len(), 3000);
+    assert_eq!(layer_paths(&picker, SESSION_LAYER), ["out/pkg0/new.ts"]);
     assert!(picker.remove_file_by_path(&path));
     picker.handle_create_or_modify(&path).unwrap();
-    assert_eq!(picker.files_in_layer(SESSION_LAYER).len(), 2);
+    assert_eq!(picker.files_in_layer(SESSION_LAYER).len(), 1);
+    assert_eq!(layer_paths(&picker, layer).len(), 3000);
     assert_eq!(
         picker
             .export_layer(SESSION_LAYER)
             .unwrap()
             .relative_paths()
             .collect::<Vec<_>>(),
-        ["out/pkg0/new.ts", "out/pkg7/mod2999.ts"]
+        ["out/pkg0/new.ts"]
     );
 }
 
@@ -399,7 +397,7 @@ fn export_base_before_scan_is_none_and_unknown_layer_fails() {
 
 #[cfg(any(feature = "libgit2", feature = "gitoxide"))]
 #[test]
-fn a_rescan_applies_worktree_git_status_to_the_live_overlay() {
+fn a_rescan_applies_git_status_to_the_base_file_that_replaced_an_import() {
     let tmp = TempDir::new().unwrap();
     let repo = git2::Repository::init(tmp.path()).unwrap();
     let mut picker = picker(tmp.path());
@@ -416,8 +414,8 @@ fn a_rescan_applies_worktree_git_status_to_the_live_overlay() {
     fs::write(&path, "different length").unwrap();
 
     picker.collect_files().unwrap();
-    let row = &picker.files_in_layer(layer)[0];
-    assert!(!row.is_deleted());
+    assert!(picker.files_in_layer(layer).is_empty());
+    let row = picker.get_file_by_path(&path).unwrap();
     assert!(
         row.git_status
             .unwrap()
@@ -426,26 +424,25 @@ fn a_rescan_applies_worktree_git_status_to_the_live_overlay() {
 }
 
 #[test]
-fn an_explicit_path_stays_in_its_layer_when_a_rescan_finds_it_on_disk() {
+fn rescans_keep_only_imported_paths_missing_from_the_base() {
     let tmp = TempDir::new().unwrap();
-    let out = TempDir::new().unwrap();
-    fs::write(tmp.path().join("scanned.rs"), "").unwrap();
+    let path = tmp.path().join("generated.rs");
     let mut picker = picker(tmp.path());
-    let layer = picker.import_layer(snapshot(&["generated.rs"])).unwrap();
+    let layer = picker
+        .import_layer(snapshot(&["generated.rs", "virtual.rs"]))
+        .unwrap();
 
-    fs::write(tmp.path().join("generated.rs"), "fn main() {}").unwrap();
+    fs::write(&path, "fn main() {}").unwrap();
     picker.collect_files().unwrap();
-    assert_eq!(layer_paths(&picker, layer), ["generated.rs"]);
-    assert_eq!(picker.files_in_layer(layer)[0].size, 12);
+    assert_eq!(layer_paths(&picker, 0), ["generated.rs"]);
+    assert_eq!(layer_paths(&picker, layer), ["virtual.rs"]);
     assert_eq!(search_paths(&picker, "generated"), ["generated.rs"]);
-    let saved = out.path().join("generated.fff");
-    picker.save_layer(layer, &saved).unwrap();
-    assert_eq!(LayerSnapshot::load(&saved).unwrap().file_count(), 1);
+    assert_eq!(picker.export_layer(layer).unwrap().file_count(), 1);
 
-    fs::remove_file(tmp.path().join("generated.rs")).unwrap();
+    fs::remove_file(&path).unwrap();
     picker.collect_files().unwrap();
-    assert_eq!(layer_paths(&picker, layer), ["generated.rs"]);
-    assert_eq!(search_paths(&picker, "generated"), ["generated.rs"]);
+    assert!(search_paths(&picker, "generated").is_empty());
+    assert_eq!(layer_paths(&picker, layer), ["virtual.rs"]);
 }
 
 #[test]

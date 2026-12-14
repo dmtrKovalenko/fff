@@ -900,14 +900,14 @@ FffResult *res = fff_glob(handle, "**/*.rs", "", 0, 0, 100);
 
 Save a scan with `fff_layer_save` (layer 0). Attach a saved file with
 `fff_layer_load` or `fff_layer_map`. Layers 2 and 3 are immutable snapshots.
-Only the session (layer 1) accepts watcher changes. Existing live paths take precedence.
+Layer 1 holds new paths. Existing paths take precedence on import.
 Use `fff_base_load` to replace the base scan and `fff_wait_for_scan` before searching.
 
 ### Open a saved directory index
 
 Save the base scan once, outside the indexed tree. In Neovim, run
 `:lua require('fff').save_index(vim.fn.stdpath('cache') .. '/project.fff')` after the scan finishes.
-On a later launch, set `vim.g.fff = { base_path = '/path/to/project', mapped_index = vim.fn.stdpath('cache') .. '/project.fff' }`
+Snapshots store relative paths. For the same project, set `vim.g.fff = { base_path = '/path/to/project', mapped_index = vim.fn.stdpath('cache') .. '/project.fff' }`
 before plugin initialization.
 
 Node and Bun can open the same file and search immediately.
@@ -931,7 +931,7 @@ are `fff_open_mapped_index` and `fff_layer_map`. Rust callers can pass
 
 The chunked paths and their index table are file-backed. Each finder owns its mutable
 file and directory metadata. Use a trusted index and publish changes with `saveLayer`,
-`save_index`, or atomic rename. In-place writes and truncation invalidate active mappings.
+`save_index`, or atomic rename. Writing to or truncating a mapped file can crash the process.
 An open finder keeps its original snapshot after replacement. Mapped indices require a
 little-endian host.
 

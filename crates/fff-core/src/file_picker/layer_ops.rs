@@ -130,20 +130,8 @@ impl FileSync {
                     None => continue,
                 },
             };
-            if let Some(idx) = self.lookup_relative_path(path, files_len) {
-                let existing = &self.files[idx];
-                if attach == Attach::Import || idx >= self.base_count || existing.is_deleted() {
-                    continue;
-                }
-                file.git_status = existing.git_status;
-                file.size = existing.size;
-                file.modified = existing.modified;
-                file.set_binary(existing.is_binary());
-                file.set_size_needs_stat(existing.size_needs_stat());
-                file.set_pending_binary(!existing.is_binary());
-                self.shadowed_base_files.push(idx);
-                existing.set_deleted(true);
-                self.live_count -= 1;
+            if self.lookup_relative_path(path, files_len).is_some() {
+                continue;
             }
 
             file.set_layer(id);
@@ -370,7 +358,6 @@ impl FileSync {
             indexable_count,
             base_count,
             live_count: base_count,
-            shadowed_base_files: Vec::new(),
             dirs: StableVec::from_vec_with_reserve(dirs, MAX_OVERFLOW_FILES),
             base_dirs_count,
             live_dirs_count: base_dirs_count,
@@ -438,28 +425,6 @@ impl FilePicker {
         info!(layer = id, added, "Imported index layer");
 
         Ok(id)
-    }
-
-    pub(crate) fn finish_adopted_binary_classification(&mut self) {
-        let sync = &mut self.sync_data;
-        let arena = sync.arena_base_ptr();
-        let mut buf = [0; PATH_BUF_SIZE];
-        for index in std::mem::take(&mut sync.shadowed_base_files) {
-            let base = &sync.files[index];
-            let binary = base.is_binary();
-            let path = base.path.read_to_buf(arena, &mut buf);
-            if let Some(slot) = sync.find_relative_path_index(path)
-                && let Some(file) = sync.files.get_mut(slot)
-                && file.pending_binary()
-            {
-                file.set_pending_binary(false);
-                file.set_binary(binary);
-            }
-        }
-    }
-
-    pub(crate) fn has_adopted_binary_classification(&self) -> bool {
-        !self.sync_data.shadowed_base_files.is_empty()
     }
 
     /// Opens a searchable snapshot without a directory walk, watcher, or background content index.

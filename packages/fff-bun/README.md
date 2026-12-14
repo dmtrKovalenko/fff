@@ -164,7 +164,7 @@ Notes:
 
 ## Index layers
 
-Layer 0 is the base scan. Layer 1 collects session changes. Layers 2 and 3
+Layer 0 is the base scan. Layer 1 holds new paths. Layers 2 and 3
 accept saved snapshots from other trees. Each snapshot is read-only and
 keeps its ID across rescans. Contents are read from the current tree.
 

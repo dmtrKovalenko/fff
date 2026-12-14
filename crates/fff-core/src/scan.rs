@@ -242,7 +242,6 @@ impl ScanJob {
         // 2. Populate the file list
         let scm_status_worker;
         let previous;
-        let classify_adopted;
         if let Ok(mut guard) = shared_picker.write()
             && let Some(picker) = guard.as_mut()
         {
@@ -256,7 +255,6 @@ impl ScanJob {
             }
             let live_count = sync.live_count;
             previous = picker.commit_new_sync(sync);
-            classify_adopted = picker.has_adopted_binary_classification();
             scm_status_worker = Arc::clone(&picker.scm_status_worker);
 
             if config.auto_cache_budget && !picker.has_explicit_cache_budget() {
@@ -311,12 +309,6 @@ impl ScanJob {
             && let Some(snap) = snapshot.as_ref()
         {
             Self::run_post_scan(&shared_picker, &signals, &config, snap, &known_text);
-            if classify_adopted
-                && let Ok(mut guard) = shared_picker.write()
-                && let Some(picker) = guard.as_mut().filter(|picker| signals.owns(picker))
-            {
-                picker.finish_adopted_binary_classification();
-            }
         }
 
         drop(snapshot); // SNAPSHOT SHOULD NOT BE USED AFTER THIS POINT
@@ -692,7 +684,7 @@ mod tests {
     }
 
     #[test]
-    fn post_scan_marks_the_live_overlay_binary() {
+    fn post_scan_classifies_the_base_file_that_replaced_an_import() {
         let root = tempfile::tempdir().unwrap();
         for enable_content_indexing in [false, true] {
             let path = root.path().join("payload.unknown");
@@ -718,7 +710,7 @@ mod tests {
                 .run();
             let guard = shared.read().unwrap();
             let file = guard.as_ref().unwrap().get_file_by_path(&path).unwrap();
-            assert!(file.is_overflow());
+            assert!(!file.is_overflow());
             assert!(file.is_binary());
             std::fs::remove_file(path).unwrap();
         }
