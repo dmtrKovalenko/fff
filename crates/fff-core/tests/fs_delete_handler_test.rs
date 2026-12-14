@@ -227,14 +227,16 @@ fn debounced_nonrecursive_detects_deletion() {
     let (dir, _tmp) = setup_temp_git_repo();
     let (tx, rx) = mpsc::channel();
 
-    let config = Config::default()
+    let notify_config = Config::default()
         .with_follow_symlinks(false)
         .with_event_kinds(EventKindMask::CORE);
 
     let mut debouncer: notify_debouncer_full::Debouncer<RecommendedWatcher, NoCache> =
         new_debouncer_opt(
-            Duration::from_millis(250),
-            Some(Duration::from_millis(125)),
+            notify_debouncer_full::Config::default()
+                .with_timeout(Duration::from_millis(50))
+                .with_tick_rate(Duration::from_millis(25))
+                .with_notify_config(notify_config),
             move |result: DebounceEventResult| {
                 if let Ok(events) = result {
                     for ev in events {
@@ -247,7 +249,6 @@ fn debounced_nonrecursive_detects_deletion() {
                 }
             },
             NoCache::new(),
-            config,
         )
         .unwrap();
 
