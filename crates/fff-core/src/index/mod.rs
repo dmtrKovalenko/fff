@@ -17,4 +17,6 @@ pub mod layers;
 
 pub(crate) mod path_index;
 
+mod content_signature;
 pub mod snapshot;
+pub(crate) use content_signature::ContentProbe;
