@@ -11,11 +11,29 @@ describe('mapped directory index', function()
     vim.fn.writefile({ 'original' }, root .. '/mapped_marker.rs')
     vim.g.fff =
       { base_path = root, frecency = { db_path = tmp .. '/frecency' }, history = { db_path = tmp .. '/history' } }
+    require('fff.conf').get().base_path = root
   end)
 
   after_each(function()
     fff.clear_cache('all')
     vim.fn.delete(tmp, 'rf')
+  end)
+
+  it('reports a rejected index and scans the directory', function()
+    local config = require('fff.conf').get()
+    config.mapped_index = index
+    vim.fn.writefile({ 'obsolete' }, index)
+    local notify = vim.notify
+    local reported = false
+    vim.notify = function(message, level)
+      if level == vim.log.levels.ERROR and message:find('Failed to open saved index', 1, true) then reported = true end
+    end
+    local ok, result = pcall(fff.file_search, 'mapped_marker', { wait_for_index_ms = 10000 })
+    vim.notify = notify
+    assert.is_true(ok, tostring(result))
+    assert.is_true(reported)
+    assert.is_nil(config.mapped_index)
+    assert.equals(1, #result.items)
   end)
 
   it('uses the saved file list and reads current contents', function()

@@ -349,6 +349,43 @@ Both `file_search` and `content_search` honour an optional `cwd` field. The firs
 - Invalid or non-existent `cwd` paths return an empty result and emit an error via `vim.notify`.
 - A `cwd` inside a linked git worktree shares frecency and query history with the main checkout, so new worktrees don't start cold.
 
+### Persisting index
+
+Add this to your Neovim config before FFF initializes. The first session scans
+the working directory. On exit, FFF atomically replaces the project's saved
+index with the completed base scan. Later sessions load it from disk.
+
+```lua
+local root = vim.fn.getcwd()
+local dir = vim.fn.stdpath('cache') .. '/fff/indexes'
+local index = dir .. '/' .. vim.fn.sha256(root) .. '.fff'
+vim.fn.mkdir(dir, 'p')
+
+local config = vim.g.fff or {}
+config.base_path = root
+config.mapped_index = vim.fn.filereadable(index) == 1 and index or nil
+vim.g.fff = config
+
+vim.api.nvim_create_autocmd('VimLeavePre', {
+  group = vim.api.nvim_create_augroup('FFFSaveIndex', { clear = true }),
+  callback = function()
+    local fff = package.loaded['fff.fuzzy']
+    if not fff or require('fff.conf').get().base_path ~= root then return end
+    local ok, progress = pcall(fff.get_scan_progress)
+    if not ok or progress.is_scanning then return end
+
+    local saved, err = pcall(require('fff').save_index, index)
+    if not saved then vim.notify(tostring(err), vim.log.levels.WARN) end
+  end,
+})
+```
+
+If FFF rejects the saved index, it reports the error and scans the directory.
+Mapped mode uses a fixed file list and disables the watcher. Saving the base
+scan excludes session changes. To pick up new or removed files, delete the
+project's `.fff` file after quitting Neovim and reopen the project. Rebuild
+the index the same way after changing FFF builds. Only load snapshots you trust.
+
 ### Autocmds
 
 The picker fires `User` autocmds when it opens and closes. `FFFOpen` runs with the prompt window focused, `FFFClose` runs after every picker window is gone — so hide global UI, not window-local options of the picker itself:
@@ -905,10 +942,8 @@ Use `fff_base_load` to replace the base scan and `fff_wait_for_scan` before sear
 
 ### Open a saved directory index
 
-Save the base scan once, outside the indexed tree. In Neovim, run
-`:lua require('fff').save_index(vim.fn.stdpath('cache') .. '/project.fff')` after the scan finishes.
-Snapshots store relative paths. For the same project, set `vim.g.fff = { base_path = '/path/to/project', mapped_index = vim.fn.stdpath('cache') .. '/project.fff' }`
-before plugin initialization.
+Save the base scan outside the indexed tree. Snapshots store relative paths,
+so open them with the same project root. For Neovim, see [Persisting index](#persisting-index).
 
 Node and Bun can open the same file and search immediately.
 
