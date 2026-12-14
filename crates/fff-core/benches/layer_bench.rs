@@ -69,6 +69,10 @@ fn bench_snapshot(c: &mut Criterion) {
             // SAFETY: this benchmark owns the snapshot and only replaces it between iterations.
             b.iter(|| black_box(unsafe { LayerSnapshot::map(&file) }.unwrap()))
         });
+        group.bench_function("map_unchecked", |b| {
+            // SAFETY: this benchmark just saved the snapshot and no other writer has access.
+            b.iter(|| black_box(unsafe { LayerSnapshot::map_unchecked(&file) }.unwrap()))
+        });
     }
 
     let target = tempfile::tempdir().unwrap();

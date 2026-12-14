@@ -178,7 +178,42 @@ impl LayerSnapshot {
     /// Keep the file contents immutable until every picker and snapshot using it is dropped.
     /// Publish updates with [`Self::save`] or atomic replacement. In-place writes and truncation are unsafe.
     pub unsafe fn map(path: impl AsRef<Path>) -> Result<Self, Error> {
-        let path = path.as_ref();
+        // SAFETY: the caller keeps the mapped file immutable.
+        let map = unsafe { Self::open_map(path.as_ref()) }?;
+        Self::decode(&map, Some(Arc::clone(&map)))
+    }
+
+    /// Maps a trusted snapshot without checking paths, parent links, or sort order.
+    /// # Safety
+    /// Use only intact snapshots saved by this build on this platform. Keep the file
+    /// immutable as for [`Self::map`]. Invalid path records can cause undefined behavior.
+    pub unsafe fn map_unchecked(path: impl AsRef<Path>) -> Result<Self, Error> {
+        // SAFETY: the caller guarantees that the snapshot is valid and immutable.
+        let map = unsafe { Self::open_map(path.as_ref()) }?;
+        let (data, mut snapshot) = Self::archive(&map, Some(Arc::clone(&map)))?;
+        let arena = snapshot.store.as_arena_ptr();
+        snapshot.dirs = data
+            .dirs
+            .iter()
+            .map(|dir| {
+                let path = disk_path(dir, dir.len.to_native());
+                DirItem::new(path, dir.last_segment.to_native())
+            })
+            .collect();
+        let mut scratch = String::new();
+        snapshot.files = data
+            .files
+            .iter()
+            .map(|record| {
+                let path = disk_path(&record.path, record.path.last_segment.to_native());
+                let name = path.filename_str(arena, &mut scratch);
+                restore_file(record, path.clone(), name)
+            })
+            .collect();
+        Ok(snapshot)
+    }
+
+    unsafe fn open_map(path: &Path) -> Result<Arc<memmap2::Mmap>, Error> {
         let io_err = |source| Error::LayerFile {
             path: path.to_owned(),
             source,
@@ -201,8 +236,9 @@ impl LayerSnapshot {
             )));
         }
         // SAFETY: the caller keeps this file immutable for the lifetime of the mapping.
-        let map = Arc::new(unsafe { memmap2::Mmap::map(&file) }.map_err(io_err)?);
-        Self::decode(&map, Some(Arc::clone(&map)))
+        unsafe { memmap2::Mmap::map(&file) }
+            .map(Arc::new)
+            .map_err(io_err)
     }
 
     pub fn write_to<W: Write>(&self, w: W) -> io::Result<u64> {
@@ -307,7 +343,10 @@ impl LayerSnapshot {
         Self::decode(&aligned, None)
     }
 
-    fn decode(bytes: &[u8], map: Option<Arc<memmap2::Mmap>>) -> Result<Self, Error> {
+    fn archive(
+        bytes: &[u8],
+        map: Option<Arc<memmap2::Mmap>>,
+    ) -> Result<(&ArchivedDiskSnapshot<'_>, Self), Error> {
         let data = rkyv::access::<ArchivedDiskSnapshot, ArchiveError>(bytes)
             .map_err(|_| Error::LayerFormat("invalid or obsolete snapshot, rebuild the index"))?;
         if data.format != FORMAT || data.label.len() > u16::MAX as usize {
@@ -339,13 +378,24 @@ impl LayerSnapshot {
                 data.indices.iter().map(|i| i.to_native()).collect(),
             )
         };
+        Ok((
+            data,
+            Self {
+                label,
+                layout,
+                store: Arc::new(store),
+                dirs: Vec::new(),
+                files: Vec::new(),
+            },
+        ))
+    }
+
+    fn decode(bytes: &[u8], map: Option<Arc<memmap2::Mmap>>) -> Result<Self, Error> {
+        let (data, snapshot) = Self::archive(bytes, map)?;
+        let store = &snapshot.store;
         let indices = store.indices();
         let chunks = store.chunks();
         let arena = store.as_arena_ptr();
-        if indices.iter().any(|&idx| idx as usize >= chunks.len()) {
-            return Err(Error::LayerFormat("chunk index out of range"));
-        }
-
         let mut dirs: Vec<DirItem> = Vec::new();
         dirs.try_reserve_exact(data.dirs.len())
             .map_err(|_| Error::LayerFormat("directory table too large"))?;
@@ -372,15 +422,11 @@ impl LayerSnapshot {
         }
 
         let mut sorted = true;
-        let mut partitioned = true;
         let mut files: Vec<FileItem> = Vec::new();
         files
             .try_reserve_exact(data.files.len())
             .map_err(|_| Error::LayerFormat("file table too large"))?;
         for record in data.files.iter() {
-            let size = record.size.to_native();
-            let modified = record.modified.to_native();
-            let binary = record.binary;
             let offset = record.path.last_segment.to_native();
             let parent_dir_index = record.parent.to_native();
             let parent = dirs
@@ -407,11 +453,7 @@ impl LayerSnapshot {
             }
 
             path.filename_offset = offset;
-            let mut file = FileItem::new_raw(offset, size, modified, None, binary);
-            file.set_size_needs_stat(size == 0);
-            file.mark_definition_language(text);
-            file.set_path(path);
-            file.parent_dir_index = parent_dir_index;
+            let file = restore_file(record, path, text);
             if let Some(prev) = previous {
                 let order = prev.parent_dir_index.cmp(&parent_dir_index).then_with(|| {
                     previous_buf[offset as usize..prev.path.byte_len as usize].cmp(name.as_bytes())
@@ -420,33 +462,55 @@ impl LayerSnapshot {
                     return Err(Error::LayerFormat("duplicate file path"));
                 }
                 sorted &= order.is_lt();
-                partitioned &= (!is_indexable(prev))
-                    .cmp(&!is_indexable(&file))
-                    .then(order)
-                    .is_lt();
+                let valid = match snapshot.layout {
+                    SnapshotLayout::Sorted => order.is_lt(),
+                    SnapshotLayout::BasePartitioned => (!is_indexable(prev))
+                        .cmp(&!is_indexable(&file))
+                        .then(order)
+                        .is_lt(),
+                    SnapshotLayout::Unsorted => true,
+                };
+                if !valid {
+                    return Err(Error::LayerFormat("file table out of order"));
+                }
             }
             files.push(file);
             std::mem::swap(&mut path_buf, &mut previous_buf);
         }
 
-        // A watcher may have changed a file's size or binary flag since the
-        // original scan. Never use a binary-search layout if its order changed.
         if !sorted {
-            check_duplicate_paths(&files, &store, partitioned)?;
+            check_duplicate_paths(
+                &files,
+                store,
+                snapshot.layout == SnapshotLayout::BasePartitioned,
+            )?;
         }
-        let layout = match layout {
-            SnapshotLayout::BasePartitioned if !partitioned => SnapshotLayout::Unsorted,
-            SnapshotLayout::Sorted if !sorted => SnapshotLayout::Unsorted,
-            other => other,
-        };
         Ok(Self {
-            label,
-            store: Arc::new(store),
             files,
             dirs,
-            layout,
+            ..snapshot
         })
     }
+}
+
+fn disk_path(record: &ArchivedDiskPath, filename: u16) -> ChunkedString {
+    ChunkedString::new(record.index.to_native(), record.len.to_native(), filename)
+}
+
+fn restore_file(record: &ArchivedDiskFile, path: ChunkedString, name: &str) -> FileItem {
+    let size = record.size.to_native();
+    let mut file = FileItem::new_raw(
+        path.filename_offset,
+        size,
+        record.modified.to_native(),
+        None,
+        record.binary,
+    );
+    file.set_size_needs_stat(size == 0);
+    file.mark_definition_language(name);
+    file.set_path(path);
+    file.parent_dir_index = record.parent.to_native();
+    file
 }
 
 // Only checked UTF-8 may enter the path store exposed to search. Normal path
@@ -457,7 +521,7 @@ fn read_chunked<'a>(
     indices: &[u32],
     buf: &'a mut [u8; PATH_BUF_SIZE],
 ) -> Result<(ChunkedString, &'a str), Error> {
-    let path = ChunkedString::new(record.index.to_native(), record.len.to_native(), 0);
+    let path = disk_path(record, 0);
     let text = path
         .checked_str(chunks, indices, &mut buf[..PATH_BUF_SIZE - 1])
         .ok_or(Error::LayerFormat("invalid path record or UTF-8"))?;
@@ -690,20 +754,28 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn layout_claims_are_checked_and_duplicate_file_records_are_rejected() {
+    fn checked_load_rejects_incorrect_layout_claims() {
         // A changed size can move the first file out of the indexable partition.
         let mut snap = snapshot(&["a", "b", "c"]);
         snap.files[0].size = 0;
         snap.layout = SnapshotLayout::BasePartitioned;
         let mut bytes = Vec::new();
         snap.write_to(&mut bytes).unwrap();
-        assert_eq!(
-            LayerSnapshot::from_bytes(&bytes).unwrap().layout(),
-            SnapshotLayout::Unsorted
-        );
+        assert!(matches!(
+            LayerSnapshot::from_bytes(&bytes),
+            Err(Error::LayerFormat("file table out of order"))
+        ));
 
         snap.layout = SnapshotLayout::Sorted;
         snap.files.rotate_right(1);
+        bytes.clear();
+        snap.write_to(&mut bytes).unwrap();
+        assert!(matches!(
+            LayerSnapshot::from_bytes(&bytes),
+            Err(Error::LayerFormat("file table out of order"))
+        ));
+
+        snap.layout = SnapshotLayout::Unsorted;
         bytes.clear();
         snap.write_to(&mut bytes).unwrap();
         assert_eq!(
@@ -810,6 +882,32 @@ pub(crate) mod tests {
 
     #[test]
     #[cfg(target_endian = "little")]
+    fn trusted_mapping_restores_the_same_paths_and_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("base.fff");
+        let original = snapshot(&["é/a.rs", "src/long-name-across-chunks.ts", "image.png"]);
+        original.save(&path).unwrap();
+        // SAFETY: this test owns the file and maps the unmodified output of save.
+        let (checked, trusted) = unsafe {
+            (
+                LayerSnapshot::map(&path).unwrap(),
+                LayerSnapshot::map_unchecked(&path).unwrap(),
+            )
+        };
+        assert!(matches!(&*trusted.store, ChunkedPathStore::Mapped { .. }));
+        assert!(checked.dir_paths().eq(trusted.dir_paths()));
+        assert!(checked.relative_paths().eq(trusted.relative_paths()));
+        for (a, b) in checked.files.iter().zip(&trusted.files) {
+            assert_eq!(a.supports_definitions(), b.supports_definitions());
+            assert_eq!(a.size_needs_stat(), b.size_needs_stat());
+        }
+        let mut encoded = Vec::new();
+        trusted.write_to(&mut encoded).unwrap();
+        assert_eq!(encoded, std::fs::read(path).unwrap());
+    }
+
+    #[test]
+    #[cfg(target_endian = "little")]
     fn mapping_keeps_the_original_paths_after_atomic_replacement() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("base.fff");
@@ -849,7 +947,7 @@ pub(crate) mod tests {
         // SAFETY: the test owns the file and leaves it unchanged.
         assert!(matches!(
             unsafe { LayerSnapshot::map(file) },
-            Err(Error::LayerFormat("chunk index out of range"))
+            Err(Error::LayerFormat("invalid path record or UTF-8"))
         ));
     }
 
