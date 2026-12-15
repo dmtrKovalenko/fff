@@ -1,5 +1,5 @@
 *fff.nvim.txt*
-                         For Neovim >= 0.10.0    Last change: 2026 November 19
+                         For Neovim >= 0.10.0    Last change: 2026 December 15
 
 ==============================================================================
 Table of Contents                                 *fff.nvim-table-of-contents*
@@ -167,6 +167,45 @@ first call to either function lazily initialises the picker at
 - A `cwd` inside a linked git worktree shares frecency and query history with the main checkout, so new worktrees don’t start cold.
 
 
+PERSISTING INDEX ~
+
+Add this to your Neovim config before FFF initializes. The first session scans
+the working directory. On exit, FFF atomically replaces the project’s saved
+index with the completed base scan. Later sessions load it from disk.
+
+>lua
+    local root = vim.fn.getcwd()
+    local dir = vim.fn.stdpath('cache') .. '/fff/indexes'
+    local index = dir .. '/' .. vim.fn.sha256(root) .. '.fff'
+    vim.fn.mkdir(dir, 'p')
+
+    local config = vim.g.fff or {}
+    config.base_path = root
+    config.mapped_index = vim.fn.filereadable(index) == 1 and index or nil
+    vim.g.fff = config
+
+    vim.api.nvim_create_autocmd('VimLeavePre', {
+      group = vim.api.nvim_create_augroup('FFFSaveIndex', { clear = true }),
+      callback = function()
+        local fff = package.loaded['fff.fuzzy']
+        if not fff or require('fff.conf').get().base_path ~= root then return end
+        local ok, progress = pcall(fff.get_scan_progress)
+        if not ok or progress.is_scanning then return end
+
+        local saved, err = pcall(require('fff').save_index, index)
+        if not saved then vim.notify(tostring(err), vim.log.levels.WARN) end
+      end,
+    })
+<
+
+If FFF rejects the saved index, it reports the error and scans the directory.
+Mapped mode uses a fixed file list and disables the watcher. Saving the base
+scan excludes session changes. To pick up new or removed files, delete the
+project’s `.fff` file after quitting Neovim and reopen the project. Rebuild
+the index the same way after changing FFF builds. Only load snapshots you
+trust.
+
+
 AUTOCMDS ~
 
 The picker fires `User` autocmds when it opens and closes. `FFFOpen` runs with
@@ -198,6 +237,7 @@ Defaults are sensible. Override only what you care about.
 >lua
     require('fff').setup({
       base_path = vim.fn.getcwd(),
+      mapped_index = nil, -- optional saved .fff index for this directory
       prompt = '🪿 ',
       title = 'FFFiles',
       max_results = 100,
@@ -386,8 +426,8 @@ regardless of display truncation or whitespace trimming. For multiline regex
 matches, it applies to the first physical line.
 
 Supported language families are Rust, Python, Go, JavaScript/TypeScript, Lua,
-C/C++/Objective-C, Java/C#/Dart/Groovy, Kotlin, Scala, Swift, Elixir,
-Zig, PHP, shell, and OCaml/ReScript/F#. The byte-keyword rules in
+C/C++/Objective-C, Java/C#/Dart/Groovy, Kotlin, Scala, Swift, Elixir, Zig, PHP,
+shell, and OCaml/ReScript/F#. The byte-keyword rules in
 `definition/languages.rs` <crates/fff-core/src/definition/languages.rs> compile
 into per-language checkers. Each checker has fixed grammar constants and
 returns a boolean without a runtime rule dispatcher. Language detection checks
@@ -560,7 +600,7 @@ Customise the panel via `hl`:
 
 FILE FILTERING ~
 
-FFF honours `.gitignore`. For picker-only ignores that do not touch git, add a
+FFF honours `.gitignore`. For picker-only ignores that do not touch Git, add a
 sibling `.ignore` file:
 
 >gitignore
