@@ -4,7 +4,7 @@ class FffMcp < Formula
   desc "Fast file search toolkit for AI agents (MCP server)"
   homepage "https://github.com/dmtrKovalenko/fff"
   license "MIT"
-  version "0.12.0"
+  version "0.12.1"
 
   LIVECHECK_REPO = "dmtrKovalenko/fff".freeze
   RELEASE_BASE = "https://github.com/dmtrKovalenko/fff/releases/download".freeze
@@ -12,24 +12,24 @@ class FffMcp < Formula
   on_macos do
     on_arm do
       url "#{RELEASE_BASE}/v#{version}/fff-mcp-aarch64-apple-darwin"
-      sha256 "92abf7f7b9d3621223c6860ae47e205e350a66ac2737bc21eb17468ebc17dc15"
+      sha256 "a4516eed7c82bcfef6e72b59f63d67d09e2c8e07d010d06897962a709b76ed7a"
     end
 
     on_intel do
       url "#{RELEASE_BASE}/v#{version}/fff-mcp-x86_64-apple-darwin"
-      sha256 "e36857e172325784152532f2d75ba7816686ecb26d49b80637f0200da3ce7a0c"
+      sha256 "f23fad62d65c85b0f9a970e619ef4b5e66da325cc73908927b429709c77cf64d"
     end
   end
 
   on_linux do
     on_arm do
       url "#{RELEASE_BASE}/v#{version}/fff-mcp-aarch64-unknown-linux-gnu"
-      sha256 "ef083338331ac27caca1bac9c6724a718da252d500e0e406a9136ec377b35b77"
+      sha256 "c156bc71dca1d63c3954947806f63613c241839aea1049773b0944d42da7fd07"
     end
 
     on_intel do
       url "#{RELEASE_BASE}/v#{version}/fff-mcp-x86_64-unknown-linux-gnu"
-      sha256 "306d74fa89234076da7b541bd650886f193d96c336d6fe64c99ccaba15db6f90"
+      sha256 "8d2867452af8f10defa8b3c97bb2474ffcd8faed85cf0bc7a7fb0afeefa2abc3"
     end
   end
 
