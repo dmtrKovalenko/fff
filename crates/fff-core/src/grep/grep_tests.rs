@@ -964,6 +964,108 @@ fn regex_fallback_keeps_file_path_scope_issue_756() {
 }
 
 #[test]
+fn regex_fallback_keeps_path_segment_scope_issue_1036() {
+    use fff_query_parser::{AiGrepConfig, QueryParser};
+    let dir = tempfile::tempdir().unwrap();
+    let base = crate::path_utils::canonicalize(dir.path()).unwrap();
+    std::fs::create_dir(base.join("src")).unwrap();
+    std::fs::create_dir(base.join("other")).unwrap();
+    std::fs::write(base.join("src").join("a.txt"), "alpha\n").unwrap();
+    std::fs::write(base.join("other").join("b.txt"), "foo\nbar\n").unwrap();
+
+    let mut picker = FilePicker::new(FilePickerOptions {
+        base_path: base.to_str().unwrap().into(),
+        watch: false,
+        ..Default::default()
+    })
+    .unwrap();
+    picker.collect_files().unwrap();
+
+    let options = crate::GrepSearchOptions {
+        mode: super::GrepMode::Regex,
+        smart_case: true,
+        casing: None,
+        max_matches_per_file: 50,
+        page_limit: 50,
+        ..Default::default()
+    };
+
+    let parser = QueryParser::new(AiGrepConfig);
+    for raw in [
+        "src/ nomatch|foo",
+        "src/ (nomatch|foo)",
+        "src/ foo",
+        "src/ nomatch|bar|foo",
+    ] {
+        let result = picker.grep(&parser.parse(raw), &options);
+        assert!(
+            result.matches.is_empty(),
+            "{raw} leaked matches outside src/: {:?}",
+            result
+                .files
+                .iter()
+                .map(|f| f.relative_path(&picker))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    let in_scope = picker.grep(&parser.parse("src/ alpha|foo"), &options);
+    assert_eq!(in_scope.matches.len(), 1);
+    assert_eq!(in_scope.files[0].relative_path(&picker), "src/a.txt");
+}
+
+#[test]
+fn regex_fallback_keeps_path_segment_scope_when_globs_dropped() {
+    use fff_query_parser::{AiGrepConfig, QueryParser};
+    let dir = tempfile::tempdir().unwrap();
+    let base = crate::path_utils::canonicalize(dir.path()).unwrap();
+    std::fs::create_dir(base.join("scope")).unwrap();
+    std::fs::write(
+        base.join("scope").join("target.css"),
+        "/* ---------- target ---------- */\n",
+    )
+    .unwrap();
+    std::fs::write(
+        base.join("outside.css"),
+        "/* ---------- outside ---------- */\n",
+    )
+    .unwrap();
+
+    let mut picker = FilePicker::new(FilePickerOptions {
+        base_path: base.to_str().unwrap().into(),
+        watch: false,
+        ..Default::default()
+    })
+    .unwrap();
+    picker.collect_files().unwrap();
+
+    let options = crate::GrepSearchOptions {
+        mode: super::GrepMode::Regex,
+        smart_case: true,
+        casing: None,
+        max_matches_per_file: 80,
+        page_limit: 100,
+        ..Default::default()
+    };
+
+    let raw = r"scope/ ^/\* |^\s*/\* ----------";
+    let query = QueryParser::new(AiGrepConfig).parse(raw);
+    let result = picker.grep(&query, &options);
+    let mut paths: Vec<String> = result
+        .files
+        .iter()
+        .map(|f| f.relative_path(&picker))
+        .collect();
+    paths.sort();
+
+    assert_eq!(
+        paths,
+        vec!["scope/target.css"],
+        "regex fallback must not leak outside the PathSegment scope"
+    );
+}
+
+#[test]
 fn multi_grep_keeps_files_for_a_pattern_without_bigrams() {
     let dir = tempfile::tempdir().unwrap();
     let base = crate::path_utils::canonicalize(dir.path()).unwrap();
