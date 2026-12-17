@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use rmcp::model::ProtocolVersion;
 use serde_json::{Value, json};
 
-use router::{Router, negotiate};
+use router::{Router, Target, negotiate};
 
 const SUPERVISE_FLAG: &str = "--shared-supervise";
 // Options already passed as flags; the child must not read stale values from the environment.
@@ -61,7 +61,12 @@ pub(crate) fn supervise(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let (state, sock) = (dir.join("state.json"), dir.join("mux.sock"));
     let _ = fs::remove_file(&state);
     let _ = fs::remove_file(&sock);
-    let mux = Arc::new(Mux::new(dir.to_path_buf(), supervisor_child_args()));
+    let program = std::env::current_exe()?;
+    let mux = Arc::new(Mux::new(
+        dir.to_path_buf(),
+        program,
+        supervisor_child_args(),
+    ));
     // Held until cleanup ends, so new clients wait and then start a fresh supervisor.
     let clients = open_lock(&dir.join("clients.lock"))?;
     let result = mux.run(&sock, &clients);
@@ -119,6 +124,7 @@ struct State {
 
 struct Mux {
     dir: PathBuf,
+    program: PathBuf,
     args: Vec<OsString>,
     state: Mutex<State>,
     next_session: AtomicU64,
@@ -126,9 +132,10 @@ struct Mux {
 }
 
 impl Mux {
-    fn new(dir: PathBuf, args: Vec<OsString>) -> Self {
+    fn new(dir: PathBuf, program: PathBuf, args: Vec<OsString>) -> Self {
         Self {
             dir,
+            program,
             args,
             state: Mutex::default(),
             next_session: AtomicU64::new(0),
@@ -192,7 +199,7 @@ impl Mux {
             .create(true)
             .append(true)
             .open(self.dir.join("fff.log"))?;
-        let mut command = Command::new(std::env::current_exe()?);
+        let mut command = Command::new(&self.program);
         command
             .args(&self.args)
             .stdin(Stdio::piped())
@@ -235,31 +242,27 @@ impl Mux {
                 self.on_child_message(msg, generation);
             }
         }
-        let (lost, code) = {
+        // Nothing that waits for the child runs under the state lock: a child that closed
+        // its output can take a while to exit, and every session needs that lock.
+        let (server, lost) = {
             let mut st = self.lock();
-            let mut code = None;
-            if st
-                .server
-                .as_ref()
-                .is_some_and(|s| s.generation == generation)
-            {
-                let mut server = st.server.take().unwrap();
-                code = server.child.wait().ok().and_then(|s| s.code());
-                self.publish(&st);
-            }
+            let server = (st.server)
+                .take_if(|s| s.generation == generation)
+                .inspect(|_| self.publish(&st));
             let lost: Vec<_> = (st.router.drop_generation(generation).into_iter())
                 .filter_map(|route| Some((st.sessions.get(&route.session)?.clone(), route.id)))
                 .collect();
-            (lost, code)
+            (server, lost)
         };
-        tracing::info!(?code, pending = lost.len(), "shared fff-mcp exited");
-        for (session, id) in lost {
+        for (session, id) in &lost {
             session.send(&rpc_error(
-                id,
+                id.clone(),
                 -32603,
                 "fff-mcp exited; the next request starts it again",
             ));
         }
+        let code = server.map(|mut server| stop_group(&mut server.child, Duration::from_secs(1)));
+        tracing::info!(?code, pending = lost.len(), "shared fff-mcp exited");
     }
 
     fn on_child_message(&self, msg: Value, generation: u64) {
@@ -273,8 +276,10 @@ impl Mux {
             let stdin = (self.lock().server.as_ref())
                 .filter(|s| s.generation == generation)
                 .map(|s| s.stdin.clone());
+            // Written from another thread: this reader must keep draining the child's
+            // output, or a child blocked on output never reads this reply.
             if let Some(stdin) = stdin {
-                let _ = write_line(&mut *lock(&stdin), &reply);
+                thread::spawn(move || write_line(&mut *lock(&stdin), &reply));
             }
             return;
         }
@@ -284,13 +289,16 @@ impl Mux {
                 st.router.notification(msg)
             } else {
                 match st.router.response(msg) {
-                    Some((session, msg)) => (Some(session), msg),
+                    Some((session, msg)) => (Target::Session(session), msg),
                     None => return,
                 }
             };
             let targets: Vec<_> = match target {
-                Some(session) => st.sessions.get(&session).cloned().into_iter().collect(),
-                None => st.sessions.values().cloned().collect(),
+                Target::Session(session) => {
+                    st.sessions.get(&session).cloned().into_iter().collect()
+                }
+                Target::All => st.sessions.values().cloned().collect(),
+                Target::Nobody => Vec::new(),
             };
             (targets, msg)
         };
@@ -327,9 +335,9 @@ impl Mux {
                 let mut st = self.lock();
                 let stale = st.server.as_ref().map(|s| s.generation) == failed && failed.is_some();
                 if stale && let Some(mut dead) = st.server.take() {
-                    let _ = dead.child.kill();
-                    let _ = dead.child.wait();
                     self.publish(&st);
+                    // Reaped on its own thread, outside the state lock.
+                    thread::spawn(move || stop_group(&mut dead.child, Duration::ZERO));
                 }
                 let alive =
                     (st.server.as_mut()).is_some_and(|s| matches!(s.child.try_wait(), Ok(None)));
@@ -339,13 +347,8 @@ impl Mux {
                 }
                 let generation = st.generation;
                 let (routed, forward) = if id.is_some() {
-                    match st.router.request(session, msg.clone(), generation) {
-                        Ok((routed, forward)) => (Some(routed), forward),
-                        Err(e) => {
-                            failure = Some((-32602, e));
-                            break;
-                        }
-                    }
+                    let (routed, forward) = st.router.request(session, msg.clone(), generation);
+                    (Some(routed), forward)
                 } else if method == "notifications/cancelled" {
                     match st.router.cancel(session, msg.clone()) {
                         Some(forward) => (None, forward),
@@ -363,9 +366,12 @@ impl Mux {
                     break;
                 }
                 Err(e) => {
-                    let mut st = self.lock();
-                    if let Some(routed) = routed {
-                        st.router.forget(routed);
+                    // Whoever removes the route completes the request. If read_child already
+                    // answered it because the child exited, there is nothing left to do.
+                    let owned =
+                        routed.is_none_or(|routed| self.lock().router.forget(routed).is_some());
+                    if !owned {
+                        return;
                     }
                     failed = Some(generation);
                     failure = Some((-32603, format!("could not reach fff-mcp: {e}")));
@@ -413,18 +419,23 @@ impl Mux {
     }
 
     fn stop_child(&self) {
-        let Some(mut server) = self.lock().server.take() else {
-            return;
-        };
-        let group = server.child.id() as libc::pid_t;
-        unsafe { libc::killpg(group, libc::SIGTERM) };
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < deadline && matches!(server.child.try_wait(), Ok(None)) {
-            thread::sleep(Duration::from_millis(100));
+        let server = self.lock().server.take();
+        if let Some(mut server) = server {
+            stop_group(&mut server.child, Duration::from_secs(10));
         }
-        unsafe { libc::killpg(group, libc::SIGKILL) };
-        let _ = server.child.wait();
     }
+}
+
+// Ends the child's process group: SIGTERM, then SIGKILL after the grace period.
+fn stop_group(child: &mut Child, grace: Duration) -> Option<i32> {
+    let group = child.id() as libc::pid_t;
+    unsafe { libc::killpg(group, libc::SIGTERM) };
+    let deadline = Instant::now() + grace;
+    while Instant::now() < deadline && matches!(child.try_wait(), Ok(None)) {
+        thread::sleep(Duration::from_millis(50));
+    }
+    unsafe { libc::killpg(group, libc::SIGKILL) };
+    child.wait().ok().and_then(|status| status.code())
 }
 
 fn handshake(
@@ -671,6 +682,83 @@ mod tests {
     fn supervisor_drops_only_its_own_flag() {
         let raw = [SUPERVISE_FLAG, "/tmp/x", "/repo", "--no-update-check"].map(OsString::from);
         assert_eq!(without_supervise_flag(raw), ["/repo", "--no-update-check"]);
+    }
+
+    // Answers initialize, then either serves requests or, when the marker file exists,
+    // stops reading, closes its output after 0.5 s and lingers for 5 s ignoring SIGTERM.
+    const FAKE_CHILD: &str = r#"
+IFS= read -r init
+printf '%s\n' '{"jsonrpc":"2.0","id":"fff-shared-init","result":{"protocolVersion":"2025-06-18","capabilities":{}}}'
+IFS= read -r initialized
+if [ -e "$1" ]; then
+  rm -f "$1"
+  trap '' TERM
+  sleep 0.5
+  exec 1>&-
+  sleep 5
+  exit 0
+fi
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  [ -n "$id" ] && printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[]}}\n' "$id"
+done
+"#;
+
+    fn session(mux: &Arc<Mux>) -> (UnixStream, mpsc::Receiver<Value>) {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let serving = mux.clone();
+        thread::spawn(move || serving.serve(theirs));
+        let reader = ours.try_clone().unwrap();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            for line in BufReader::new(reader).lines().map_while(Result::ok) {
+                if let Ok(msg) = serde_json::from_str(&line) {
+                    let _ = tx.send(msg);
+                }
+            }
+        });
+        (ours, rx)
+    }
+
+    fn call(conn: &mut UnixStream, id: u64, query: &str) {
+        let msg = json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {"name": "grep", "arguments": {"query": query}}});
+        write_line(conn, &msg).unwrap();
+    }
+
+    #[test]
+    fn a_dying_child_answers_each_request_once_and_blocks_no_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let stall = tmp.path().join("stall");
+        fs::write(&stall, "").unwrap();
+        let args = ["-c", FAKE_CHILD, "fake-fff"].map(OsString::from);
+        let mut args = args.to_vec();
+        args.push(stall.into());
+        let mux = Arc::new(Mux::new(tmp.path().into(), "/bin/sh".into(), args));
+        mux.start_child(&mut mux.lock()).unwrap();
+        let ((mut one, one_replies), (mut two, two_replies)) = (session(&mux), session(&mux));
+
+        // The child reads nothing more, so writing this request blocks until it is gone.
+        call(&mut one, 7, &"x".repeat(1 << 20));
+        thread::sleep(Duration::from_millis(800));
+
+        // The child closed its output but is still alive: other sessions carry on.
+        let started = Instant::now();
+        call(&mut two, 1, "y");
+        let reply = two_replies.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(reply.get("result").is_some(), "{reply}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "a request waited {:?} for the dying child",
+            started.elapsed()
+        );
+
+        let first = one_replies.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(first["id"], 7);
+        assert_eq!(first["error"]["code"], -32603, "{first}");
+        let second = one_replies.recv_timeout(Duration::from_secs(3));
+        assert!(second.is_err(), "a second reply to one request: {second:?}");
+        mux.stop_child();
     }
 
     #[test]

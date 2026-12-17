@@ -288,7 +288,11 @@ impl FffServer {
             .session_cursors
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if !sessions.stores.contains_key(session) {
+        // The least recently used session loses its store first; its cursors then expire.
+        if let Some(position) = sessions.order.iter().position(|s| s == session) {
+            let recent = sessions.order.remove(position).unwrap();
+            sessions.order.push_back(recent);
+        } else {
             sessions.order.push_back(session.to_owned());
             while sessions.order.len() > MAX_SESSION_CURSORS {
                 let oldest = sessions.order.pop_front().unwrap();
@@ -339,6 +343,25 @@ impl FffServer {
         }
     }
 
+    // A cursor this store does not hold (evicted, from another session or from an earlier
+    // fff-mcp) is an error, as MCP pagination asks for invalid cursors, never a fresh search.
+    fn resume<T>(
+        &self,
+        cursor: Option<&str>,
+        get: impl FnOnce(&CursorStore, &str) -> Option<T>,
+    ) -> Result<Option<T>, ErrorData> {
+        let Some(id) = cursor.map(str::trim).filter(|id| !id.is_empty()) else {
+            return Ok(None);
+        };
+        let found = get(&*self.lock_cursors()?, id);
+        found.map(Some).ok_or_else(|| {
+            ErrorData::invalid_params(
+                format!("cursor {id} is unknown or expired; repeat the search without cursor"),
+                None,
+            )
+        })
+    }
+
     fn lock_cursors(&self) -> Result<std::sync::MutexGuard<'_, CursorStore>, ErrorData> {
         self.cursor_store.lock().map_err(|e| {
             ErrorData::internal_error(format!("Failed to acquire cursor store lock: {e}"), None)
@@ -373,10 +396,8 @@ impl FffServer {
             normalize_max_results(params.max_results, default_page).min(MAX_GREP_PAGE);
         let output_mode = OutputMode::new(params.output_mode.as_deref());
         let context = normalize_context(params.context);
-        let mut cursor = params
-            .cursor
-            .as_deref()
-            .and_then(|id| self.cursor_store.lock().ok()?.get_grep(id))
+        let mut cursor = self
+            .resume(params.cursor.as_deref(), CursorStore::get_grep)?
             .unwrap_or(GrepCursor {
                 stage: if params.definitions_only {
                     GrepStage::Definitions
@@ -835,10 +856,8 @@ impl FffServer {
         let max_results = normalize_max_results(params.max_results, 20);
         let query = &params.query;
 
-        let page_offset = params
-            .cursor
-            .as_deref()
-            .and_then(|id| self.cursor_store.lock().ok()?.get(id))
+        let page_offset = self
+            .resume(params.cursor.as_deref(), CursorStore::get)?
             .unwrap_or(0);
 
         let guard = self.picker.read().map_err(|e| {
@@ -1051,10 +1070,8 @@ impl FffServer {
         let context = normalize_context(params.context);
         let output_mode = OutputMode::new(params.output_mode.as_deref());
 
-        let mut cursor = params
-            .cursor
-            .as_deref()
-            .and_then(|id| self.cursor_store.lock().ok()?.get_grep(id))
+        let mut cursor = self
+            .resume(params.cursor.as_deref(), CursorStore::get_grep)?
             .unwrap_or(GrepCursor {
                 stage: if params.definitions_only {
                     GrepStage::Definitions

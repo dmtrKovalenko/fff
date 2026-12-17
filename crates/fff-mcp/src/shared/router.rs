@@ -11,6 +11,14 @@ pub(super) struct Route {
     pub generation: u64,
 }
 
+// Who receives a message from the child.
+#[derive(Debug, PartialEq)]
+pub(super) enum Target {
+    Session(u64),
+    All,
+    Nobody,
+}
+
 #[derive(Default)]
 pub(super) struct Router {
     next_id: u64,
@@ -21,21 +29,16 @@ pub(super) struct Router {
 
 impl Router {
     // Gives a session request a server-wide id and tags it with the session.
-    // Fails for a cursor issued by an earlier child.
-    pub fn request(
-        &mut self,
-        session: u64,
-        mut msg: Value,
-        generation: u64,
-    ) -> Result<(u64, Value), String> {
-        if let Some(cursor) = msg.pointer_mut("/params/arguments/cursor") {
-            *cursor = json!(child_cursor(cursor, generation)?);
-        }
+    // Results and cursors pass through unchanged: cursors are opaque and the
+    // server reports the ones it no longer holds.
+    pub fn request(&mut self, session: u64, mut msg: Value, generation: u64) -> (u64, Value) {
         if let Some(params) = msg.get_mut("params").and_then(Value::as_object_mut) {
             let meta = params.entry("_meta").or_insert_with(|| json!({}));
-            if let Some(meta) = meta.as_object_mut() {
-                meta.insert(SESSION_META.into(), json!(session.to_string()));
+            // "_meta": null means no metadata.
+            if !meta.is_object() {
+                *meta = json!({});
             }
+            meta[SESSION_META] = json!(session.to_string());
         }
         self.next_id += 1;
         let id = self.next_id;
@@ -51,16 +54,20 @@ impl Router {
             generation,
         };
         self.pending.insert(id, route);
-        Ok((id, msg))
+        (id, msg)
     }
 
-    pub fn cancel(&self, session: u64, mut msg: Value) -> Option<Value> {
+    // The session expects no response to a cancelled request, so its route ends here
+    // and a late response from the server is dropped.
+    pub fn cancel(&mut self, session: u64, mut msg: Value) -> Option<Value> {
         let request = msg.pointer("/params/requestId")?;
         let id = *self.by_session.get(&(session, id_key(request)))?;
+        self.forget(id);
         msg["params"]["requestId"] = json!(id);
         Some(msg)
     }
 
+    // Returns the route only to the one caller that completes the request.
     pub fn forget(&mut self, id: u64) -> Option<Route> {
         let route = self.pending.remove(&id)?;
         self.by_session.remove(&(route.session, id_key(&route.id)));
@@ -70,47 +77,34 @@ impl Router {
 
     pub fn response(&mut self, mut msg: Value) -> Option<(u64, Value)> {
         let route = self.forget(msg.get("id")?.as_u64()?)?;
-        let texts = msg
-            .pointer_mut("/result/content")
-            .and_then(Value::as_array_mut);
-        for text in texts
-            .into_iter()
-            .flatten()
-            .filter_map(|c| c.get_mut("text"))
-        {
-            if let Some(body) = text.as_str() {
-                *text = json!(public_cursors(body, route.generation));
-            }
-        }
         msg["id"] = route.id;
         Some((route.session, msg))
     }
 
-    // Targeted notifications go to their session; None means broadcast.
-    pub fn notification(&self, mut msg: Value) -> (Option<u64>, Value) {
+    // Progress goes to the session that asked for it and nowhere else. Cancellations
+    // from the server refer to server-to-client requests, which sessions never see.
+    pub fn notification(&self, mut msg: Value) -> (Target, Value) {
         let method = msg
             .get("method")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        let target = match method {
-            "notifications/progress" => msg
-                .pointer("/params/progressToken")
-                .and_then(Value::as_u64)
-                .and_then(|id| self.tokens.get(&id))
-                .map(|(session, token)| (*session, "progressToken", token.clone())),
-            "notifications/cancelled" => msg
-                .pointer("/params/requestId")
-                .and_then(Value::as_u64)
-                .and_then(|id| self.pending.get(&id))
-                .map(|route| (route.session, "requestId", route.id.clone())),
-            _ => None,
-        };
-        match target {
-            Some((session, field, original)) => {
-                msg["params"][field] = original;
-                (Some(session), msg)
+        match method {
+            "notifications/progress" => {
+                let route = msg
+                    .pointer("/params/progressToken")
+                    .and_then(Value::as_u64)
+                    .and_then(|id| self.tokens.get(&id));
+                match route {
+                    Some((session, token)) => {
+                        let session = *session;
+                        msg["params"]["progressToken"] = token.clone();
+                        (Target::Session(session), msg)
+                    }
+                    None => (Target::Nobody, msg),
+                }
             }
-            None => (None, msg),
+            "notifications/cancelled" => (Target::Nobody, msg),
+            _ => (Target::All, msg),
         }
     }
 
@@ -150,34 +144,6 @@ pub(super) fn negotiate(init: &Value, requested: Option<&Value>) -> Result<Value
     Ok(result)
 }
 
-fn public_cursors(text: &str, generation: u64) -> String {
-    text.split_inclusive('\n')
-        .map(|line| {
-            let body = line.trim_end_matches('\n');
-            match body.strip_prefix("cursor: ") {
-                Some(id) if !id.is_empty() && !id.contains(' ') => {
-                    format!("cursor: {generation}-{id}{}", &line[body.len()..])
-                }
-                _ => line.to_owned(),
-            }
-        })
-        .collect()
-}
-
-fn child_cursor(cursor: &Value, generation: u64) -> Result<Value, String> {
-    let Some((issued, id)) = cursor.as_str().and_then(|c| c.split_once('-')) else {
-        return Ok(cursor.clone());
-    };
-    match issued.parse::<u64>() {
-        Ok(issued) if issued == generation => Ok(json!(id)),
-        Ok(_) => Err(
-            "this cursor is from a shared fff-mcp that has restarted; search again without it"
-                .into(),
-        ),
-        Err(_) => Ok(cursor.clone()),
-    }
-}
-
 fn id_key(id: &Value) -> String {
     id.to_string()
 }
@@ -197,8 +163,8 @@ mod tests {
     #[test]
     fn same_ids_from_two_sessions_get_distinct_server_ids() {
         let mut router = Router::default();
-        let (a, to_server_a) = router.request(1, call(json!(1), None), 1).unwrap();
-        let (b, to_server_b) = router.request(2, call(json!(1), None), 1).unwrap();
+        let (a, to_server_a) = router.request(1, call(json!(1), None), 1);
+        let (b, to_server_b) = router.request(2, call(json!(1), None), 1);
         assert_ne!(to_server_a["id"], to_server_b["id"]);
         assert_eq!(to_server_a["params"]["_meta"][SESSION_META], "1");
         assert_eq!(to_server_b["params"]["_meta"][SESSION_META], "2");
@@ -218,48 +184,70 @@ mod tests {
     }
 
     #[test]
-    fn progress_and_cancel_are_mapped_both_ways() {
+    fn null_or_missing_meta_is_still_tagged() {
         let mut router = Router::default();
-        let (a, sent_a) = router.request(1, call(json!("x"), Some("p")), 1).unwrap();
-        let (_, sent_b) = router.request(2, call(json!("x"), Some("p")), 1).unwrap();
+        let mut null_meta = call(json!(1), None);
+        null_meta["params"]["_meta"] = Value::Null;
+        let (_, sent) = router.request(4, null_meta, 1);
+        assert_eq!(sent["params"]["_meta"], json!({SESSION_META: "4"}));
+        let (_, sent) = router.request(4, call(json!(2), Some("p")), 1);
+        assert_eq!(sent["params"]["_meta"][SESSION_META], "4");
+        assert_eq!(sent["params"]["_meta"]["progressToken"], json!(2));
+    }
+
+    #[test]
+    fn results_pass_through_unchanged() {
+        let mut router = Router::default();
+        let (id, _) = router.request(1, call(json!(1), None), 3);
+        let text = "cursor: abc.txt\n2/9 paths\ncursor: 1f2e3d-7";
+        let reply = json!({"id": id, "result": {"content": [{"type": "text", "text": text}]}});
+        let (_, reply) = router.response(reply).unwrap();
+        assert_eq!(reply["result"]["content"][0]["text"], text);
+    }
+
+    #[test]
+    fn progress_goes_only_to_its_session() {
+        let mut router = Router::default();
+        let (a, sent_a) = router.request(1, call(json!("x"), Some("p")), 1);
+        let (_, sent_b) = router.request(2, call(json!("x"), Some("p")), 1);
         assert_ne!(
             sent_a["params"]["_meta"]["progressToken"],
             sent_b["params"]["_meta"]["progressToken"]
         );
-
-        let progress = json!({"method": "notifications/progress", "params": {"progressToken": a, "progress": 1}});
-        let (target, msg) = router.notification(progress);
+        let progress = |token: Value| json!({"method": "notifications/progress", "params": {"progressToken": token, "progress": 1}});
+        let (target, msg) = router.notification(progress(json!(a)));
         assert_eq!(
             (target, msg["params"]["progressToken"].clone()),
-            (Some(1), json!("p"))
+            (Target::Session(1), json!("p"))
         );
+        assert_eq!(router.notification(progress(json!(999))).0, Target::Nobody);
+        let cancelled = json!({"method": "notifications/cancelled", "params": {"requestId": a}});
+        assert_eq!(router.notification(cancelled).0, Target::Nobody);
+        let changed = json!({"method": "notifications/tools/list_changed"});
+        assert_eq!(router.notification(changed).0, Target::All);
+    }
 
+    #[test]
+    fn a_cancelled_request_releases_its_route() {
+        let mut router = Router::default();
+        let (a, _) = router.request(1, call(json!("x"), Some("p")), 1);
         let cancel = json!({"method": "notifications/cancelled", "params": {"requestId": "x"}});
+        assert!(router.cancel(3, cancel.clone()).is_none());
         assert_eq!(
             router.cancel(1, cancel.clone()).unwrap()["params"]["requestId"],
             json!(a)
         );
-        assert!(router.cancel(3, cancel).is_none());
-
-        let cancelled = json!({"method": "notifications/cancelled", "params": {"requestId": a}});
-        let (target, msg) = router.notification(cancelled);
-        assert_eq!(
-            (target, msg["params"]["requestId"].clone()),
-            (Some(1), json!("x"))
-        );
-        assert_eq!(
-            router
-                .notification(json!({"method": "notifications/tools/list_changed"}))
-                .0,
-            None
-        );
+        assert!(router.pending.is_empty() && router.by_session.is_empty());
+        assert!(router.tokens.is_empty());
+        assert!(router.cancel(1, cancel).is_none());
+        assert!(router.response(json!({"id": a, "result": {}})).is_none());
     }
 
     #[test]
     fn lost_server_and_closed_session_release_their_requests() {
         let mut router = Router::default();
-        router.request(1, call(json!(1), Some("p")), 1).unwrap();
-        let (kept, _) = router.request(2, call(json!(2), None), 2).unwrap();
+        router.request(1, call(json!(1), Some("p")), 1);
+        let (kept, _) = router.request(2, call(json!(2), None), 2);
         let lost = router.drop_generation(1);
         assert_eq!(
             lost.iter()
@@ -271,30 +259,6 @@ mod tests {
         router.drop_session(2);
         assert!(router.pending.is_empty() && router.by_session.is_empty());
         assert!(router.forget(kept).is_none());
-    }
-
-    #[test]
-    fn cursors_carry_the_child_generation() {
-        let mut router = Router::default();
-        let (id, _) = router.request(1, call(json!(1), None), 3).unwrap();
-        let text = "a.rs\ncursor: 7\nmore\n\ncursor: 8";
-        let reply = json!({"id": id, "result": {"content": [{"type": "text", "text": text}]}});
-        let (_, reply) = router.response(reply).unwrap();
-        assert_eq!(
-            reply["result"]["content"][0]["text"],
-            "a.rs\ncursor: 3-7\nmore\n\ncursor: 3-8"
-        );
-
-        let mut next = call(json!(2), None);
-        next["params"]["arguments"]["cursor"] = json!("3-7");
-        let (_, sent) = router.request(1, next.clone(), 3).unwrap();
-        assert_eq!(sent["params"]["arguments"]["cursor"], "7");
-        assert!(
-            router
-                .request(1, next, 4)
-                .unwrap_err()
-                .contains("restarted")
-        );
     }
 
     #[test]

@@ -98,12 +98,6 @@ impl Client {
         first_line(&self.reply(&json!(id)))
     }
 
-    fn try_send(&mut self, msg: Value) -> bool {
-        writeln!(self.stdin, "{msg}")
-            .and_then(|_| self.stdin.flush())
-            .is_ok()
-    }
-
     fn call(&mut self, id: i64, arguments: Value) -> Value {
         self.send(json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
             "params": {"name": "find_files", "arguments": arguments}}));
@@ -197,6 +191,7 @@ fn fixture(files: usize) -> (tempfile::TempDir, PathBuf, PathBuf) {
     for i in 0..files {
         std::fs::write(repo.join(format!("file_{i:02}.txt")), "x").unwrap();
     }
+    std::fs::write(repo.join("cursor: abc.txt"), "needle").unwrap();
     assert!(
         Command::new("git")
             .args(["init", "-q"])
@@ -208,14 +203,33 @@ fn fixture(files: usize) -> (tempfile::TempDir, PathBuf, PathBuf) {
     (tmp, repo, run)
 }
 
+// File paths of a find_files page, without its count and cursor lines.
+fn paths(reply: &Value) -> Vec<String> {
+    let lines = text(reply).lines();
+    let paths: Vec<_> = lines
+        .filter(|l| l.starts_with("file_"))
+        .map(str::to_owned)
+        .collect();
+    assert!(!paths.is_empty(), "empty page: {reply}");
+    paths
+}
+
+fn disjoint(a: &[String], b: &[String]) -> bool {
+    a.iter().all(|path| !b.contains(path))
+}
+
 fn text(reply: &Value) -> &str {
     reply["result"]["content"][0]["text"]
         .as_str()
         .unwrap_or_else(|| panic!("error reply: {reply}"))
 }
 
+// The cursor is the last line; a file named "cursor: ..." can appear above it.
 fn cursor(reply: &Value) -> String {
-    let line = text(reply).lines().find_map(|l| l.strip_prefix("cursor: "));
+    let line = text(reply)
+        .lines()
+        .rev()
+        .find_map(|l| l.strip_prefix("cursor: "));
     line.unwrap_or_else(|| panic!("no cursor in {reply}"))
         .to_owned()
 }
@@ -229,27 +243,34 @@ fn cursors_stay_per_session_and_expire_with_the_server() {
     let page = json!({"query": "file", "max_results": 5});
     let first = one.call(1, page.clone());
     let mine = cursor(&first);
-    assert!(
-        mine.starts_with("1-"),
-        "cursor carries the server generation: {mine}"
-    );
 
-    // Another session fills more than one cursor store worth of pages.
-    for id in 0..30 {
+    // Another session pages through more searches than one cursor store holds.
+    for id in 0..20 {
         let reply = two.call(10 + id, page.clone());
-        two.call(
-            100 + id,
-            json!({"query": "file", "max_results": 5, "cursor": cursor(&reply)}),
+        let more = json!({"query": "file", "max_results": 5, "cursor": cursor(&reply)});
+        let next = two.call(100 + id, more);
+        assert!(
+            disjoint(&paths(&reply), &paths(&next)),
+            "page two repeats page one"
         );
     }
     let next = one.call(
         2,
         json!({"query": "file", "max_results": 5, "cursor": mine.clone()}),
     );
-    assert_ne!(
-        text(&next),
-        text(&first),
+    assert!(
+        disjoint(&paths(&first), &paths(&next)),
         "the cursor still points at page two"
+    );
+
+    // Results reach the session as the server wrote them.
+    // A grep file header is the bare path, the same shape as a cursor line.
+    one.send(json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call",
+        "params": {"name": "grep", "arguments": {"query": "needle"}}}));
+    let named = one.reply(&json!(5));
+    assert!(
+        text(&named).lines().any(|l| l == "cursor: abc.txt"),
+        "file name changed: {named}"
     );
 
     let dir = state_dir(&run);
@@ -260,7 +281,7 @@ fn cursors_stay_per_session_and_expire_with_the_server() {
         3,
         json!({"query": "file", "max_results": 5, "cursor": mine}),
     );
-    assert_eq!(stale["error"]["code"], -32602, "stale cursor: {stale}");
+    assert_eq!(stale["error"]["code"], -32602, "expired cursor: {stale}");
     assert!(text(&one.call(4, page)).contains("file_"));
     one.close();
     two.close();
@@ -269,21 +290,41 @@ fn cursors_stay_per_session_and_expire_with_the_server() {
 #[test]
 fn a_session_that_stops_reading_does_not_block_others() {
     let (_tmp, repo, run) = fixture(30);
-    let (mut slow, mut fast) = (Client::stalled(&repo, &run), Client::spawn(&repo, &run));
+    let (slow, mut fast) = (Client::stalled(&repo, &run), Client::spawn(&repo, &run));
     fast.handshake();
-    // Never read the replies: pipe, socket and queue fill up.
-    for id in 0..5000 {
-        let request = json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
-            "params": {"name": "find_files", "arguments": {"query": "", "max_results": 50}}});
-        if !slow.try_send(request) {
-            break;
+    let Client {
+        child: mut slow_child,
+        stdin: mut slow_stdin,
+        _unread: slow_stdout,
+        ..
+    } = slow;
+    // Never read the replies: pipe, socket and queue fill up. The flood runs on its own
+    // thread so a blocked write cannot stall the checks below.
+    let flood = std::thread::spawn(move || {
+        for id in 0..5000 {
+            let request = json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": {"name": "find_files", "arguments": {"query": "", "max_results": 50}}});
+            if writeln!(slow_stdin, "{request}")
+                .and_then(|_| slow_stdin.flush())
+                .is_err()
+            {
+                break;
+            }
         }
-    }
+    });
     assert!(text(&fast.call(1, json!({"query": "file_01"}))).contains("file_01"));
-    wait_until(
-        || slow.child.try_wait().unwrap().is_some(),
-        "the stalled session to be dropped",
-    );
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while slow_child.try_wait().unwrap().is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let dropped = slow_child.try_wait().unwrap().is_some();
+    if !dropped {
+        let _ = slow_child.kill();
+        let _ = slow_child.wait();
+    }
+    drop(slow_stdout);
+    flood.join().unwrap();
+    assert!(dropped, "the stalled session was not dropped");
     assert!(text(&fast.call(2, json!({"query": "file_02"}))).contains("file_02"));
     fast.close();
 }

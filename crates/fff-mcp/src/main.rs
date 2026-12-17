@@ -558,6 +558,12 @@ mod tests {
             "3",
         ]);
         args.base_path = None;
+        // Options the environment can also set get fixed values, so FFF_* variables in
+        // the test environment cannot change what is expected.
+        args.full_parallel_indexing = true;
+        args.enable_home_scan = false;
+        args.enable_root_scan = true;
+        args.idle_timeout_secs = 7;
         let child = args.shared_child_args(Path::new("/repo"));
         let cwd = std::env::current_dir().unwrap();
         let text: Vec<_> = child
@@ -567,8 +573,18 @@ mod tests {
         assert_eq!(text[0], "/repo");
         let log = text.iter().position(|a| a == "--log-file").unwrap();
         assert_eq!(Path::new(&text[log + 1]), cwd.join("rel.log"));
-        assert!(text.contains(&"--max-cached-files=3".to_owned()));
-        assert!(text.contains(&"--enable-home-scan=false".to_owned()));
+        for flag in [
+            "--max-cached-files=3",
+            "--full-parallel-indexing=true",
+            "--enable-home-scan=false",
+            "--enable-root-scan=true",
+            "--idle-timeout-secs=7",
+        ] {
+            assert!(
+                text.contains(&flag.to_owned()),
+                "{flag} missing from {text:?}"
+            );
+        }
     }
 
     #[test]
