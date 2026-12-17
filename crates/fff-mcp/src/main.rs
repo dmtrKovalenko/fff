@@ -177,6 +177,67 @@ pub(crate) struct Args {
 
 /// Resolve default paths for the log file.
 /// Database paths (frecency, history) must be explicitly provided via flags.
+impl Args {
+    // The effective options as explicit flags with absolute paths, so the shared
+    // server and its key do not depend on each session's directory or environment.
+    #[cfg(unix)]
+    fn shared_child_args(&self, base_path: &Path) -> Vec<std::ffi::OsString> {
+        let cwd = std::env::current_dir().unwrap_or_default();
+        let mut out: Vec<std::ffi::OsString> = vec![base_path.into()];
+        let paths = [
+            (
+                "--frecency-db",
+                self.frecency_db_path.as_deref().map(Path::new),
+            ),
+            (
+                "--history-db",
+                self.history_db_path.as_deref().map(Path::new),
+            ),
+            ("--log-file", self.log_file.as_deref()),
+        ];
+        for (flag, path) in paths {
+            if let Some(path) = path {
+                out.extend([flag.into(), cwd.join(path).into()]);
+            }
+        }
+        if let Some(level) = &self.log_level {
+            out.extend(["--log-level".into(), level.into()]);
+        }
+        let switches = [
+            ("--no-update-check", self.no_update_check),
+            ("--no-warmup", self.no_warmup),
+            ("--no-content-indexing", self.no_content_indexing),
+            ("--content-indexing", self.content_indexing),
+            ("--no-watch", self.no_watch),
+            ("--follow-symlinks", self.follow_symlinks),
+        ];
+        out.extend(
+            switches
+                .into_iter()
+                .filter(|(_, on)| *on)
+                .map(|(flag, _)| flag.into()),
+        );
+        let values = [
+            (
+                "--full-parallel-indexing",
+                self.full_parallel_indexing.to_string(),
+            ),
+            ("--enable-home-scan", self.enable_home_scan.to_string()),
+            ("--enable-root-scan", self.enable_root_scan.to_string()),
+            ("--idle-timeout-secs", self.idle_timeout_secs.to_string()),
+        ];
+        out.extend(
+            values
+                .into_iter()
+                .map(|(flag, value)| format!("{flag}={value}").into()),
+        );
+        if let Some(files) = self.max_cached_files {
+            out.push(format!("--max-cached-files={files}").into());
+        }
+        out
+    }
+}
+
 fn resolve_defaults(args: &mut Args) {
     // Ensure parent directories exist for database paths when provided
     for path in [&args.frecency_db_path, &args.history_db_path]
@@ -257,7 +318,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ),
     }
 
-    let base_path = args.base_path.unwrap_or_else(|| {
+    let base_path = args.base_path.take().unwrap_or_else(|| {
         std::env::current_dir()
             .unwrap_or_default()
             .to_string_lossy()
@@ -289,8 +350,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return shared::supervise(&dir);
     }
     #[cfg(unix)]
-    if args.shared && shared::proxy_to_daemon(&base_path) {
-        return Ok(());
+    if args.shared {
+        let base_path =
+            std::fs::canonicalize(&base_path).unwrap_or_else(|_| base_path.clone().into());
+        if shared::proxy_to_daemon(&base_path, args.shared_child_args(&base_path)) {
+            return Ok(());
+        }
     }
     #[cfg(not(unix))]
     if args.shared || args.shared_supervise.is_some() {
@@ -481,6 +546,30 @@ fn watchdog_interval() -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_child_args_are_absolute_and_explicit() {
+        let mut args = Args::parse_from([
+            "fff-mcp",
+            "--log-file",
+            "rel.log",
+            "--max-cached-files",
+            "3",
+        ]);
+        args.base_path = None;
+        let child = args.shared_child_args(Path::new("/repo"));
+        let cwd = std::env::current_dir().unwrap();
+        let text: Vec<_> = child
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(text[0], "/repo");
+        let log = text.iter().position(|a| a == "--log-file").unwrap();
+        assert_eq!(Path::new(&text[log + 1]), cwd.join("rel.log"));
+        assert!(text.contains(&"--max-cached-files=3".to_owned()));
+        assert!(text.contains(&"--enable-home-scan=false".to_owned()));
+    }
 
     #[test]
     fn default_log_file_lives_in_own_dir() {

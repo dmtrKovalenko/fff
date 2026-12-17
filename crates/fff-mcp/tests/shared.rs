@@ -15,10 +15,20 @@ struct Client {
     child: Child,
     stdin: ChildStdin,
     lines: mpsc::Receiver<Value>,
+    _unread: Option<std::process::ChildStdout>,
 }
 
 impl Client {
     fn spawn(repo: &Path, run: &Path) -> Self {
+        Self::start(repo, run, true)
+    }
+
+    // Leaves stdout unread, like a host that stopped reading.
+    fn stalled(repo: &Path, run: &Path) -> Self {
+        Self::start(repo, run, false)
+    }
+
+    fn start(repo: &Path, run: &Path, read: bool) -> Self {
         let mut child = Command::new(BIN)
             .arg(repo)
             .args(["--shared", "--no-update-check", "--no-warmup", "--no-watch"])
@@ -35,6 +45,14 @@ impl Client {
         let stdin = child.stdin.take().unwrap();
         let stdout = child.stdout.take().unwrap();
         let (tx, lines) = mpsc::channel();
+        if !read {
+            return Self {
+                child,
+                stdin,
+                lines,
+                _unread: Some(stdout),
+            };
+        }
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
                 if let Ok(msg) = serde_json::from_str(&line) {
@@ -46,6 +64,7 @@ impl Client {
             child,
             stdin,
             lines,
+            _unread: None,
         }
     }
 
@@ -77,6 +96,18 @@ impl Client {
         self.send(json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
             "params": {"name": "find_files", "arguments": {"query": query}}}));
         first_line(&self.reply(&json!(id)))
+    }
+
+    fn try_send(&mut self, msg: Value) -> bool {
+        writeln!(self.stdin, "{msg}")
+            .and_then(|_| self.stdin.flush())
+            .is_ok()
+    }
+
+    fn call(&mut self, id: i64, arguments: Value) -> Value {
+        self.send(json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {"name": "find_files", "arguments": arguments}}));
+        self.reply(&json!(id))
     }
 
     fn close(mut self) {
@@ -140,6 +171,10 @@ fn sessions_share_one_server() {
     assert!(two.find(2, "beta").contains("beta_file"));
 
     // The supervisor stays while any session is open and exits once idle.
+    // Release builds ignore the short test idle timeout.
+    if !cfg!(debug_assertions) {
+        return;
+    }
     one.close();
     std::thread::sleep(Duration::from_millis(IDLE_MS * 2));
     assert!(
@@ -152,6 +187,105 @@ fn sessions_share_one_server() {
         "idle supervisor to exit",
     );
     assert!(!dir.join("state.json").exists());
+}
+
+fn fixture(files: usize) -> (tempfile::TempDir, PathBuf, PathBuf) {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, run) = (tmp.path().join("repo"), tmp.path().join("run"));
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&run).unwrap();
+    for i in 0..files {
+        std::fs::write(repo.join(format!("file_{i:02}.txt")), "x").unwrap();
+    }
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    (tmp, repo, run)
+}
+
+fn text(reply: &Value) -> &str {
+    reply["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("error reply: {reply}"))
+}
+
+fn cursor(reply: &Value) -> String {
+    let line = text(reply).lines().find_map(|l| l.strip_prefix("cursor: "));
+    line.unwrap_or_else(|| panic!("no cursor in {reply}"))
+        .to_owned()
+}
+
+#[test]
+fn cursors_stay_per_session_and_expire_with_the_server() {
+    let (_tmp, repo, run) = fixture(30);
+    let (mut one, mut two) = (Client::spawn(&repo, &run), Client::spawn(&repo, &run));
+    one.handshake();
+    two.handshake();
+    let page = json!({"query": "file", "max_results": 5});
+    let first = one.call(1, page.clone());
+    let mine = cursor(&first);
+    assert!(
+        mine.starts_with("1-"),
+        "cursor carries the server generation: {mine}"
+    );
+
+    // Another session fills more than one cursor store worth of pages.
+    for id in 0..30 {
+        let reply = two.call(10 + id, page.clone());
+        two.call(
+            100 + id,
+            json!({"query": "file", "max_results": 5, "cursor": cursor(&reply)}),
+        );
+    }
+    let next = one.call(
+        2,
+        json!({"query": "file", "max_results": 5, "cursor": mine.clone()}),
+    );
+    assert_ne!(
+        text(&next),
+        text(&first),
+        "the cursor still points at page two"
+    );
+
+    let dir = state_dir(&run);
+    let server = state(&dir).1.unwrap();
+    unsafe { libc::kill(server as i32, libc::SIGKILL) };
+    wait_until(|| state(&dir).1.is_none(), "supervisor to notice the exit");
+    let stale = one.call(
+        3,
+        json!({"query": "file", "max_results": 5, "cursor": mine}),
+    );
+    assert_eq!(stale["error"]["code"], -32602, "stale cursor: {stale}");
+    assert!(text(&one.call(4, page)).contains("file_"));
+    one.close();
+    two.close();
+}
+
+#[test]
+fn a_session_that_stops_reading_does_not_block_others() {
+    let (_tmp, repo, run) = fixture(30);
+    let (mut slow, mut fast) = (Client::stalled(&repo, &run), Client::spawn(&repo, &run));
+    fast.handshake();
+    // Never read the replies: pipe, socket and queue fill up.
+    for id in 0..5000 {
+        let request = json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {"name": "find_files", "arguments": {"query": "", "max_results": 50}}});
+        if !slow.try_send(request) {
+            break;
+        }
+    }
+    assert!(text(&fast.call(1, json!({"query": "file_01"}))).contains("file_01"));
+    wait_until(
+        || slow.child.try_wait().unwrap().is_some(),
+        "the stalled session to be dropped",
+    );
+    assert!(text(&fast.call(2, json!({"query": "file_02"}))).contains("file_02"));
+    fast.close();
 }
 
 fn first_line(reply: &Value) -> String {

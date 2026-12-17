@@ -1,197 +1,110 @@
+mod router;
+
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc;
+use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rmcp::model::ProtocolVersion;
 use serde_json::{Value, json};
 
-pub(crate) const SHARED_ENV: &str = "FFF_MCP_SHARED";
+use router::{Router, negotiate};
+
 const SUPERVISE_FLAG: &str = "--shared-supervise";
+// Options already passed as flags; the child must not read stale values from the environment.
+const FLAG_ENVS: &[&str] = &[
+    "FFF_MCP_SHARED",
+    "FFF_MAX_CACHED_FILES",
+    "FFF_FULL_PARALLEL_INDEXING",
+    "FFF_ENABLE_HOME_SCAN",
+    "FFF_ENABLE_ROOT_SCAN",
+    "FFF_MCP_IDLE_TIMEOUT_SECS",
+];
 const START_BUDGET: Duration = Duration::from_secs(60);
+const SESSION_QUEUE: usize = 256;
 const INIT_ID: &str = "fff-shared-init";
 const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("FFF_GIT_HASH"), ")");
 
-// Runs the stdio proxy against the shared server for base_path. Returns false
-// when the shared server could not be reached, so the caller serves locally.
-pub(crate) fn proxy_to_daemon(base_path: &str) -> bool {
-    let args = child_args();
-    let dir = match state_dir(base_path, &args) {
-        Ok(dir) => dir,
-        Err(e) => {
-            tracing::warn!("shared mode unavailable, serving locally: {e}");
-            return false;
-        }
-    };
-    // Held for the whole session: the supervisor counts clients by this lock.
-    let clients =
-        match open_lock(&dir.join("clients.lock")).and_then(|f| f.lock_shared().map(|_| f)) {
-            Ok(file) => file,
-            Err(e) => {
-                tracing::warn!("shared mode unavailable, serving locally: {e}");
-                return false;
-            }
-        };
-    let Some(sock) = ensure_supervisor(&dir, base_path, &args) else {
-        return false;
-    };
-    match UnixStream::connect(&sock) {
-        Ok(conn) => {
-            relay(conn);
+// Relays stdio to the shared server for these resolved child arguments.
+// Returns false before reading stdin when the shared server is unavailable.
+pub(crate) fn proxy_to_daemon(base_path: &Path, args: Vec<OsString>) -> bool {
+    match connect(base_path, &args) {
+        Ok((up, down, clients)) => {
+            relay(up, down);
             drop(clients);
             true
         }
         Err(e) => {
-            tracing::warn!("shared server refused connection, serving locally: {e}");
+            tracing::warn!("shared mode unavailable, serving locally: {e}");
             false
         }
     }
 }
 
 pub(crate) fn supervise(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    // Owned for the whole lifetime; a second supervisor for this key exits here.
+    let owner = open_lock(&dir.join("owner.lock"))?;
+    if owner.try_lock().is_err() {
+        return Ok(());
+    }
     let (state, sock) = (dir.join("state.json"), dir.join("mux.sock"));
     let _ = fs::remove_file(&state);
     let _ = fs::remove_file(&sock);
-    let mux = Arc::new(Mux::new(dir.to_path_buf(), child_args()));
+    let mux = Arc::new(Mux::new(dir.to_path_buf(), supervisor_child_args()));
     // Held until cleanup ends, so new clients wait and then start a fresh supervisor.
     let clients = open_lock(&dir.join("clients.lock"))?;
-    let result = mux.run(&sock, &state, &clients);
+    let result = mux.run(&sock, &clients);
     let _ = fs::remove_file(&state);
     let _ = fs::remove_file(&sock);
     mux.stop_child();
+    drop(owner);
     result
 }
 
-struct Route {
-    session: u64,
-    id: Value,
-    generation: u64,
-}
-
-#[derive(Default)]
-struct Router {
-    next_id: u64,
-    pending: HashMap<u64, Route>,
-    by_session: HashMap<(u64, String), u64>,
-    tokens: HashMap<u64, (u64, Value)>,
-}
-
-impl Router {
-    // Gives a session request a server-wide id; returns the message for the server.
-    fn request(&mut self, session: u64, mut msg: Value, generation: u64) -> (u64, Value) {
-        self.next_id += 1;
-        let id = self.next_id;
-        let original = std::mem::replace(&mut msg["id"], json!(id));
-        if let Some(token) = msg.pointer_mut("/params/_meta/progressToken") {
-            let token = std::mem::replace(token, json!(id));
-            self.tokens.insert(id, (session, token));
-        }
-        self.by_session.insert((session, id_key(&original)), id);
-        self.pending.insert(
-            id,
-            Route {
-                session,
-                id: original,
-                generation,
-            },
-        );
-        (id, msg)
-    }
-
-    fn cancel(&self, session: u64, mut msg: Value) -> Option<Value> {
-        let request = msg.pointer("/params/requestId")?;
-        let id = *self.by_session.get(&(session, id_key(request)))?;
-        msg["params"]["requestId"] = json!(id);
-        Some(msg)
-    }
-
-    fn forget(&mut self, id: u64) -> Option<Route> {
-        let route = self.pending.remove(&id)?;
-        self.by_session.remove(&(route.session, id_key(&route.id)));
-        self.tokens.remove(&id);
-        Some(route)
-    }
-
-    fn response(&mut self, mut msg: Value) -> Option<(u64, Value)> {
-        let route = self.forget(msg.get("id")?.as_u64()?)?;
-        msg["id"] = route.id;
-        Some((route.session, msg))
-    }
-
-    // Targeted notifications go to their session; None means broadcast.
-    fn notification(&self, mut msg: Value) -> (Option<u64>, Value) {
-        let method = msg
-            .get("method")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let target = match method {
-            "notifications/progress" => msg
-                .pointer("/params/progressToken")
-                .and_then(Value::as_u64)
-                .and_then(|id| self.tokens.get(&id))
-                .map(|(session, token)| (*session, "progressToken", token.clone())),
-            "notifications/cancelled" => msg
-                .pointer("/params/requestId")
-                .and_then(Value::as_u64)
-                .and_then(|id| self.pending.get(&id))
-                .map(|route| (route.session, "requestId", route.id.clone())),
-            _ => None,
-        };
-        match target {
-            Some((session, field, original)) => {
-                msg["params"][field] = original;
-                (Some(session), msg)
-            }
-            None => (None, msg),
-        }
-    }
-
-    fn drop_session(&mut self, session: u64) {
-        let ids: Vec<u64> = (self.pending.iter())
-            .filter(|(_, route)| route.session == session)
-            .map(|(id, _)| *id)
-            .collect();
-        for id in ids {
-            self.forget(id);
-        }
-    }
-
-    fn drop_generation(&mut self, generation: u64) -> Vec<Route> {
-        let ids: Vec<u64> = (self.pending.iter())
-            .filter(|(_, route)| route.generation == generation)
-            .map(|(id, _)| *id)
-            .collect();
-        ids.into_iter().filter_map(|id| self.forget(id)).collect()
-    }
+fn connect(base_path: &Path, args: &[OsString]) -> io::Result<(UnixStream, UnixStream, File)> {
+    let dir = state_dir(args)?;
+    // Held for the whole session: the supervisor counts clients by this lock.
+    let clients = open_lock(&dir.join("clients.lock"))?;
+    clients.lock_shared()?;
+    let sock = ensure_supervisor(&dir, base_path, args)?;
+    let up = UnixStream::connect(sock)?;
+    let down = up.try_clone()?;
+    Ok((up, down, clients))
 }
 
 struct Session {
-    out: Mutex<UnixStream>,
+    queue: SyncSender<Vec<u8>>,
+    conn: UnixStream,
 }
 
 impl Session {
+    // Never blocks the child reader: a session that stops reading is disconnected.
     fn send(&self, msg: &Value) {
         let mut line = serde_json::to_vec(msg).unwrap_or_default();
         line.push(b'\n');
-        if let Ok(mut out) = self.out.lock() {
-            let _ = out.write_all(&line);
+        if let Err(TrySendError::Full(_)) = self.queue.try_send(line) {
+            tracing::warn!("shared session is not reading its replies, disconnecting it");
+            let _ = self.conn.shutdown(std::net::Shutdown::Both);
         }
     }
 }
 
 struct Server {
     child: Child,
-    stdin: ChildStdin,
+    // Written outside the state lock: the child-output reader needs that lock,
+    // and a child blocked on full stdout stops reading stdin.
+    stdin: Arc<Mutex<ChildStdin>>,
     generation: u64,
 }
 
@@ -209,6 +122,7 @@ struct Mux {
     args: Vec<OsString>,
     state: Mutex<State>,
     next_session: AtomicU64,
+    last_active: Mutex<Instant>,
 }
 
 impl Mux {
@@ -218,20 +132,16 @@ impl Mux {
             args,
             state: Mutex::default(),
             next_session: AtomicU64::new(0),
+            last_active: Mutex::new(Instant::now()),
         }
     }
 
     fn run(
         self: &Arc<Self>,
         sock: &Path,
-        state: &Path,
         clients: &File,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let child_pid = {
-            let mut st = self.lock();
-            self.start_child(&mut st)?;
-            st.server.as_ref().map(|s| s.child.id())
-        };
+        self.start_child(&mut self.lock())?;
         let listener = UnixListener::bind(sock)?;
         fs::set_permissions(sock, fs::Permissions::from_mode(0o600))?;
         let mux = self.clone();
@@ -241,19 +151,18 @@ impl Mux {
                 thread::spawn(move || mux.serve(conn));
             }
         });
-        write_state(state, std::process::id(), child_pid)?;
+        self.publish(&self.lock());
         let idle = idle_timeout();
-        let mut idle_since: Option<Instant> = None;
         loop {
             if clients.try_lock().is_ok() {
-                let since = *idle_since.get_or_insert_with(Instant::now);
+                let since = *self.last_active.lock().unwrap_or_else(|e| e.into_inner());
                 if since.elapsed() >= idle {
                     tracing::info!("no shared clients for {idle:?}, exiting");
                     return Ok(());
                 }
                 clients.unlock()?;
             } else {
-                idle_since = None;
+                self.touch();
             }
             thread::sleep((idle / 3).clamp(Duration::from_millis(200), Duration::from_secs(5)));
         }
@@ -263,23 +172,40 @@ impl Mux {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    // Idle time counts from the last moment a session was seen.
+    fn touch(&self) {
+        *self.last_active.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+    }
+
+    // Called with the state lock held, so the file always matches the current child.
+    fn publish(&self, st: &State) {
+        let child = st.server.as_ref().map(|s| s.child.id());
+        let data = json!({"pid": std::process::id(), "fff_pid": child});
+        let (path, tmp) = (self.dir.join("state.json"), self.dir.join("state.tmp"));
+        if let Err(e) = fs::write(&tmp, data.to_string()).and_then(|_| fs::rename(&tmp, &path)) {
+            tracing::warn!("could not write {}: {e}", path.display());
+        }
+    }
+
     fn start_child(self: &Arc<Self>, st: &mut State) -> io::Result<()> {
         let log = OpenOptions::new()
             .create(true)
             .append(true)
             .open(self.dir.join("fff.log"))?;
-        let mut child = Command::new(std::env::current_exe()?)
+        let mut command = Command::new(std::env::current_exe()?);
+        command
             .args(&self.args)
-            .env_remove(SHARED_ENV)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(log)
-            .process_group(0)
-            .spawn()?;
+            .process_group(0);
+        for name in FLAG_ENVS {
+            command.env_remove(name);
+        }
+        let mut child = command.spawn()?;
         let (mut stdin, stdout) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
         let mut reader = BufReader::new(stdout);
-        let init = handshake(&child, &mut stdin, &mut reader);
-        let init = match init {
+        let init = match handshake(&child, &mut stdin, &mut reader) {
             Ok(init) => init,
             Err(e) => {
                 let _ = child.kill();
@@ -291,19 +217,12 @@ impl Mux {
         let generation = st.generation;
         st.init_result = Some(init);
         tracing::info!(pid = child.id(), generation, "started shared fff-mcp");
-        if let Some(pid) = st.server.as_ref().map(|s| s.child.id()) {
-            tracing::warn!(pid, "replacing a running fff-mcp");
-        }
         st.server = Some(Server {
             child,
-            stdin,
+            stdin: Arc::new(Mutex::new(stdin)),
             generation,
         });
-        let _ = write_state(
-            &self.dir.join("state.json"),
-            std::process::id(),
-            st.server.as_ref().map(|s| s.child.id()),
-        );
+        self.publish(st);
         let mux = self.clone();
         thread::spawn(move || mux.read_child(reader, generation));
         Ok(())
@@ -326,7 +245,7 @@ impl Mux {
             {
                 let mut server = st.server.take().unwrap();
                 code = server.child.wait().ok().and_then(|s| s.code());
-                let _ = write_state(&self.dir.join("state.json"), std::process::id(), None);
+                self.publish(&st);
             }
             let lost: Vec<_> = (st.router.drop_generation(generation).into_iter())
                 .filter_map(|route| Some((st.sessions.get(&route.session)?.clone(), route.id)))
@@ -337,6 +256,7 @@ impl Mux {
         for (session, id) in lost {
             session.send(&rpc_error(
                 id,
+                -32603,
                 "fff-mcp exited; the next request starts it again",
             ));
         }
@@ -345,11 +265,16 @@ impl Mux {
     fn on_child_message(&self, msg: Value, generation: u64) {
         if msg.get("method").is_some() && msg.get("id").is_some() {
             // Server-to-client requests cannot pick one of several sessions.
-            let reply = json!({"jsonrpc": "2.0", "id": msg["id"], "error": {
-                "code": -32601, "message": "server-to-client requests are not supported in shared mode"}});
-            let mut st = self.lock();
-            if let Some(server) = st.server.as_mut().filter(|s| s.generation == generation) {
-                let _ = write_line(&mut server.stdin, &reply);
+            let reply = rpc_error(
+                msg["id"].clone(),
+                -32601,
+                "server-to-client requests are not supported in shared mode",
+            );
+            let stdin = (self.lock().server.as_ref())
+                .filter(|s| s.generation == generation)
+                .map(|s| s.stdin.clone());
+            if let Some(stdin) = stdin {
+                let _ = write_line(&mut *lock(&stdin), &reply);
             }
             return;
         }
@@ -380,33 +305,47 @@ impl Mux {
             .and_then(Value::as_str)
             .unwrap_or_default();
         let id = msg.get("id").cloned();
-        if method == "initialize" && id.is_some() {
-            let result = self.lock().init_result.clone();
-            out.send(&json!({"jsonrpc": "2.0", "id": id, "result": result}));
+        if method == "initialize"
+            && let Some(id) = id
+        {
+            let init = self.lock().init_result.clone().unwrap_or_default();
+            let reply = match negotiate(&init, msg.pointer("/params/protocolVersion")) {
+                Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+                Err(e) => rpc_error(id, -32602, &e),
+            };
+            out.send(&reply);
             return;
         }
         if method.is_empty() || method == "notifications/initialized" {
             return;
         }
-        let failure = {
-            let mut st = self.lock();
-            let mut failure = None;
-            // A dying child can still look alive; on a failed write, replace it once.
-            for retry in [false, true] {
-                if retry && let Some(mut dead) = st.server.take() {
+        let mut failure = None;
+        let mut failed = None;
+        // A dying child can still look alive; on a failed write, replace it once.
+        for _ in 0..2 {
+            let (stdin, generation, routed, forward) = {
+                let mut st = self.lock();
+                let stale = st.server.as_ref().map(|s| s.generation) == failed && failed.is_some();
+                if stale && let Some(mut dead) = st.server.take() {
                     let _ = dead.child.kill();
                     let _ = dead.child.wait();
+                    self.publish(&st);
                 }
                 let alive =
                     (st.server.as_mut()).is_some_and(|s| matches!(s.child.try_wait(), Ok(None)));
                 if !alive && let Err(e) = self.start_child(&mut st) {
-                    failure = Some(e);
+                    failure = Some((-32603, format!("could not reach fff-mcp: {e}")));
                     break;
                 }
                 let generation = st.generation;
                 let (routed, forward) = if id.is_some() {
-                    let (routed, forward) = st.router.request(session, msg.clone(), generation);
-                    (Some(routed), forward)
+                    match st.router.request(session, msg.clone(), generation) {
+                        Ok((routed, forward)) => (Some(routed), forward),
+                        Err(e) => {
+                            failure = Some((-32602, e));
+                            break;
+                        }
+                    }
                 } else if method == "notifications/cancelled" {
                     match st.router.cancel(session, msg.clone()) {
                         Some(forward) => (None, forward),
@@ -415,35 +354,52 @@ impl Mux {
                 } else {
                     (None, msg.clone())
                 };
-                let server = st.server.as_mut().expect("started above");
-                match write_line(&mut server.stdin, &forward) {
-                    Ok(()) => {
-                        failure = None;
-                        break;
+                let stdin = st.server.as_ref().expect("started above").stdin.clone();
+                (stdin, generation, routed, forward)
+            };
+            match write_line(&mut *lock(&stdin), &forward) {
+                Ok(()) => {
+                    failure = None;
+                    break;
+                }
+                Err(e) => {
+                    let mut st = self.lock();
+                    if let Some(routed) = routed {
+                        st.router.forget(routed);
                     }
-                    Err(e) => {
-                        if let Some(routed) = routed {
-                            st.router.forget(routed);
-                        }
-                        failure = Some(e);
-                    }
+                    failed = Some(generation);
+                    failure = Some((-32603, format!("could not reach fff-mcp: {e}")));
                 }
             }
-            failure
-        };
-        if let (Some(e), Some(id)) = (failure, id) {
-            out.send(&rpc_error(id, &format!("could not reach fff-mcp: {e}")));
+        }
+        if let (Some((code, message)), Some(id)) = (failure, id) {
+            out.send(&rpc_error(id, code, &message));
         }
     }
 
     fn serve(self: Arc<Self>, conn: UnixStream) {
-        let Ok(out) = conn.try_clone() else { return };
+        let (Ok(reader), Ok(mut writer), Ok(control)) =
+            (conn.try_clone(), conn.try_clone(), conn.try_clone())
+        else {
+            return;
+        };
+        let (queue, lines) = mpsc::sync_channel::<Vec<u8>>(SESSION_QUEUE);
+        thread::spawn(move || {
+            for line in lines {
+                if writer.write_all(&line).is_err() {
+                    break;
+                }
+            }
+            let _ = writer.shutdown(std::net::Shutdown::Both);
+        });
         let session = self.next_session.fetch_add(1, Ordering::Relaxed);
         let out = Arc::new(Session {
-            out: Mutex::new(out),
+            queue,
+            conn: control,
         });
         self.lock().sessions.insert(session, out.clone());
-        for line in BufReader::new(conn).lines() {
+        self.touch();
+        for line in BufReader::new(reader).lines() {
             let Ok(line) = line else { break };
             if let Ok(msg @ Value::Object(_)) = serde_json::from_str(&line) {
                 self.on_session_message(session, &out, msg);
@@ -452,6 +408,8 @@ impl Mux {
         let mut st = self.lock();
         st.sessions.remove(&session);
         st.router.drop_session(session);
+        drop(st);
+        self.touch();
     }
 
     fn stop_child(&self) {
@@ -482,13 +440,12 @@ fn handshake(
             unsafe { libc::kill(pid, libc::SIGKILL) };
         }
     });
+    // Ask for the newest version so each session can negotiate down from it.
+    let request = json!({"jsonrpc": "2.0", "id": INIT_ID, "method": "initialize", "params": {
+        "protocolVersion": ProtocolVersion::LATEST.as_str(), "capabilities": {},
+        "clientInfo": {"name": "fff-mcp-shared", "version": VERSION}}});
     let result = (|| {
-        write_line(
-            stdin,
-            &json!({"jsonrpc": "2.0", "id": INIT_ID, "method": "initialize", "params": {
-            "protocolVersion": "2025-06-18", "capabilities": {},
-            "clientInfo": {"name": "fff-mcp-shared", "version": VERSION}}}),
-        )?;
+        write_line(stdin, &request)?;
         let mut line = String::new();
         loop {
             line.clear();
@@ -502,10 +459,8 @@ fn handshake(
                 let result = msg.get("result").cloned().ok_or_else(|| {
                     io::Error::other(format!("initialize failed: {}", msg["error"]))
                 })?;
-                write_line(
-                    stdin,
-                    &json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
-                )?;
+                let initialized = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+                write_line(stdin, &initialized)?;
                 return Ok(result);
             }
         }
@@ -514,96 +469,101 @@ fn handshake(
     result
 }
 
-fn ensure_supervisor(dir: &Path, base_path: &str, args: &[OsString]) -> Option<PathBuf> {
+fn ensure_supervisor(dir: &Path, base_path: &Path, args: &[OsString]) -> io::Result<PathBuf> {
     let sock = dir.join("mux.sock");
-    let start = open_lock(&dir.join("start.lock")).and_then(|f| f.lock().map(|_| f));
-    let Ok(_start) = start else {
-        tracing::warn!("could not take the shared start lock, serving locally");
-        return None;
-    };
+    let _start = open_lock(&dir.join("start.lock"))?;
+    _start.lock()?;
     if UnixStream::connect(&sock).is_ok() {
-        return Some(sock);
+        return Ok(sock);
     }
-    if let Some(pid) = read_state(dir) {
-        // Alive but not accepting: replace it.
-        unsafe { libc::kill(pid, libc::SIGTERM) };
-        let deadline = Instant::now() + Duration::from_secs(15);
-        while Instant::now() < deadline && unsafe { libc::kill(pid, 0) } == 0 {
-            thread::sleep(Duration::from_millis(100));
-        }
-    }
-    let spawned = OpenOptions::new()
+    replace_stuck_supervisor(dir)?;
+    let log = OpenOptions::new()
         .create(true)
         .append(true)
-        .open(dir.join("supervisor.log"))
-        .and_then(|log| {
-            let mut command = Command::new(std::env::current_exe()?);
-            command
-                .arg(SUPERVISE_FLAG)
-                .arg(dir)
-                .args(args)
-                .current_dir(base_path)
-                .env_remove(SHARED_ENV)
-                .stdin(Stdio::null())
-                .stdout(log.try_clone()?)
-                .stderr(log);
-            unsafe {
-                command.pre_exec(|| {
-                    libc::setsid();
-                    Ok(())
-                });
-            }
-            command.spawn()
+        .open(dir.join("supervisor.log"))?;
+    let mut command = Command::new(std::env::current_exe()?);
+    command
+        .arg(SUPERVISE_FLAG)
+        .arg(dir)
+        .args(args)
+        .current_dir(base_path)
+        .stdin(Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log);
+    for name in FLAG_ENVS {
+        command.env_remove(name);
+    }
+    unsafe {
+        command.pre_exec(|| {
+            libc::setsid();
+            Ok(())
         });
-    let mut supervisor = match spawned {
-        Ok(child) => child,
-        Err(e) => {
-            tracing::warn!("could not start the shared server, serving locally: {e}");
-            return None;
-        }
-    };
+    }
+    let mut supervisor = command.spawn()?;
     let deadline = Instant::now() + START_BUDGET;
     while Instant::now() < deadline {
         if UnixStream::connect(&sock).is_ok() {
-            return Some(sock);
+            return Ok(sock);
         }
         if matches!(supervisor.try_wait(), Ok(Some(_))) {
             break;
         }
         thread::sleep(Duration::from_millis(50));
     }
-    tracing::warn!(
-        "shared server did not start, serving locally (see {}/supervisor.log)",
+    // Settle the launch before releasing the start lock, so a retry cannot overlap it.
+    let _ = supervisor.kill();
+    let _ = supervisor.wait();
+    Err(io::Error::other(format!(
+        "shared server did not start (see {}/supervisor.log)",
         dir.display()
-    );
-    None
+    )))
 }
 
-fn relay(conn: UnixStream) {
-    let closing = Arc::new(AtomicBool::new(false));
-    let down = conn.try_clone();
-    let down_closing = closing.clone();
-    if let Ok(mut down) = down {
-        thread::spawn(move || {
-            // Plain read/write: io::copy may splice into a pipe and hold partial replies.
-            let mut buf = [0u8; 64 * 1024];
-            let mut stdout = io::stdout().lock();
-            while let Ok(n @ 1..) = down.read(&mut buf) {
-                if stdout
-                    .write_all(&buf[..n])
-                    .and_then(|_| stdout.flush())
-                    .is_err()
-                {
-                    break;
-                }
-            }
-            if !down_closing.load(Ordering::Relaxed) {
-                eprintln!("fff-mcp: lost the shared server");
-                std::process::exit(1);
-            }
-        });
+// A supervisor that holds owner.lock but does not accept connections is stuck.
+// Only the lock holder writes state.json, so its pid cannot belong to another process.
+fn replace_stuck_supervisor(dir: &Path) -> io::Result<()> {
+    let owner = open_lock(&dir.join("owner.lock"))?;
+    if owner.try_lock().is_ok() {
+        return owner.unlock();
     }
-    let mut up = &conn;
+    let state = fs::read(dir.join("state.json")).ok();
+    let pid = state
+        .and_then(|data| serde_json::from_slice::<Value>(&data).ok())
+        .and_then(|data| data.get("pid")?.as_i64());
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        if owner.try_lock().is_ok() {
+            return owner.unlock();
+        }
+        if let Some(pid) = pid.filter(|&pid| pid > 1) {
+            unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    Err(io::Error::other("a stuck shared server did not exit"))
+}
+
+fn relay(up: UnixStream, mut down: UnixStream) {
+    let closing = Arc::new(AtomicBool::new(false));
+    let down_closing = closing.clone();
+    thread::spawn(move || {
+        // Plain read/write: io::copy may splice into a pipe and hold partial replies.
+        let mut buf = [0u8; 64 * 1024];
+        let mut stdout = io::stdout().lock();
+        while let Ok(n @ 1..) = down.read(&mut buf) {
+            if stdout
+                .write_all(&buf[..n])
+                .and_then(|_| stdout.flush())
+                .is_err()
+            {
+                break;
+            }
+        }
+        if !down_closing.load(Ordering::Relaxed) {
+            eprintln!("fff-mcp: lost the shared server");
+            std::process::exit(1);
+        }
+    });
     let mut line = Vec::new();
     let mut stdin = io::stdin().lock();
     while stdin.read_until(b'\n', &mut line).unwrap_or(0) > 0 {
@@ -611,49 +571,65 @@ fn relay(conn: UnixStream) {
             if line.last() != Some(&b'\n') {
                 line.push(b'\n');
             }
-            if up.write_all(&line).is_err() {
+            if (&up).write_all(&line).is_err() {
                 break;
             }
         }
         line.clear();
     }
     closing.store(true, Ordering::Relaxed);
-    let _ = conn.shutdown(std::net::Shutdown::Both);
+    let _ = up.shutdown(std::net::Shutdown::Both);
 }
 
-fn child_args() -> Vec<OsString> {
-    without_shared_flags(std::env::args_os().skip(1))
+fn supervisor_child_args() -> Vec<OsString> {
+    without_supervise_flag(std::env::args_os().skip(1))
 }
 
-fn without_shared_flags(raw: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
+fn without_supervise_flag(raw: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
     let mut args = Vec::new();
-    let mut raw = raw.into_iter().peekable();
+    let mut raw = raw.into_iter();
     while let Some(arg) = raw.next() {
-        let text = arg.to_string_lossy();
-        if text == SUPERVISE_FLAG {
+        if arg == SUPERVISE_FLAG {
             raw.next();
-        } else if text == "--shared" {
-            raw.next_if(is_boolish);
-        } else if !text.starts_with("--shared=") {
+        } else {
             args.push(arg);
         }
     }
     args
 }
 
-fn state_dir(base_path: &str, args: &[OsString]) -> io::Result<PathBuf> {
+fn state_dir(args: &[OsString]) -> io::Result<PathBuf> {
     let mut hasher = DefaultHasher::new();
-    (fs::canonicalize(base_path)?, VERSION, args).hash(&mut hasher);
+    (VERSION, args).hash(&mut hasher);
     let root = match std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) {
         Some(dir) if dir.is_absolute() => dir.join("fff-mcp"),
         _ => std::env::temp_dir().join(format!("fff-mcp-{}", unsafe { libc::getuid() })),
     };
+    private_dir(&root)?;
     let dir = root.join(format!("{:016x}", hasher.finish()));
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&dir)?;
+    private_dir(&dir)?;
     Ok(dir)
+}
+
+// The directory must be a real directory that only this user can enter.
+fn private_dir(path: &Path) -> io::Result<()> {
+    match fs::DirBuilder::new().mode(0o700).create(path) {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+        _ => {}
+    }
+    let meta = fs::symlink_metadata(path)?;
+    let owned = meta.uid() == unsafe { libc::getuid() };
+    if !meta.is_dir() || !owned || meta.mode() & 0o077 != 0 {
+        return Err(io::Error::other(format!(
+            "{} is not a private directory owned by this user",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn open_lock(path: &Path) -> io::Result<File> {
@@ -665,18 +641,6 @@ fn open_lock(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
-fn read_state(dir: &Path) -> Option<libc::pid_t> {
-    let data: Value = serde_json::from_slice(&fs::read(dir.join("state.json")).ok()?).ok()?;
-    let pid = data.get("pid")?.as_i64()? as libc::pid_t;
-    (pid > 1 && unsafe { libc::kill(pid, 0) } == 0).then_some(pid)
-}
-
-fn write_state(path: &Path, pid: u32, child: Option<u32>) -> io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, json!({"pid": pid, "fff_pid": child}).to_string())?;
-    fs::rename(tmp, path)
-}
-
 fn write_line(out: &mut impl Write, msg: &Value) -> io::Result<()> {
     let mut line = serde_json::to_vec(msg)?;
     line.push(b'\n');
@@ -684,21 +648,8 @@ fn write_line(out: &mut impl Write, msg: &Value) -> io::Result<()> {
     out.flush()
 }
 
-fn rpc_error(id: Value, message: &str) -> Value {
-    json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32603, "message": message}})
-}
-
-// Same spellings as clap's BoolishValueParser.
-fn is_boolish(value: &OsString) -> bool {
-    let value = value.to_string_lossy().to_ascii_lowercase();
-    matches!(
-        value.as_str(),
-        "y" | "yes" | "t" | "true" | "on" | "1" | "n" | "no" | "f" | "false" | "off" | "0"
-    )
-}
-
-fn id_key(id: &Value) -> String {
-    id.to_string()
+fn rpc_error(id: Value, code: i64, message: &str) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
 }
 
 fn idle_timeout() -> Duration {
@@ -716,113 +667,22 @@ fn idle_timeout() -> Duration {
 mod tests {
     use super::*;
 
-    fn call(id: Value, token: Option<&str>) -> Value {
-        let mut msg =
-            json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "grep"}});
-        if let Some(token) = token {
-            msg["params"]["_meta"] = json!({"progressToken": token});
-        }
-        msg
+    #[test]
+    fn supervisor_drops_only_its_own_flag() {
+        let raw = [SUPERVISE_FLAG, "/tmp/x", "/repo", "--no-update-check"].map(OsString::from);
+        assert_eq!(without_supervise_flag(raw), ["/repo", "--no-update-check"]);
     }
 
     #[test]
-    fn same_ids_from_two_sessions_get_distinct_server_ids() {
-        let mut router = Router::default();
-        let (a, to_server_a) = router.request(1, call(json!(1), None), 1);
-        let (b, to_server_b) = router.request(2, call(json!(1), None), 1);
-        assert_ne!(to_server_a["id"], to_server_b["id"]);
-        let (session, reply) = router
-            .response(json!({"jsonrpc": "2.0", "id": b, "result": {}}))
-            .unwrap();
-        assert_eq!((session, reply["id"].clone()), (2, json!(1)));
-        let (session, _) = router
-            .response(json!({"jsonrpc": "2.0", "id": a, "result": {}}))
-            .unwrap();
-        assert_eq!(session, 1);
-        assert!(
-            router
-                .response(json!({"jsonrpc": "2.0", "id": a, "result": {}}))
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn progress_and_cancel_are_mapped_both_ways() {
-        let mut router = Router::default();
-        let (a, sent_a) = router.request(1, call(json!("x"), Some("p")), 1);
-        let (_, sent_b) = router.request(2, call(json!("x"), Some("p")), 1);
-        assert_ne!(
-            sent_a["params"]["_meta"]["progressToken"],
-            sent_b["params"]["_meta"]["progressToken"]
-        );
-
-        let progress = json!({"method": "notifications/progress", "params": {"progressToken": a, "progress": 1}});
-        let (target, msg) = router.notification(progress);
-        assert_eq!(
-            (target, msg["params"]["progressToken"].clone()),
-            (Some(1), json!("p"))
-        );
-
-        let cancel = json!({"method": "notifications/cancelled", "params": {"requestId": "x"}});
-        assert_eq!(
-            router.cancel(1, cancel.clone()).unwrap()["params"]["requestId"],
-            json!(a)
-        );
-        assert!(router.cancel(3, cancel).is_none());
-
-        let (target, msg) = router
-            .notification(json!({"method": "notifications/cancelled", "params": {"requestId": a}}));
-        assert_eq!(
-            (target, msg["params"]["requestId"].clone()),
-            (Some(1), json!("x"))
-        );
-        assert_eq!(
-            router
-                .notification(json!({"method": "notifications/tools/list_changed"}))
-                .0,
-            None
-        );
-    }
-
-    #[test]
-    fn lost_server_and_closed_session_release_their_requests() {
-        let mut router = Router::default();
-        router.request(1, call(json!(1), Some("p")), 1);
-        let (kept, _) = router.request(2, call(json!(2), None), 2);
-        let lost = router.drop_generation(1);
-        assert_eq!(
-            lost.iter()
-                .map(|r| (r.session, r.id.clone()))
-                .collect::<Vec<_>>(),
-            [(1, json!(1))]
-        );
-        assert!(router.tokens.is_empty());
-        router.drop_session(2);
-        assert!(router.pending.is_empty() && router.by_session.is_empty());
-        assert!(router.forget(kept).is_none());
-    }
-
-    #[test]
-    fn child_args_drop_shared_flags() {
-        let args = |raw: &[&str]| without_shared_flags(raw.iter().map(OsString::from));
-        let expected = ["--no-update-check", "/repo"];
-        assert_eq!(
-            args(&[
-                "--shared",
-                "--no-update-check",
-                SUPERVISE_FLAG,
-                "/tmp/x",
-                "/repo"
-            ]),
-            expected
-        );
-        assert_eq!(
-            args(&["--shared=1", "--no-update-check", "/repo"]),
-            expected
-        );
-        assert_eq!(
-            args(&["--no-update-check", "--shared", "true", "/repo"]),
-            expected
-        );
+    fn runtime_directory_must_be_private() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("run");
+        private_dir(&dir).unwrap();
+        assert_eq!(fs::metadata(&dir).unwrap().mode() & 0o777, 0o700);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(private_dir(&dir).is_err());
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(tmp.path(), &link).unwrap();
+        assert!(private_dir(&link).is_err());
     }
 }

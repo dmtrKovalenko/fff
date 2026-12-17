@@ -10,6 +10,7 @@ use rayon::prelude::*;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::*;
 use rmcp::{ServerHandler, schemars, tool, tool_handler, tool_router};
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -236,10 +237,21 @@ pub struct MultiGrepParams {
     pub definitions_only: bool,
 }
 
+// Shared-mode sessions tag requests with this _meta key to keep their own cursors.
+pub(crate) const SESSION_META: &str = "fff/session";
+const MAX_SESSION_CURSORS: usize = 64;
+
+#[derive(Default)]
+struct SessionCursors {
+    stores: HashMap<String, Arc<Mutex<CursorStore>>>,
+    order: VecDeque<String>,
+}
+
 #[derive(Clone)]
 pub struct FffServer {
     picker: SharedFilePicker,
     cursor_store: Arc<Mutex<CursorStore>>,
+    session_cursors: Arc<Mutex<SessionCursors>>,
     update_notice_sent: Arc<AtomicBool>,
     last_activity: Arc<AtomicU64>,
     scan_ready: Arc<AtomicBool>,
@@ -257,6 +269,7 @@ impl FffServer {
         Self {
             picker,
             cursor_store: Arc::new(Mutex::new(CursorStore::new())),
+            session_cursors: Arc::default(),
             update_notice_sent: Arc::new(AtomicBool::new(false)),
             last_activity: Arc::new(AtomicU64::new(now_secs())),
             scan_ready: Arc::new(AtomicBool::new(false)),
@@ -265,6 +278,30 @@ impl FffServer {
 
     pub fn last_activity(&self) -> Arc<AtomicU64> {
         self.last_activity.clone()
+    }
+
+    fn for_session(&self, meta: &Meta) -> Self {
+        let Some(session) = meta.0.get(SESSION_META).and_then(|v| v.as_str()) else {
+            return self.clone();
+        };
+        let mut sessions = self
+            .session_cursors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !sessions.stores.contains_key(session) {
+            sessions.order.push_back(session.to_owned());
+            while sessions.order.len() > MAX_SESSION_CURSORS {
+                let oldest = sessions.order.pop_front().unwrap();
+                sessions.stores.remove(&oldest);
+            }
+        }
+        let store = (sessions.stores.entry(session.to_owned()))
+            .or_insert_with(|| Arc::new(Mutex::new(CursorStore::new())))
+            .clone();
+        Self {
+            cursor_store: store,
+            ..self.clone()
+        }
     }
 
     fn bump_activity(&self) {
@@ -780,6 +817,14 @@ impl FffServer {
             open_world_hint = false
         )
     )]
+    fn find_files_tool(
+        &self,
+        params: Parameters<FindFilesParams>,
+        meta: Meta,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.for_session(&meta).find_files(params)
+    }
+
     fn find_files(
         &self,
         Parameters(params): Parameters<FindFilesParams>,
@@ -930,6 +975,14 @@ impl FffServer {
             open_world_hint = false
         )
     )]
+    fn grep_tool(
+        &self,
+        params: Parameters<GrepParams>,
+        meta: Meta,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.for_session(&meta).grep(params)
+    }
+
     fn grep(
         &self,
         Parameters(mut params): Parameters<GrepParams>,
@@ -971,6 +1024,14 @@ impl FffServer {
             open_world_hint = false
         )
     )]
+    fn multi_grep_tool(
+        &self,
+        params: Parameters<MultiGrepParams>,
+        meta: Meta,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.for_session(&meta).multi_grep(params)
+    }
+
     fn multi_grep(
         &self,
         Parameters(params): Parameters<MultiGrepParams>,
@@ -3623,5 +3684,32 @@ mod tests {
             .as_str()
             .unwrap()
             .to_owned()
+    }
+
+    #[test]
+    fn shared_sessions_keep_their_own_cursors() {
+        let server = FffServer::new(SharedFilePicker::default());
+        let meta = |session: &str| {
+            let mut meta = Meta::default();
+            meta.0.insert(SESSION_META.into(), session.into());
+            meta
+        };
+        let mine = server
+            .for_session(&meta("a"))
+            .cursor_store
+            .lock()
+            .unwrap()
+            .store(7);
+        for offset in 0..40 {
+            server
+                .for_session(&meta("b"))
+                .cursor_store
+                .lock()
+                .unwrap()
+                .store(offset);
+        }
+        let store = server.for_session(&meta("a")).cursor_store.clone();
+        assert_eq!(store.lock().unwrap().get(&mine), Some(7));
+        assert!(server.cursor_store.lock().unwrap().get(&mine).is_none());
     }
 }
