@@ -6,6 +6,8 @@ mod output;
 mod parent;
 mod scope;
 mod server;
+#[cfg(unix)]
+mod shared;
 mod update_check;
 
 use std::path::{Path, PathBuf};
@@ -155,6 +157,22 @@ pub(crate) struct Args {
         default_value_t = 60 * 60
     )]
     idle_timeout_secs: u64,
+
+    /// Share one server per repository and options between agent sessions.
+    /// Each session talks to it through this process; Unix only.
+    /// Also settable via FFF_MCP_SHARED=1.
+    #[arg(
+        long = "shared",
+        env = "FFF_MCP_SHARED",
+        num_args = 0..=1,
+        default_missing_value = "true",
+        default_value_t = false,
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
+    shared: bool,
+
+    #[arg(long = "shared-supervise", hide = true)]
+    shared_supervise: Option<PathBuf>,
 }
 
 /// Resolve default paths for the log file.
@@ -265,6 +283,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             base_path
         }
     };
+
+    #[cfg(unix)]
+    if let Some(dir) = args.shared_supervise.take() {
+        return shared::supervise(&dir);
+    }
+    #[cfg(unix)]
+    if args.shared && shared::proxy_to_daemon(&base_path) {
+        return Ok(());
+    }
+    #[cfg(not(unix))]
+    if args.shared || args.shared_supervise.is_some() {
+        tracing::warn!("--shared is only supported on Unix, serving locally");
+    }
 
     let shared_picker = SharedFilePicker::default();
     let shared_frecency = SharedFrecency::default();
