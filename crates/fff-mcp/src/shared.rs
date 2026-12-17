@@ -187,7 +187,9 @@ impl Mux {
     // Called with the state lock held, so the file always matches the current child.
     fn publish(&self, st: &State) {
         let child = st.server.as_ref().map(|s| s.child.id());
-        let data = json!({"pid": std::process::id(), "fff_pid": child});
+        let me = std::process::id();
+        let start = process_start(me as i32);
+        let data = json!({"pid": me, "start": start, "fff_pid": child});
         let (path, tmp) = (self.dir.join("state.json"), self.dir.join("state.tmp"));
         if let Err(e) = fs::write(&tmp, data.to_string()).and_then(|_| fs::rename(&tmp, &path)) {
             tracing::warn!("could not write {}: {e}", path.display());
@@ -487,7 +489,7 @@ fn ensure_supervisor(dir: &Path, base_path: &Path, args: &[OsString]) -> io::Res
     if UnixStream::connect(&sock).is_ok() {
         return Ok(sock);
     }
-    replace_stuck_supervisor(dir)?;
+    replace_stuck_supervisor(dir, Duration::from_secs(15))?;
     let log = OpenOptions::new()
         .create(true)
         .append(true)
@@ -530,28 +532,76 @@ fn ensure_supervisor(dir: &Path, base_path: &Path, args: &[OsString]) -> io::Res
     )))
 }
 
-// A supervisor that holds owner.lock but does not accept connections is stuck.
-// Only the lock holder writes state.json, so its pid cannot belong to another process.
-fn replace_stuck_supervisor(dir: &Path) -> io::Result<()> {
+// A supervisor that holds owner.lock but does not accept connections is stuck. It is
+// signalled only through the identity it published (pid and process start time), checked
+// after the process is pinned with a pidfd, so a reused pid never receives the signal.
+// Without pidfds (outside Linux) nothing is signalled and the caller serves locally.
+fn replace_stuck_supervisor(dir: &Path, wait: Duration) -> io::Result<()> {
     let owner = open_lock(&dir.join("owner.lock"))?;
-    if owner.try_lock().is_ok() {
-        return owner.unlock();
-    }
-    let state = fs::read(dir.join("state.json")).ok();
-    let pid = state
-        .and_then(|data| serde_json::from_slice::<Value>(&data).ok())
-        .and_then(|data| data.get("pid")?.as_i64());
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + wait;
+    let mut signalled = false;
     while Instant::now() < deadline {
         if owner.try_lock().is_ok() {
             return owner.unlock();
         }
-        if let Some(pid) = pid.filter(|&pid| pid > 1) {
-            unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+        if !signalled {
+            signalled = published_identity(dir).is_some_and(|(pid, start)| terminate(pid, start));
         }
         thread::sleep(Duration::from_millis(100));
     }
     Err(io::Error::other("a stuck shared server did not exit"))
+}
+
+fn published_identity(dir: &Path) -> Option<(i32, u64)> {
+    let data: Value = serde_json::from_slice(&fs::read(dir.join("state.json")).ok()?).ok()?;
+    let pid = i32::try_from(data.get("pid")?.as_i64()?).ok()?;
+    Some((pid, data.get("start")?.as_u64()?))
+}
+
+// Start time of a process in clock ticks since boot (field 22 of /proc/<pid>/stat).
+#[cfg(target_os = "linux")]
+fn process_start(pid: i32) -> Option<u64> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat.rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .nth(19)?
+        .parse()
+        .ok()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn process_start(_pid: i32) -> Option<u64> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn terminate(pid: i32, start: u64) -> bool {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    if pid <= 1 {
+        return false;
+    }
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+    if fd < 0 {
+        return false;
+    }
+    let pidfd = unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) };
+    // The pidfd now refers to one process; check that it is the one that published.
+    process_start(pid) == Some(start)
+        && unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                std::os::fd::AsRawFd::as_raw_fd(&pidfd),
+                libc::SIGTERM,
+                std::ptr::null::<libc::siginfo_t>(),
+                0,
+            )
+        } == 0
+}
+
+#[cfg(not(target_os = "linux"))]
+fn terminate(_pid: i32, _start: u64) -> bool {
+    false
 }
 
 fn relay(up: UnixStream, mut down: UnixStream) {
@@ -759,6 +809,35 @@ done
         let second = one_replies.recv_timeout(Duration::from_secs(3));
         assert!(second.is_err(), "a second reply to one request: {second:?}");
         mux.stop_child();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stuck_supervisor_is_signalled_only_through_its_published_identity() {
+        use std::os::unix::process::ExitStatusExt;
+        let tmp = tempfile::tempdir().unwrap();
+        // The test holds owner.lock, like a supervisor that stopped accepting connections.
+        let held = open_lock(&tmp.path().join("owner.lock")).unwrap();
+        held.lock().unwrap();
+        let mut other = Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = other.id() as i32;
+        let start = process_start(pid).unwrap();
+        let publish = |start: u64| {
+            let data = json!({"pid": pid, "start": start}).to_string();
+            fs::write(tmp.path().join("state.json"), data).unwrap();
+        };
+
+        // Same pid, other start time: another process now has that pid.
+        publish(start + 1);
+        assert!(replace_stuck_supervisor(tmp.path(), Duration::from_millis(300)).is_err());
+        assert!(
+            matches!(other.try_wait(), Ok(None)),
+            "a process with a reused pid was signalled"
+        );
+
+        publish(start);
+        assert!(replace_stuck_supervisor(tmp.path(), Duration::from_millis(300)).is_err());
+        assert_eq!(other.wait().unwrap().signal(), Some(libc::SIGTERM));
     }
 
     #[test]
