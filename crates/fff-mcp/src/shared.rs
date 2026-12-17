@@ -735,7 +735,8 @@ mod tests {
     }
 
     // Answers initialize, then either serves requests or, when the marker file exists,
-    // stops reading, closes its output after 0.5 s and lingers for 5 s ignoring SIGTERM.
+    // reads the start of one request, stops reading, closes its output, marks that with
+    // "<marker>.closed" and lingers for 5 s ignoring SIGTERM.
     const FAKE_CHILD: &str = r#"
 IFS= read -r init
 printf '%s\n' '{"jsonrpc":"2.0","id":"fff-shared-init","result":{"protocolVersion":"2025-06-18","capabilities":{}}}'
@@ -743,8 +744,9 @@ IFS= read -r initialized
 if [ -e "$1" ]; then
   rm -f "$1"
   trap '' TERM
-  sleep 0.5
+  head -c 64 >/dev/null
   exec 1>&-
+  : > "$1.closed"
   sleep 5
   exit 0
 fi
@@ -788,9 +790,17 @@ done
         mux.start_child(&mut mux.lock()).unwrap();
         let ((mut one, one_replies), (mut two, two_replies)) = (session(&mux), session(&mux));
 
-        // The child reads nothing more, so writing this request blocks until it is gone.
+        // The child stops reading this request, so writing it blocks until the child is gone.
         call(&mut one, 7, &"x".repeat(1 << 20));
-        thread::sleep(Duration::from_millis(800));
+        let closed = tmp.path().join("stall.closed");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !closed.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "the child never closed its output"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
 
         // The child closed its output but is still alive: other sessions carry on.
         let started = Instant::now();
