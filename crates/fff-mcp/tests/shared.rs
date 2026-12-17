@@ -391,3 +391,95 @@ fn wait_until(mut done: impl FnMut() -> bool, what: &str) {
         std::thread::sleep(Duration::from_millis(50));
     }
 }
+
+#[test]
+fn sessions_continue_after_the_supervisor_dies() {
+    let (_tmp, repo, run) = fixture(5);
+    let (mut one, mut two) = (Client::spawn(&repo, &run), Client::spawn(&repo, &run));
+    one.handshake();
+    two.handshake();
+    let dir = state_dir(&run);
+    let (supervisor, _) = state(&dir);
+    unsafe { libc::kill(supervisor as i32, libc::SIGKILL) };
+
+    // Each relay finds or starts a new supervisor and keeps serving its host. A request
+    // that was in flight while it reconnected gets -32603 and can simply be sent again.
+    let find = |client: &mut Client, id: i64| {
+        for attempt in 0..3 {
+            let reply = client.call(id * 10 + attempt, json!({"query": "file_01"}));
+            if reply["error"]["code"] != -32603 {
+                return reply;
+            }
+        }
+        panic!("no reply after the supervisor died");
+    };
+    assert!(text(&find(&mut one, 1)).contains("file_01"));
+    assert!(text(&find(&mut two, 2)).contains("file_01"));
+    assert_ne!(
+        state(&dir).0,
+        supervisor,
+        "a new supervisor serves the sessions"
+    );
+    assert!(one.child.try_wait().unwrap().is_none(), "the relay exited");
+    one.close();
+    two.close();
+}
+
+#[test]
+fn a_restarted_child_keeps_the_original_root() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (plain, run) = (tmp.path().join("plain"), tmp.path().join("run"));
+    std::fs::create_dir_all(&plain).unwrap();
+    std::fs::create_dir_all(&run).unwrap();
+    std::fs::write(plain.join("inside_root.txt"), "x").unwrap();
+    let mut one = Client::spawn(&plain, &run);
+    one.handshake();
+    assert!(text(&one.call(1, json!({"query": "inside_root"}))).contains("inside_root.txt"));
+
+    // The folder above becomes a Git repository with files of its own.
+    std::fs::write(tmp.path().join("outside_root.txt"), "x").unwrap();
+    let init = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(tmp.path())
+        .status()
+        .unwrap();
+    assert!(init.success());
+
+    let dir = state_dir(&run);
+    unsafe { libc::kill(state(&dir).1.unwrap() as i32, libc::SIGKILL) };
+    wait_until(|| state(&dir).1.is_none(), "supervisor to notice the exit");
+    let reply = one.call(2, json!({"query": "outside_root"}));
+    assert!(
+        !text(&reply).contains("outside_root.txt"),
+        "the new child indexes the parent repository: {reply}"
+    );
+    assert!(text(&one.call(3, json!({"query": "inside_root"}))).contains("inside_root.txt"));
+    one.close();
+}
+
+#[test]
+fn a_terminated_supervisor_stops_its_child_before_releasing_the_key() {
+    let (_tmp, repo, run) = fixture(3);
+    let mut one = Client::spawn(&repo, &run);
+    one.handshake();
+    let dir = state_dir(&run);
+    let (supervisor, child) = state(&dir);
+    let child = child.unwrap();
+    let owner = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(dir.join("owner.lock"))
+        .unwrap();
+    // A stopped child cannot exit on its own when its input closes, so only the
+    // supervisor's cleanup ends it.
+    unsafe { libc::kill(child as i32, libc::SIGSTOP) };
+    unsafe { libc::kill(supervisor as i32, libc::SIGTERM) };
+    // The key is free only after the child is gone, so a successor never overlaps it.
+    wait_until(|| owner.try_lock().is_ok(), "owner.lock to be released");
+    assert!(
+        !running(child),
+        "the child outlived the supervisor's ownership"
+    );
+    owner.unlock().unwrap();
+    one.close();
+}

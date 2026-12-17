@@ -1,10 +1,11 @@
+mod relay;
 mod router;
 
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
@@ -19,6 +20,7 @@ use std::time::{Duration, Instant};
 use rmcp::model::ProtocolVersion;
 use serde_json::{Value, json};
 
+use crate::server::SESSION_CLOSED;
 use router::{Router, Target, negotiate};
 
 const SUPERVISE_FLAG: &str = "--shared-supervise";
@@ -40,8 +42,13 @@ const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("FFF_GIT_HAS
 // Returns false before reading stdin when the shared server is unavailable.
 pub(crate) fn proxy_to_daemon(base_path: &Path, args: Vec<OsString>) -> bool {
     match connect(base_path, &args) {
-        Ok((up, down, clients)) => {
-            relay(up, down);
+        Ok((up, dir, clients)) => {
+            let base_path = base_path.to_path_buf();
+            let reconnect = move || {
+                let sock = ensure_supervisor(&dir, &base_path, &args)?;
+                UnixStream::connect(sock)
+            };
+            relay::relay(up, reconnect, io::stdin().lock(), io::stdout());
             drop(clients);
             true
         }
@@ -58,6 +65,7 @@ pub(crate) fn supervise(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     if owner.try_lock().is_err() {
         return Ok(());
     }
+    unsafe { libc::signal(libc::SIGTERM, on_sigterm as *const () as libc::sighandler_t) };
     let (state, sock) = (dir.join("state.json"), dir.join("mux.sock"));
     let _ = fs::remove_file(&state);
     let _ = fs::remove_file(&sock);
@@ -77,15 +85,20 @@ pub(crate) fn supervise(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     result
 }
 
-fn connect(base_path: &Path, args: &[OsString]) -> io::Result<(UnixStream, UnixStream, File)> {
+fn connect(base_path: &Path, args: &[OsString]) -> io::Result<(UnixStream, PathBuf, File)> {
     let dir = state_dir(args)?;
     // Held for the whole session: the supervisor counts clients by this lock.
     let clients = open_lock(&dir.join("clients.lock"))?;
     clients.lock_shared()?;
     let sock = ensure_supervisor(&dir, base_path, args)?;
-    let up = UnixStream::connect(sock)?;
-    let down = up.try_clone()?;
-    Ok((up, down, clients))
+    Ok((UnixStream::connect(sock)?, dir, clients))
+}
+
+// Set by SIGTERM: the supervisor then stops its child before it releases owner.lock.
+static STOP: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_sigterm(_: libc::c_int) {
+    STOP.store(true, Ordering::Relaxed);
 }
 
 struct Session {
@@ -160,7 +173,12 @@ impl Mux {
         });
         self.publish(&self.lock());
         let idle = idle_timeout();
+        let step = (idle / 3).clamp(Duration::from_millis(200), Duration::from_secs(5));
         loop {
+            if STOP.load(Ordering::Relaxed) {
+                tracing::info!("SIGTERM, exiting");
+                return Ok(());
+            }
             if clients.try_lock().is_ok() {
                 let since = *self.last_active.lock().unwrap_or_else(|e| e.into_inner());
                 if since.elapsed() >= idle {
@@ -171,7 +189,10 @@ impl Mux {
             } else {
                 self.touch();
             }
-            thread::sleep((idle / 3).clamp(Duration::from_millis(200), Duration::from_secs(5)));
+            let wake = Instant::now() + step;
+            while Instant::now() < wake && !STOP.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(100));
+            }
         }
     }
 
@@ -189,7 +210,8 @@ impl Mux {
         let child = st.server.as_ref().map(|s| s.child.id());
         let me = std::process::id();
         let start = process_start(me as i32);
-        let data = json!({"pid": me, "start": start, "fff_pid": child});
+        let child_start = child.and_then(|pid| process_start(pid as i32));
+        let data = json!({"pid": me, "start": start, "fff_pid": child, "fff_start": child_start});
         let (path, tmp) = (self.dir.join("state.json"), self.dir.join("state.tmp"));
         if let Err(e) = fs::write(&tmp, data.to_string()).and_then(|_| fs::rename(&tmp, &path)) {
             tracing::warn!("could not write {}: {e}", path.display());
@@ -407,16 +429,27 @@ impl Mux {
         });
         self.lock().sessions.insert(session, out.clone());
         self.touch();
+        // Only sessions that sent a request are known to the child.
+        let mut known = false;
         for line in BufReader::new(reader).lines() {
             let Ok(line) = line else { break };
             if let Ok(msg @ Value::Object(_)) = serde_json::from_str(&line) {
+                known |=
+                    msg.get("id").is_some() && msg.get("method").is_some_and(|m| m != "initialize");
                 self.on_session_message(session, &out, msg);
             }
         }
         let mut st = self.lock();
         st.sessions.remove(&session);
         st.router.drop_session(session);
+        let stdin = st.server.as_ref().map(|s| s.stdin.clone());
         drop(st);
+        // The child keeps a session's cursors until it hears that the session is gone.
+        if known && let Some(stdin) = stdin {
+            let closed = json!({"jsonrpc": "2.0", "method": SESSION_CLOSED,
+                "params": {"session": session.to_string()}});
+            let _ = write_line(&mut *lock(&stdin), &closed);
+        }
         self.touch();
     }
 
@@ -431,7 +464,9 @@ impl Mux {
 // Ends the child's process group: SIGTERM, then SIGKILL after the grace period.
 fn stop_group(child: &mut Child, grace: Duration) -> Option<i32> {
     let group = child.id() as libc::pid_t;
+    // SIGCONT lets a stopped process act on the SIGTERM.
     unsafe { libc::killpg(group, libc::SIGTERM) };
+    unsafe { libc::killpg(group, libc::SIGCONT) };
     let deadline = Instant::now() + grace;
     while Instant::now() < deadline && matches!(child.try_wait(), Ok(None)) {
         thread::sleep(Duration::from_millis(50));
@@ -445,13 +480,21 @@ fn handshake(
     stdin: &mut ChildStdin,
     reader: &mut BufReader<ChildStdout>,
 ) -> io::Result<Value> {
-    // Kill the child if it never answers, which ends the read below.
+    // Kill the child if it never answers or the supervisor is told to stop, which ends
+    // the read below.
     let (done, timer) = mpsc::channel::<()>();
     let pid = child.id() as libc::pid_t;
     thread::spawn(move || {
-        if let Err(mpsc::RecvTimeoutError::Timeout) = timer.recv_timeout(START_BUDGET) {
-            unsafe { libc::kill(pid, libc::SIGKILL) };
+        let deadline = Instant::now() + START_BUDGET;
+        while Instant::now() < deadline && !STOP.load(Ordering::Relaxed) {
+            if !matches!(
+                timer.recv_timeout(Duration::from_millis(100)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ) {
+                return;
+            }
         }
+        unsafe { libc::kill(pid, libc::SIGKILL) };
     });
     // Ask for the newest version so each session can negotiate down from it.
     let request = json!({"jsonrpc": "2.0", "id": INIT_ID, "method": "initialize", "params": {
@@ -524,6 +567,14 @@ fn ensure_supervisor(dir: &Path, base_path: &Path, args: &[OsString]) -> io::Res
         thread::sleep(Duration::from_millis(50));
     }
     // Settle the launch before releasing the start lock, so a retry cannot overlap it.
+    // SIGTERM first, so the supervisor stops any child it started; then SIGKILL.
+    if matches!(supervisor.try_wait(), Ok(None)) {
+        unsafe { libc::kill(supervisor.id() as libc::pid_t, libc::SIGTERM) };
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while Instant::now() < deadline && matches!(supervisor.try_wait(), Ok(None)) {
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
     let _ = supervisor.kill();
     let _ = supervisor.wait();
     Err(io::Error::other(format!(
@@ -532,30 +583,57 @@ fn ensure_supervisor(dir: &Path, base_path: &Path, args: &[OsString]) -> io::Res
     )))
 }
 
-// A supervisor that holds owner.lock but does not accept connections is stuck. It is
-// signalled only through the identity it published (pid and process start time), checked
-// after the process is pinned with a pidfd, so a reused pid never receives the signal.
-// Without pidfds (outside Linux) nothing is signalled and the caller serves locally.
-fn replace_stuck_supervisor(dir: &Path, wait: Duration) -> io::Result<()> {
+// A supervisor that holds owner.lock but does not accept connections is stuck. It gets
+// SIGTERM, on which it stops its child and then releases owner.lock. If it cannot, it and
+// its child get SIGKILL together, so a successor never overlaps either. Signals go only
+// to the identities the supervisor published (pid and process start time), checked after
+// the process is pinned with a pidfd, so a reused pid never receives one. Without pidfds
+// (outside Linux) nothing is signalled and the caller serves locally.
+fn replace_stuck_supervisor(dir: &Path, grace: Duration) -> io::Result<()> {
     let owner = open_lock(&dir.join("owner.lock"))?;
-    let deadline = Instant::now() + wait;
-    let mut signalled = false;
-    while Instant::now() < deadline {
-        if owner.try_lock().is_ok() {
-            return owner.unlock();
+    let released = |wait: Duration| {
+        let deadline = Instant::now() + wait;
+        loop {
+            if owner.try_lock().is_ok() {
+                return owner.unlock().is_ok();
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(100));
         }
-        if !signalled {
-            signalled = published_identity(dir).is_some_and(|(pid, start)| terminate(pid, start));
-        }
-        thread::sleep(Duration::from_millis(100));
+    };
+    if released(Duration::ZERO) {
+        return Ok(());
     }
-    Err(io::Error::other("a stuck shared server did not exit"))
+    let state = read_state(dir);
+    let supervisor = state.as_ref().and_then(|s| identity(s, "pid", "start"));
+    let child = state
+        .as_ref()
+        .and_then(|s| identity(s, "fff_pid", "fff_start"));
+    if let Some((pid, start)) = supervisor {
+        signal(pid, start, libc::SIGTERM);
+    }
+    if released(grace) {
+        return Ok(());
+    }
+    for (pid, start) in [supervisor, child].into_iter().flatten() {
+        signal(pid, start, libc::SIGKILL);
+    }
+    if released(Duration::from_secs(2)) {
+        Ok(())
+    } else {
+        Err(io::Error::other("a stuck shared server did not exit"))
+    }
 }
 
-fn published_identity(dir: &Path) -> Option<(i32, u64)> {
-    let data: Value = serde_json::from_slice(&fs::read(dir.join("state.json")).ok()?).ok()?;
-    let pid = i32::try_from(data.get("pid")?.as_i64()?).ok()?;
-    Some((pid, data.get("start")?.as_u64()?))
+fn read_state(dir: &Path) -> Option<Value> {
+    serde_json::from_slice(&fs::read(dir.join("state.json")).ok()?).ok()
+}
+
+fn identity(state: &Value, pid: &str, start: &str) -> Option<(i32, u64)> {
+    let pid = i32::try_from(state.get(pid)?.as_i64()?).ok()?;
+    Some((pid, state.get(start)?.as_u64()?))
 }
 
 // Start time of a process in clock ticks since boot (field 22 of /proc/<pid>/stat).
@@ -576,7 +654,7 @@ fn process_start(_pid: i32) -> Option<u64> {
 }
 
 #[cfg(target_os = "linux")]
-fn terminate(pid: i32, start: u64) -> bool {
+fn signal(pid: i32, start: u64, signal: libc::c_int) -> bool {
     use std::os::fd::{FromRawFd, OwnedFd};
     if pid <= 1 {
         return false;
@@ -592,7 +670,7 @@ fn terminate(pid: i32, start: u64) -> bool {
             libc::syscall(
                 libc::SYS_pidfd_send_signal,
                 std::os::fd::AsRawFd::as_raw_fd(&pidfd),
-                libc::SIGTERM,
+                signal,
                 std::ptr::null::<libc::siginfo_t>(),
                 0,
             )
@@ -600,46 +678,8 @@ fn terminate(pid: i32, start: u64) -> bool {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn terminate(_pid: i32, _start: u64) -> bool {
+fn signal(_pid: i32, _start: u64, _signal: libc::c_int) -> bool {
     false
-}
-
-fn relay(up: UnixStream, mut down: UnixStream) {
-    let closing = Arc::new(AtomicBool::new(false));
-    let down_closing = closing.clone();
-    thread::spawn(move || {
-        // Plain read/write: io::copy may splice into a pipe and hold partial replies.
-        let mut buf = [0u8; 64 * 1024];
-        let mut stdout = io::stdout().lock();
-        while let Ok(n @ 1..) = down.read(&mut buf) {
-            if stdout
-                .write_all(&buf[..n])
-                .and_then(|_| stdout.flush())
-                .is_err()
-            {
-                break;
-            }
-        }
-        if !down_closing.load(Ordering::Relaxed) {
-            eprintln!("fff-mcp: lost the shared server");
-            std::process::exit(1);
-        }
-    });
-    let mut line = Vec::new();
-    let mut stdin = io::stdin().lock();
-    while stdin.read_until(b'\n', &mut line).unwrap_or(0) > 0 {
-        if !line.trim_ascii().is_empty() {
-            if line.last() != Some(&b'\n') {
-                line.push(b'\n');
-            }
-            if (&up).write_all(&line).is_err() {
-                break;
-            }
-        }
-        line.clear();
-    }
-    closing.store(true, Ordering::Relaxed);
-    let _ = up.shutdown(std::net::Shutdown::Both);
 }
 
 fn supervisor_child_args() -> Vec<OsString> {
@@ -751,6 +791,7 @@ if [ -e "$1" ]; then
   exit 0
 fi
 while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$1.log"
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
   [ -n "$id" ] && printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[]}}\n' "$id"
 done
@@ -821,33 +862,135 @@ done
         mux.stop_child();
     }
 
+    // Why pidfds cannot be used here (old kernel, seccomp), if they cannot.
+    #[cfg(target_os = "linux")]
+    fn pidfd_unavailable() -> Option<String> {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        let mut probe = Command::new("sleep").arg("30").spawn().unwrap();
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, probe.id() as libc::pid_t, 0) };
+        let reason = if fd < 0 {
+            Some(format!("pidfd_open: {}", io::Error::last_os_error()))
+        } else {
+            let pidfd = unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) };
+            let sent = unsafe {
+                libc::syscall(
+                    libc::SYS_pidfd_send_signal,
+                    std::os::fd::AsRawFd::as_raw_fd(&pidfd),
+                    libc::SIGKILL,
+                    std::ptr::null::<libc::siginfo_t>(),
+                    0,
+                )
+            };
+            (sent != 0).then(|| format!("pidfd_send_signal: {}", io::Error::last_os_error()))
+        };
+        let _ = probe.kill();
+        let _ = probe.wait();
+        reason
+    }
+
+    fn publish_identities(dir: &Path, supervisor: (u32, u64), child: Option<(u32, u64)>) {
+        let data = json!({"pid": supervisor.0, "start": supervisor.1,
+            "fff_pid": child.map(|c| c.0), "fff_start": child.map(|c| c.1)});
+        fs::write(dir.join("state.json"), data.to_string()).unwrap();
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn a_stuck_supervisor_is_signalled_only_through_its_published_identity() {
         use std::os::unix::process::ExitStatusExt;
+        if let Some(reason) = pidfd_unavailable() {
+            eprintln!("skipped: {reason}");
+            return;
+        }
         let tmp = tempfile::tempdir().unwrap();
         // The test holds owner.lock, like a supervisor that stopped accepting connections.
         let held = open_lock(&tmp.path().join("owner.lock")).unwrap();
         held.lock().unwrap();
         let mut other = Command::new("sleep").arg("30").spawn().unwrap();
-        let pid = other.id() as i32;
-        let start = process_start(pid).unwrap();
-        let publish = |start: u64| {
-            let data = json!({"pid": pid, "start": start}).to_string();
-            fs::write(tmp.path().join("state.json"), data).unwrap();
-        };
+        let start = process_start(other.id() as i32).unwrap();
 
         // Same pid, other start time: another process now has that pid.
-        publish(start + 1);
+        publish_identities(tmp.path(), (other.id(), start + 1), None);
         assert!(replace_stuck_supervisor(tmp.path(), Duration::from_millis(300)).is_err());
         assert!(
             matches!(other.try_wait(), Ok(None)),
             "a process with a reused pid was signalled"
         );
 
-        publish(start);
+        publish_identities(tmp.path(), (other.id(), start), None);
         assert!(replace_stuck_supervisor(tmp.path(), Duration::from_millis(300)).is_err());
         assert_eq!(other.wait().unwrap().signal(), Some(libc::SIGTERM));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_supervisor_that_cannot_clean_up_is_ended_with_its_child() {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(reason) = pidfd_unavailable() {
+            eprintln!("skipped: {reason}");
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let lock_path = tmp.path().join("owner.lock");
+        // Holds owner.lock and ignores SIGTERM, like a supervisor stuck in its cleanup.
+        let mut supervisor = Command::new("sh")
+            .arg("-c")
+            .arg("trap '' TERM; exec 9>\"$0\"; flock -x 9; exec sleep 30")
+            .arg(&lock_path)
+            .spawn()
+            .unwrap();
+        let probe = open_lock(&lock_path).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while probe.try_lock().is_ok() {
+            probe.unlock().unwrap();
+            assert!(
+                Instant::now() < deadline,
+                "the stand-in never took owner.lock"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        let identity = |pid: u32| (pid, process_start(pid as i32).unwrap());
+        publish_identities(
+            tmp.path(),
+            identity(supervisor.id()),
+            Some(identity(child.id())),
+        );
+
+        replace_stuck_supervisor(tmp.path(), Duration::from_millis(300)).unwrap();
+        assert_eq!(supervisor.wait().unwrap().signal(), Some(libc::SIGKILL));
+        assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
+    }
+
+    #[test]
+    fn a_closed_session_is_reported_to_the_child() {
+        let tmp = tempfile::tempdir().unwrap();
+        let marker = tmp.path().join("serve");
+        let mut args = ["-c", FAKE_CHILD, "fake-fff"].map(OsString::from).to_vec();
+        args.push(marker.clone().into());
+        let mux = Arc::new(Mux::new(tmp.path().into(), "/bin/sh".into(), args));
+        mux.start_child(&mut mux.lock()).unwrap();
+        // A connection that sends no request, like a readiness probe, is not reported.
+        let (probe, _) = session(&mux);
+        probe.shutdown(std::net::Shutdown::Both).unwrap();
+        let (mut one, replies) = session(&mux);
+        call(&mut one, 1, "y");
+        replies.recv_timeout(Duration::from_secs(5)).unwrap();
+        one.shutdown(std::net::Shutdown::Both).unwrap();
+        let log = tmp.path().join("serve.log");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let closed = loop {
+            let text = fs::read_to_string(&log).unwrap_or_default();
+            if let Some(line) = text.lines().find(|l| l.contains(SESSION_CLOSED)) {
+                break serde_json::from_str::<Value>(line).unwrap();
+            }
+            assert!(Instant::now() < deadline, "no {SESSION_CLOSED} in {text}");
+            thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(closed["params"]["session"], "1");
+        let text = fs::read_to_string(&log).unwrap();
+        assert_eq!(text.matches(SESSION_CLOSED).count(), 1, "{text}");
+        mux.stop_child();
     }
 
     #[test]

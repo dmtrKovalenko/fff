@@ -239,7 +239,11 @@ pub struct MultiGrepParams {
 
 // Shared-mode sessions tag requests with this _meta key to keep their own cursors.
 pub(crate) const SESSION_META: &str = "fff/session";
-const MAX_SESSION_CURSORS: usize = 64;
+// Sent by the shared supervisor when a session disconnects, so its cursors are released.
+pub(crate) const SESSION_CLOSED: &str = "notifications/fff/session_closed";
+// Sessions are released when they close; this bound only guards against a supervisor
+// that never says so.
+const MAX_SESSION_CURSORS: usize = 1024;
 
 #[derive(Default)]
 struct SessionCursors {
@@ -306,6 +310,15 @@ impl FffServer {
             cursor_store: store,
             ..self.clone()
         }
+    }
+
+    fn release_session(&self, session: &str) {
+        let mut sessions = self
+            .session_cursors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        sessions.stores.remove(session);
+        sessions.order.retain(|s| s != session);
     }
 
     fn bump_activity(&self) {
@@ -1159,6 +1172,21 @@ impl FffServer {
 
 #[tool_handler]
 impl ServerHandler for FffServer {
+    fn on_custom_notification(
+        &self,
+        notification: rmcp::model::CustomNotification,
+        _context: rmcp::service::NotificationContext<rmcp::RoleServer>,
+    ) -> impl std::future::Future<Output = ()> + Send + '_ {
+        if notification.method == SESSION_CLOSED
+            && let Some(session) = (notification.params.as_ref())
+                .and_then(|p| p.get("session"))
+                .and_then(|s| s.as_str())
+        {
+            self.release_session(session);
+        }
+        std::future::ready(())
+    }
+
     fn get_info(&self) -> ServerInfo {
         let notice = crate::update_check::get_update_notice();
         let instructions = if notice.is_empty() {
@@ -3728,5 +3756,25 @@ mod tests {
         let store = server.for_session(&meta("a")).cursor_store.clone();
         assert_eq!(store.lock().unwrap().get(&mine), Some(7));
         assert!(server.cursor_store.lock().unwrap().get(&mine).is_none());
+    }
+
+    #[test]
+    fn a_live_session_keeps_its_cursors_until_it_closes() {
+        let server = FffServer::new(SharedFilePicker::default());
+        let meta = |session: &str| {
+            let mut meta = Meta::default();
+            meta.0.insert(SESSION_META.into(), session.into());
+            meta
+        };
+        let store = |session: &str| server.for_session(&meta(session)).cursor_store.clone();
+        let mine = store("a").lock().unwrap().store(7);
+        // Many other sessions come and go; "a" stays connected.
+        for other in 0..100 {
+            store(&format!("other-{other}")).lock().unwrap().store(1);
+        }
+        assert_eq!(store("a").lock().unwrap().get(&mine), Some(7));
+
+        server.release_session("a");
+        assert_eq!(store("a").lock().unwrap().get(&mine), None);
     }
 }

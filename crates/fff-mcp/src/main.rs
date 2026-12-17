@@ -171,6 +171,11 @@ pub(crate) struct Args {
     )]
     shared: bool,
 
+    /// Use the base path as given, without looking for an enclosing Git repository.
+    /// The shared supervisor passes it so a restarted child indexes the same root.
+    #[arg(long = "exact-base-path", hide = true)]
+    exact_base_path: bool,
+
     #[arg(long = "shared-supervise", hide = true)]
     shared_supervise: Option<PathBuf>,
 }
@@ -183,7 +188,7 @@ impl Args {
     #[cfg(unix)]
     fn shared_child_args(&self, base_path: &Path) -> Vec<std::ffi::OsString> {
         let cwd = std::env::current_dir().unwrap_or_default();
-        let mut out: Vec<std::ffi::OsString> = vec![base_path.into()];
+        let mut out: Vec<std::ffi::OsString> = vec![base_path.into(), "--exact-base-path".into()];
         let paths = [
             (
                 "--frecency-db",
@@ -326,6 +331,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
 
     let base_path = match Repository::discover(&base_path) {
+        _ if args.exact_base_path => base_path,
         Ok(repo) => {
             if let Some(workdir) = repo.workdir() {
                 let git_root = workdir.to_string_lossy().to_string();
