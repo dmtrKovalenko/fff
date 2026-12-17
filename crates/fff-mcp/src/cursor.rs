@@ -11,7 +11,8 @@ const MAX_CURSORS: usize = 20;
 static NEXT_CURSOR: AtomicU64 = AtomicU64::new(1);
 static PROCESS_TAG: LazyLock<String> = LazyLock::new(|| {
     let random = std::collections::hash_map::RandomState::new().hash_one(std::process::id());
-    format!("{:06x}", random & 0xff_ffff)
+    // All 64 bits: a restarted process must not draw the tag of an earlier one.
+    format!("{random:016x}")
 });
 
 #[derive(Clone, Copy, Default)]
@@ -198,6 +199,12 @@ fn file_id(result: &fff::GrepResult<'_>, index: usize, picker: &fff::FilePicker)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_process_tag_keeps_all_64_bits() {
+        assert_eq!(PROCESS_TAG.len(), 16);
+        assert!(PROCESS_TAG.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
 
     #[test]
     fn a_new_store_never_reissues_an_old_id() {
