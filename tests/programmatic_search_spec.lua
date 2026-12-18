@@ -150,6 +150,22 @@ describe('programmatic search APIs', function()
         assert.are.same({ 'off', 'classify' }, modes)
       end)
 
+      it('passes a disabled grep.smart_case from the config', function()
+        local fuzzy = require('fff.fuzzy')
+        local grep_cfg = require('fff.conf').get().grep
+        local original, saved = fuzzy.live_grep, grep_cfg.smart_case
+        local smart_case
+        fuzzy.live_grep = function(...)
+          smart_case = select(6, ...)
+          return original(...)
+        end
+        grep_cfg.smart_case = false
+        local search_ok, err = pcall(fff.content_search, marker)
+        fuzzy.live_grep, grep_cfg.smart_case = original, saved
+        assert(search_ok, err)
+        assert.are.equal(false, smart_case)
+      end)
+
       it('regex mode matches a pattern', function()
         local result = fff.content_search('canonicalize_\\w+', { mode = 'regex' })
         assert.is_true(#result.items > 0, 'regex content_search returned no matches')
