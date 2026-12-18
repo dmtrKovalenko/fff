@@ -395,6 +395,48 @@ fn wait_until(mut done: impl FnMut() -> bool, what: &str) {
 }
 
 #[test]
+fn a_home_reached_through_a_symlink_is_refused_as_in_local_mode() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (real, home, run) = (
+        tmp.path().join("real-home"),
+        tmp.path().join("home"),
+        tmp.path().join("run"),
+    );
+    std::fs::create_dir_all(&real).unwrap();
+    std::fs::create_dir_all(&run).unwrap();
+    std::fs::write(real.join("private.txt"), "x").unwrap();
+    std::os::unix::fs::symlink(&real, &home).unwrap();
+    let mut client = Command::new(BIN)
+        .arg(&home)
+        .args(["--shared", "--no-update-check", "--no-warmup", "--no-watch"])
+        .arg("--log-file")
+        .arg(run.join("fff.log"))
+        .current_dir(&home)
+        .env("HOME", &home)
+        .env("XDG_RUNTIME_DIR", &run)
+        .env("FFF_MCP_TEST_SHARED_IDLE_MS", IDLE_MS.to_string())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    // Served locally, fff refuses the home directory and exits.
+    let mut status = None;
+    wait_until(
+        || {
+            status = client.try_wait().unwrap();
+            status.is_some()
+        },
+        "fff-mcp to refuse the home directory",
+    );
+    assert!(!status.unwrap().success());
+    assert!(
+        !run.join("fff-mcp").exists(),
+        "a shared server was started for the home directory"
+    );
+}
+
+#[test]
 fn sessions_continue_after_the_supervisor_dies() {
     let (_tmp, repo, run) = fixture(5);
     let (mut one, mut two) = (Client::spawn(&repo, &run), Client::spawn(&repo, &run));

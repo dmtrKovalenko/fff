@@ -1,8 +1,9 @@
+mod process;
 mod relay;
 mod router;
 
 use std::collections::HashMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, BufRead, BufReader, Write};
@@ -13,14 +14,15 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rmcp::model::ProtocolVersion;
+use rmcp::model::{ErrorData, ProtocolVersion, ServerJsonRpcMessage};
 use serde_json::{Value, json};
 
 use crate::server::SESSION_CLOSED;
+use process::{Pinned, pin, process_start};
 use router::{Router, Target, negotiate};
 
 const SUPERVISE_FLAG: &str = "--shared-supervise";
@@ -79,8 +81,8 @@ pub(crate) fn supervise(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let clients = open_lock(&dir.join("clients.lock"))?;
     let result = mux.run(&sock, &clients);
     let _ = fs::remove_file(&sock);
-    // Recovery finds the child through state.json, so it stays until the child is gone.
-    mux.stop_child();
+    // Recovery finds children through state.json, so it stays until all of them are reaped.
+    mux.shutdown();
     let _ = fs::remove_file(&state);
     drop(owner);
     result
@@ -136,8 +138,10 @@ struct State {
     router: Router,
     sessions: HashMap<u64, Arc<Session>>,
     // Every child not reaped yet, with its start time: the one serving, one still in its
-    // handshake and ones being stopped.
+    // handshake and ones being stopped. An entry leaves only when its child is reaped.
     children: Vec<(u32, Option<u64>)>,
+    // Set by shutdown: no child starts after it.
+    stopping: bool,
 }
 
 struct Mux {
@@ -145,6 +149,8 @@ struct Mux {
     program: PathBuf,
     args: Vec<OsString>,
     state: Mutex<State>,
+    // Signalled whenever a child leaves `children`.
+    reaped: Condvar,
     next_session: AtomicU64,
     last_active: Mutex<Instant>,
 }
@@ -156,6 +162,7 @@ impl Mux {
             program,
             args,
             state: Mutex::default(),
+            reaped: Condvar::new(),
             next_session: AtomicU64::new(0),
             last_active: Mutex::new(Instant::now()),
         }
@@ -166,7 +173,7 @@ impl Mux {
         sock: &Path,
         clients: &File,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        self.publish(&self.lock());
+        self.publish(&self.lock())?;
         self.start_child(&mut self.lock())?;
         let listener = UnixListener::bind(sock)?;
         fs::set_permissions(sock, fs::Permissions::from_mode(0o600))?;
@@ -211,17 +218,29 @@ impl Mux {
     }
 
     // Called with the state lock held, so the file always lists the live children.
-    fn publish(&self, st: &State) {
+    fn publish(&self, st: &State) -> io::Result<()> {
         let me = std::process::id();
         let start = process_start(me as i32);
         let data = json!({"pid": me, "start": start, "children": st.children});
         let (path, tmp) = (self.dir.join("state.json"), self.dir.join("state.tmp"));
-        if let Err(e) = fs::write(&tmp, data.to_string()).and_then(|_| fs::rename(&tmp, &path)) {
-            tracing::warn!("could not write {}: {e}", path.display());
+        fs::write(&tmp, data.to_string()).and_then(|_| fs::rename(&tmp, &path))
+    }
+
+    // Drops a reaped child from the record. A failed write leaves the entry until the next
+    // write; on Linux recovery shows it gone by its start time, elsewhere only once no
+    // process has its pid.
+    fn unregister(&self, st: &mut State, pid: u32) {
+        st.children.retain(|c| c.0 != pid);
+        if let Err(e) = self.publish(st) {
+            tracing::warn!("could not record that child {pid} exited: {e}");
         }
+        self.reaped.notify_all();
     }
 
     fn start_child(self: &Arc<Self>, st: &mut State) -> io::Result<()> {
+        if st.stopping {
+            return Err(io::Error::other("the shared server is stopping"));
+        }
         let log = OpenOptions::new()
             .create(true)
             .append(true)
@@ -240,7 +259,13 @@ impl Mux {
         // Published before the handshake, so recovery can stop a child that never answers.
         let pid = child.id();
         st.children.push((pid, process_start(pid as i32)));
-        self.publish(st);
+        // A child missing from the record could outlive a crash unseen, so it is not served.
+        if let Err(e) = self.publish(st) {
+            let _ = child.kill();
+            let _ = child.wait();
+            st.children.retain(|c| c.0 != pid);
+            return Err(io::Error::other(format!("could not record the child: {e}")));
+        }
         let (mut stdin, stdout) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
         let mut reader = BufReader::new(stdout);
         let init = match handshake(&child, &mut stdin, &mut reader) {
@@ -248,8 +273,7 @@ impl Mux {
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                st.children.retain(|c| c.0 != pid);
-                self.publish(st);
+                self.unregister(st, pid);
                 return Err(e);
             }
         };
@@ -337,24 +361,30 @@ impl Mux {
         }
     }
 
-    fn on_session_message(self: &Arc<Self>, session: u64, out: &Session, msg: Value) {
+    fn on_session_message(
+        self: &Arc<Self>,
+        session: u64,
+        out: &Session,
+        msg: Value,
+        kind: Inbound,
+    ) {
         let method = msg
             .get("method")
             .and_then(Value::as_str)
             .unwrap_or_default();
         let id = msg.get("id").cloned();
-        if method == "initialize"
-            && let Some(id) = id
-        {
+        if let (Inbound::Request { initialize: true }, Some(id)) = (&kind, &id) {
             let init = self.lock().init_result.clone().unwrap_or_default();
             let reply = match negotiate(&init, msg.pointer("/params/protocolVersion")) {
                 Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
-                Err(e) => rpc_error(id, -32602, &e),
+                Err(e) => rpc_error(id.clone(), -32602, &e),
             };
             out.send(&reply);
             return;
         }
-        if method.is_empty() || method == "notifications/initialized" {
+        // A request always goes to the child, which answers it, whatever its method.
+        let request = matches!(kind, Inbound::Request { .. });
+        if !request && (method.is_empty() || method == "notifications/initialized") {
             return;
         }
         // Reserved for the supervisor's own cleanup, which writes to the child directly.
@@ -367,29 +397,24 @@ impl Mux {
         for _ in 0..2 {
             let (stdin, generation, routed, forward) = {
                 let mut st = self.lock();
-                let stale = st.server.as_ref().map(|s| s.generation) == failed && failed.is_some();
-                if stale && let Some(mut dead) = st.server.take() {
-                    // Reaped on its own thread, outside the state lock.
-                    let mux = self.clone();
-                    thread::spawn(move || mux.stop(&mut dead.child, Duration::ZERO));
-                }
-                let alive =
-                    (st.server.as_mut()).is_some_and(|s| matches!(s.child.try_wait(), Ok(None)));
-                if !alive && let Err(e) = self.start_child(&mut st) {
+                self.retire(&mut st, failed);
+                if st.server.is_none()
+                    && let Err(e) = self.start_child(&mut st)
+                {
                     failure = Some((-32603, format!("could not reach fff-mcp: {e}")));
                     break;
                 }
                 let generation = st.generation;
-                let (routed, forward) = if id.is_some() {
-                    let (routed, forward) = st.router.request(session, msg.clone(), generation);
-                    (Some(routed), forward)
-                } else if method == "notifications/cancelled" {
-                    match st.router.cancel(session, msg.clone()) {
+                let (routed, forward) = match kind {
+                    Inbound::Request { .. } => {
+                        let (routed, forward) = st.router.request(session, msg.clone(), generation);
+                        (Some(routed), forward)
+                    }
+                    Inbound::Cancel => match st.router.cancel(session, msg.clone()) {
                         Some(forward) => (None, forward),
                         None => return,
-                    }
-                } else {
-                    (None, msg.clone())
+                    },
+                    _ => (None, msg.clone()),
                 };
                 let stdin = st.server.as_ref().expect("started above").stdin.clone();
                 (stdin, generation, routed, forward)
@@ -412,7 +437,7 @@ impl Mux {
                 }
             }
         }
-        if let (Some((code, message)), Some(id)) = (failure, id) {
+        if let (Some((code, message)), Inbound::Request { .. }, Some(id)) = (failure, kind, id) {
             out.send(&rpc_error(id, code, &message));
         }
     }
@@ -441,13 +466,19 @@ impl Mux {
         self.touch();
         // Only sessions that sent a request are known to the child.
         let mut known = false;
-        for line in BufReader::new(reader).lines() {
-            let Ok(line) = line else { break };
-            if let Ok(msg @ Value::Object(_)) = serde_json::from_str(&line) {
-                known |=
-                    msg.get("id").is_some() && msg.get("method").is_some_and(|m| m != "initialize");
-                self.on_session_message(session, &out, msg);
+        let (mut reader, mut line) = (BufReader::new(reader), Vec::new());
+        while reader.read_until(b'\n', &mut line).unwrap_or(0) > 0 {
+            match inbound(&line) {
+                Inbound::Ignored => {}
+                Inbound::Invalid => out.send(&parse_error()),
+                kind => {
+                    known |= matches!(kind, Inbound::Request { initialize: false });
+                    let body = line.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&line);
+                    let msg = serde_json::from_slice(body).unwrap_or_default();
+                    self.on_session_message(session, &out, msg, kind);
+                }
             }
+            line.clear();
         }
         let mut st = self.lock();
         st.sessions.remove(&session);
@@ -463,24 +494,57 @@ impl Mux {
         self.touch();
     }
 
-    fn stop_child(&self) {
-        let server = self.lock().server.take();
+    // Takes the serving child out when it has exited or its input failed. One already
+    // reaped by try_wait leaves the record now; any other is stopped on its own thread,
+    // outside the state lock, and leaves the record once reaped.
+    fn retire(self: &Arc<Self>, st: &mut State, failed: Option<u64>) {
+        let Some(server) = st.server.as_mut() else {
+            return;
+        };
+        let status = server.child.try_wait();
+        if matches!(status, Ok(None)) && failed != Some(server.generation) {
+            return;
+        }
+        let Some(mut server) = st.server.take() else {
+            return;
+        };
+        if matches!(status, Ok(Some(_))) {
+            self.unregister(st, server.child.id());
+        } else {
+            let mux = self.clone();
+            thread::spawn(move || mux.stop(&mut server.child, Duration::ZERO));
+        }
+    }
+
+    // Stops admitting children, ends the serving one and waits until every child is
+    // reaped, including ones a reader or a request already handed to their own thread.
+    // Only then may the key be released.
+    fn shutdown(&self) {
+        let server = {
+            let mut st = self.lock();
+            st.stopping = true;
+            st.server.take()
+        };
         if let Some(mut server) = server {
             self.stop(&mut server.child, Duration::from_secs(10));
+        }
+        let mut st = self.lock();
+        while !st.children.is_empty() {
+            st = self.reaped.wait(st).unwrap_or_else(|e| e.into_inner());
         }
     }
 
     // Stops and reaps a child, then drops it from state.json. Not under the state lock.
     fn stop(&self, child: &mut Child, grace: Duration) -> Option<i32> {
         let code = stop_group(child, grace);
-        let mut st = self.lock();
-        st.children.retain(|c| c.0 != child.id());
-        self.publish(&st);
+        self.unregister(&mut self.lock(), child.id());
         code
     }
 }
 
-// Ends the child's process group: SIGTERM, then SIGKILL after the grace period.
+// Ends the child's process group: SIGTERM, then SIGKILL after the grace period. The
+// group is signalled only while its leader is not reaped: until then the leader keeps
+// the group id from being reused. Called only with a child no one has reaped.
 fn stop_group(child: &mut Child, grace: Duration) -> Option<i32> {
     let group = child.id() as libc::pid_t;
     // SIGCONT lets a stopped process act on the SIGTERM.
@@ -490,7 +554,9 @@ fn stop_group(child: &mut Child, grace: Duration) -> Option<i32> {
     while Instant::now() < deadline && matches!(child.try_wait(), Ok(None)) {
         thread::sleep(Duration::from_millis(50));
     }
-    unsafe { libc::killpg(group, libc::SIGKILL) };
+    if matches!(child.try_wait(), Ok(None)) {
+        unsafe { libc::killpg(group, libc::SIGKILL) };
+    }
     child.wait().ok().and_then(|status| status.code())
 }
 
@@ -616,138 +682,90 @@ fn ensure_supervisor(dir: &Path, base_path: &Path, args: &[OsString]) -> io::Res
 }
 
 // A supervisor that holds owner.lock but does not accept connections is stuck. It gets
-// SIGTERM, on which it stops its child and then releases owner.lock. If it cannot, it and
-// its child get SIGKILL together, so a successor never overlaps either. Signals go only
-// to the identities the supervisor published (pid and process start time), checked after
-// the process is pinned with a pidfd, so a reused pid never receives one. Without pidfds
-// (outside Linux) nothing is signalled and the caller serves locally.
+// SIGTERM, on which it stops its children and then releases owner.lock. If it cannot, it
+// and its children get SIGKILL together, so a successor never overlaps either. Signals go
+// only to the identities the supervisor published (pid and process start time), pinned
+// first (see process.rs). A published child that is neither shown gone nor pinned, which
+// outside Linux is any live one, is waited for but never signalled; if it is still there
+// when the grace period ends, recovery fails and the caller serves locally.
 fn replace_stuck_supervisor(dir: &Path, grace: Duration) -> io::Result<()> {
     let owner = open_lock(&dir.join("owner.lock"))?;
-    let state = read_state(dir).unwrap_or_default();
-    let supervisor = identity(&state["pid"], &state["start"]).and_then(Pinned::new);
-    let children: Vec<_> = (state["children"].as_array().into_iter().flatten())
-        .filter_map(|c| identity(&c[0], &c[1]).and_then(Pinned::new))
-        .collect();
-    // Settled once owner.lock is free and every published child has exited.
-    let settled = |wait: Duration| {
+    let free = || owner.try_lock().is_ok() && owner.unlock().is_ok();
+    // Settled once owner.lock is free and no published child is left.
+    let settled = |wait: Duration| -> io::Result<bool> {
         let deadline = Instant::now() + wait;
         loop {
-            let free = owner.try_lock().is_ok() && owner.unlock().is_ok();
-            if free && children.iter().all(Pinned::exited) {
-                return true;
+            if free() && live_children(dir)?.is_empty() {
+                return Ok(true);
             }
             if Instant::now() >= deadline {
-                return false;
+                return Ok(false);
             }
             thread::sleep(Duration::from_millis(100));
         }
     };
-    if settled(Duration::ZERO) {
+    if settled(Duration::ZERO)? {
         return Ok(());
     }
+    // A free owner.lock means no supervisor runs, whatever process now has its old pid.
+    let state = read_state(dir)?;
+    let supervisor = if free() {
+        Ok(None)
+    } else {
+        pin(&state["pid"], &state["start"])
+    };
+    let supervisor = match supervisor {
+        Ok(supervisor) => supervisor,
+        // It cannot be signalled, but it may be stopping on its own, as an idle one does.
+        Err(e) => return if settled(grace)? { Ok(()) } else { Err(e) },
+    };
     // A live supervisor stops its children on SIGTERM; children it left behind get it.
     match &supervisor {
         Some(supervisor) if !supervisor.exited() => supervisor.signal(libc::SIGTERM),
-        _ => children.iter().for_each(|c| c.signal(libc::SIGTERM)),
+        _ => (live_children(dir)?.iter().flatten()).for_each(|c| c.signal(libc::SIGTERM)),
     }
-    if settled(grace) {
+    if settled(grace)? {
         return Ok(());
     }
-    for process in supervisor.iter().chain(&children) {
+    for process in supervisor.iter() {
         process.signal(libc::SIGKILL);
     }
-    if settled(Duration::from_secs(2)) {
+    (live_children(dir)?.iter().flatten()).for_each(|c| c.signal(libc::SIGKILL));
+    if settled(Duration::from_secs(2))? {
         Ok(())
     } else {
-        Err(io::Error::other("a stuck shared server did not exit"))
+        Err(io::Error::other(
+            "a stuck shared server did not exit, or a process it published could not be verified",
+        ))
     }
 }
 
-fn read_state(dir: &Path) -> Option<Value> {
-    serde_json::from_slice(&fs::read(dir.join("state.json")).ok()?).ok()
-}
-
-fn identity(pid: &Value, start: &Value) -> Option<(i32, u64)> {
-    Some((i32::try_from(pid.as_i64()?).ok()?, start.as_u64()?))
-}
-
-// Start time of a process in clock ticks since boot (field 22 of /proc/<pid>/stat).
-#[cfg(target_os = "linux")]
-fn process_start(pid: i32) -> Option<u64> {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    stat.rsplit_once(')')?
-        .1
-        .split_whitespace()
-        .nth(19)?
-        .parse()
-        .ok()
-}
-
-#[cfg(not(target_os = "linux"))]
-fn process_start(_pid: i32) -> Option<u64> {
-    None
-}
-
-// A published process held by a pidfd. The pidfd is opened before the start time is
-// checked, so a reused pid never receives a signal.
-#[cfg(target_os = "linux")]
-struct Pinned(std::os::fd::OwnedFd);
-
-#[cfg(target_os = "linux")]
-impl Pinned {
-    fn new((pid, start): (i32, u64)) -> Option<Self> {
-        use std::os::fd::{FromRawFd, OwnedFd};
-        if pid <= 1 {
-            return None;
+// The published children not shown gone, read again on every call: a supervisor that
+// still runs can start a child after any earlier read. None stands for one that cannot
+// be pinned, which is never signalled.
+fn live_children(dir: &Path) -> io::Result<Vec<Option<Pinned>>> {
+    let state = read_state(dir)?;
+    let mut live = Vec::new();
+    for child in state["children"].as_array().into_iter().flatten() {
+        match pin(&child[0], &child[1]) {
+            Ok(None) => {}
+            Ok(Some(pinned)) if pinned.exited() => {}
+            Ok(Some(pinned)) => live.push(Some(pinned)),
+            Err(e) => {
+                tracing::debug!("published child {child}: {e}");
+                live.push(None);
+            }
         }
-        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
-        if fd < 0 {
-            return None;
-        }
-        let pidfd = unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) };
-        (process_start(pid) == Some(start)).then_some(Self(pidfd))
     }
-
-    fn signal(&self, signal: libc::c_int) {
-        use std::os::fd::AsRawFd;
-        unsafe {
-            libc::syscall(
-                libc::SYS_pidfd_send_signal,
-                self.0.as_raw_fd(),
-                signal,
-                std::ptr::null::<libc::siginfo_t>(),
-                0,
-            )
-        };
-    }
-
-    // A pidfd becomes readable when its process exits.
-    fn exited(&self) -> bool {
-        use std::os::fd::AsRawFd;
-        let mut fd = libc::pollfd {
-            fd: self.0.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let ready = unsafe { libc::poll(&mut fd, 1, 0) };
-        ready == 1
-    }
+    Ok(live)
 }
 
-// Without pidfds nothing is signalled, and children cannot be watched.
-#[cfg(not(target_os = "linux"))]
-struct Pinned;
-
-#[cfg(not(target_os = "linux"))]
-impl Pinned {
-    fn new(_: (i32, u64)) -> Option<Self> {
-        None
-    }
-
-    fn signal(&self, _: libc::c_int) {}
-
-    fn exited(&self) -> bool {
-        true
+// A missing record means nothing is published; one that cannot be read is not the same.
+fn read_state(dir: &Path) -> io::Result<Value> {
+    match fs::read(dir.join("state.json")) {
+        Ok(data) => serde_json::from_slice(&data).map_err(io::Error::other),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Value::Null),
+        Err(e) => Err(e),
     }
 }
 
@@ -768,17 +786,76 @@ fn without_supervise_flag(raw: impl IntoIterator<Item = OsString>) -> Vec<OsStri
     args
 }
 
-fn state_dir(args: &[OsString]) -> io::Result<PathBuf> {
+// Hosts share a server only when everything that selects its files is the same: the
+// child arguments and the environment the child reads. That is fff's own (FFF_*, minus
+// options already passed as flags) and Git's (HOME and XDG_CONFIG_HOME place its config
+// and global ignore files, and GIT_* except the variables below, which only drive
+// editors, pagers, prompts, transport, tracing and commit identity). An unknown GIT_*
+// variable splits the key, which costs sharing but never mixes file selections. PATH is
+// left out: it picks the git binary, not files.
+const GIT_UNRELATED: &[&str] = &[
+    "GIT_EDITOR",
+    "GIT_SEQUENCE_EDITOR",
+    "GIT_PAGER",
+    "GIT_ASKPASS",
+    "GIT_TERMINAL_PROMPT",
+    "GIT_SSH",
+    "GIT_SSH_COMMAND",
+    "GIT_SSH_VARIANT",
+    "GIT_FLUSH",
+    "GIT_PROGRESS_DELAY",
+    "GIT_MERGE_VERBOSITY",
+    "GIT_REFLOG_ACTION",
+];
+const GIT_UNRELATED_PREFIXES: &[&str] = &["GIT_TRACE", "GIT_AUTHOR_", "GIT_COMMITTER_"];
+
+fn selects_files(name: &OsStr) -> bool {
+    let name = name.as_encoded_bytes();
+    let listed = |list: &[&str]| list.iter().any(|v| v.as_bytes() == name);
+    if name.starts_with(b"GIT_") {
+        let prefixed = (GIT_UNRELATED_PREFIXES.iter()).any(|p| name.starts_with(p.as_bytes()));
+        return !listed(GIT_UNRELATED) && !prefixed;
+    }
+    name == b"HOME"
+        || name == b"XDG_CONFIG_HOME"
+        || (name.starts_with(b"FFF_") && !listed(FLAG_ENVS))
+}
+
+// The boot is part of the key: a record left by another boot names processes that are
+// gone, and a new process can have the same pid and start time there.
+fn key(
+    args: &[OsString],
+    env: impl IntoIterator<Item = (OsString, OsString)>,
+    boot: Option<&[u8]>,
+) -> u64 {
+    let mut env: Vec<_> = (env.into_iter())
+        .filter(|(name, _)| selects_files(name))
+        .collect();
+    env.sort();
     let mut hasher = DefaultHasher::new();
-    // The child checks the home directory against the HOME it inherits, so hosts with
-    // different homes must not share one.
-    (VERSION, args, std::env::var_os("HOME")).hash(&mut hasher);
+    (VERSION, args, env, boot).hash(&mut hasher);
+    hasher.finish()
+}
+
+#[cfg(target_os = "linux")]
+fn boot_id() -> Option<Vec<u8>> {
+    fs::read("/proc/sys/kernel/random/boot_id").ok()
+}
+
+// Outside Linux recorded start times are not available either; see process.rs.
+#[cfg(not(target_os = "linux"))]
+fn boot_id() -> Option<Vec<u8>> {
+    None
+}
+
+fn state_dir(args: &[OsString]) -> io::Result<PathBuf> {
+    let key = key(args, std::env::vars_os(), boot_id().as_deref());
     let root = match std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) {
         Some(dir) if dir.is_absolute() => dir.join("fff-mcp"),
         _ => std::env::temp_dir().join(format!("fff-mcp-{}", unsafe { libc::getuid() })),
     };
     private_dir(&root)?;
-    let dir = root.join(format!("{:016x}", hasher.finish()));
+    let dir = root.join(format!("{key:016x}"));
     private_dir(&dir)?;
     Ok(dir)
 }
@@ -824,6 +901,50 @@ fn rpc_error(id: Value, code: i64, message: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
 }
 
+// How the child reads one line from a host. The child's transport decodes each line
+// with rmcp's codec, skips empty lines and unknown notifications, and answers any other
+// line it cannot decode with a parse error that has no id. Shared mode reads lines the
+// same way, so a line changes routing state only when the child would act on it too.
+#[derive(Clone, Copy)]
+enum Inbound {
+    Request { initialize: bool },
+    // A cancellation the child acts on.
+    Cancel,
+    Other,
+    Ignored,
+    Invalid,
+}
+
+fn inbound(line: &[u8]) -> Inbound {
+    use rmcp::model::{ClientJsonRpcMessage, ClientNotification, ClientRequest, JsonRpcMessage};
+    use rmcp::transport::async_rw::JsonRpcMessageCodec;
+    use tokio_util::codec::Decoder;
+    let line = line.strip_suffix(b"\n").unwrap_or(line);
+    if line.strip_suffix(b"\r").unwrap_or(line).is_empty() {
+        return Inbound::Ignored;
+    }
+    let mut buf = bytes::BytesMut::from(line);
+    buf.extend_from_slice(b"\n");
+    match JsonRpcMessageCodec::<ClientJsonRpcMessage>::new().decode(&mut buf) {
+        Ok(Some(JsonRpcMessage::Request(request))) => Inbound::Request {
+            initialize: matches!(request.request, ClientRequest::InitializeRequest(_)),
+        },
+        Ok(Some(JsonRpcMessage::Notification(notification))) => match notification.notification {
+            ClientNotification::CancelledNotification(_) => Inbound::Cancel,
+            _ => Inbound::Other,
+        },
+        Ok(Some(_)) => Inbound::Other,
+        Ok(None) => Inbound::Ignored,
+        Err(_) => Inbound::Invalid,
+    }
+}
+
+// The child's answer to a line it cannot decode.
+fn parse_error() -> Value {
+    let reply = ServerJsonRpcMessage::error(ErrorData::parse_error("Parse error", None), None);
+    serde_json::to_value(reply).unwrap_or_default()
+}
+
 fn idle_timeout() -> Duration {
     if cfg!(debug_assertions)
         && let Some(ms) = std::env::var("FFF_MCP_TEST_SHARED_IDLE_MS")
@@ -845,9 +966,11 @@ mod tests {
         assert_eq!(without_supervise_flag(raw), ["/repo", "--no-update-check"]);
     }
 
-    // Answers initialize, then either serves requests or, when the marker file exists,
-    // reads the start of one request, stops reading, closes its output, marks that with
-    // "<marker>.closed" and lingers for 5 s ignoring SIGTERM.
+    // Answers initialize, then serves requests, answering one that mentions "slow" after
+    // a second. When the marker file exists it instead reads the start of one request,
+    // stops reading, closes its output, marks that with "<marker>.closed" and lingers for
+    // 5 s ignoring SIGTERM. When "<marker>.detach" exists it exits, leaving a process
+    // behind that keeps its output open for 3 s.
     const FAKE_CHILD: &str = r#"
 IFS= read -r init
 printf '%s\n' '{"jsonrpc":"2.0","id":"fff-shared-init","result":{"protocolVersion":"2025-06-18","capabilities":{}}}'
@@ -861,8 +984,14 @@ if [ -e "$1" ]; then
   sleep 5
   exit 0
 fi
+if [ -e "$1.detach" ]; then
+  rm -f "$1.detach"
+  sleep 3 &
+  exit 0
+fi
 while IFS= read -r line; do
   printf '%s\n' "$line" >> "$1.log"
+  case $line in *slow*) sleep 1 ;; esac
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
   [ -n "$id" ] && printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[]}}\n' "$id"
 done
@@ -882,6 +1011,37 @@ done
             }
         });
         (ours, rx)
+    }
+
+    fn fake_child(dir: &Path) -> (Arc<Mux>, PathBuf) {
+        let marker = dir.join("serve");
+        let mut args = ["-c", FAKE_CHILD, "fake-fff"].map(OsString::from).to_vec();
+        args.push(marker.clone().into());
+        let mux = Arc::new(Mux::new(dir.into(), "/bin/sh".into(), args));
+        (mux, marker)
+    }
+
+    // Gone, or a zombie no one has reaped yet.
+    #[cfg(target_os = "linux")]
+    fn exited(pid: u32) -> bool {
+        fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |stat| {
+            stat.rsplit_once(')')
+                .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z'))
+        })
+    }
+
+    // Live processes with this path among their arguments.
+    #[cfg(target_os = "linux")]
+    fn running_with(arg: &Path) -> Vec<u32> {
+        let arg = arg.as_os_str().as_encoded_bytes();
+        (fs::read_dir("/proc").unwrap().flatten())
+            .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
+            .filter(|pid| !exited(*pid))
+            .filter(|pid| {
+                fs::read(format!("/proc/{pid}/cmdline"))
+                    .is_ok_and(|cmd| cmd.split(|b| *b == 0).any(|a| a == arg))
+            })
+            .collect()
     }
 
     fn call(conn: &mut UnixStream, id: u64, query: &str) {
@@ -930,7 +1090,154 @@ done
         assert_eq!(first["error"]["code"], -32603, "{first}");
         let second = one_replies.recv_timeout(Duration::from_secs(3));
         assert!(second.is_err(), "a second reply to one request: {second:?}");
-        mux.stop_child();
+        mux.shutdown();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn shutdown_waits_for_a_child_already_being_stopped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mux, marker) = fake_child(tmp.path());
+        fs::write(&marker, "").unwrap();
+        mux.start_child(&mut mux.lock()).unwrap();
+        let pid = mux.lock().children[0].0;
+        let (mut one, _replies) = session(&mux);
+        call(&mut one, 1, &"x".repeat(128));
+        // The child closes its output and lingers; its reader takes it out of the serving
+        // slot and stops it on its own thread.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while mux.lock().server.is_some() {
+            assert!(Instant::now() < deadline, "the reader never took the child");
+            thread::sleep(Duration::from_millis(20));
+        }
+        mux.shutdown();
+        assert!(exited(pid), "shutdown returned while child {pid} was alive");
+        assert!(mux.lock().children.is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_child_reaped_by_a_request_leaves_the_record() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mux, marker) = fake_child(tmp.path());
+        // Its reader sees no end of output, so only the next request finds it gone.
+        fs::write(marker.with_extension("detach"), "").unwrap();
+        mux.start_child(&mut mux.lock()).unwrap();
+        let old = mux.lock().children[0].0;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !exited(old) {
+            assert!(Instant::now() < deadline, "the child never exited");
+            thread::sleep(Duration::from_millis(20));
+        }
+        let (mut one, replies) = session(&mux);
+        call(&mut one, 1, "y");
+        let reply = replies.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(reply.get("result").is_some(), "{reply}");
+        let children: Vec<u32> = mux.lock().children.iter().map(|c| c.0).collect();
+        assert!(
+            !children.contains(&old),
+            "reaped child {old} is still recorded: {children:?}"
+        );
+        let recorded = read_state(tmp.path()).unwrap()["children"].clone();
+        assert_eq!(recorded.as_array().map(Vec::len), Some(1), "{recorded}");
+        mux.shutdown();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_child_that_cannot_be_recorded_is_not_served() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mux, marker) = fake_child(tmp.path());
+        // The record is written through state.tmp, which cannot be created now.
+        fs::create_dir(tmp.path().join("state.tmp")).unwrap();
+        let started = mux.start_child(&mut mux.lock());
+        assert!(
+            started.is_err(),
+            "a child missing from state.json was served"
+        );
+        let st = mux.lock();
+        assert!(st.server.is_none() && st.children.is_empty());
+        drop(st);
+        assert_eq!(
+            running_with(&marker),
+            [0u32; 0],
+            "the child was left running"
+        );
+    }
+
+    #[test]
+    fn messages_the_child_would_not_act_on_change_no_route() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mux, _) = fake_child(tmp.path());
+        mux.start_child(&mut mux.lock()).unwrap();
+        let (mut one, replies) = session(&mux);
+        let next = || replies.recv_timeout(Duration::from_secs(5)).unwrap();
+        call(&mut one, 1, "slow");
+        // Without "jsonrpc": "2.0" the child cannot decode it and answers a parse error.
+        let unversioned = json!({"method": "notifications/cancelled", "params": {"requestId": 1}});
+        write_line(&mut one, &unversioned).unwrap();
+        let reply = next();
+        assert_eq!(reply["error"]["code"], -32700, "{reply}");
+        assert!(reply.get("id").is_none(), "{reply}");
+        // With a reason that is not a string the child reads it as some other notification.
+        let unknown = json!({"jsonrpc": "2.0", "method": "notifications/cancelled",
+            "params": {"requestId": 1, "reason": 5}});
+        write_line(&mut one, &unknown).unwrap();
+        let reply = next();
+        assert_eq!(reply["id"], 1, "request 1 lost its route: {reply}");
+        assert!(reply.get("result").is_some(), "{reply}");
+        // A request the child cannot decode gets the child's parse error and no route.
+        let request = json!({"id": 2, "method": "tools/call",
+            "params": {"name": "grep", "arguments": {}}});
+        write_line(&mut one, &request).unwrap();
+        let reply = next();
+        assert_eq!(reply["error"]["code"], -32700, "{reply}");
+        // An initialize the child would not read as one goes to the child like any request.
+        let initialize = json!({"jsonrpc": "2.0", "id": 3, "method": "initialize", "params": {}});
+        write_line(&mut one, &initialize).unwrap();
+        let reply = next();
+        assert_eq!(reply["id"], 3, "{reply}");
+        assert!(reply["result"].get("protocolVersion").is_none(), "{reply}");
+        // So does a request named like a notification the supervisor handles itself.
+        let request = json!({"jsonrpc": "2.0", "id": 4, "method": "notifications/initialized"});
+        write_line(&mut one, &request).unwrap();
+        assert_eq!(next()["id"], 4);
+        mux.shutdown();
+    }
+
+    #[test]
+    fn the_key_covers_what_selects_files() {
+        let args = [OsString::from("/repo"), OsString::from("--exact-base-path")];
+        let key_with = |vars: &[(&str, &str)]| {
+            let vars = vars
+                .iter()
+                .map(|(k, v)| (OsString::from(k), OsString::from(v)));
+            key(&args, vars, Some(b"boot".as_slice()))
+        };
+        let base = key_with(&[("HOME", "/h"), ("PATH", "/a")]);
+        let same = [
+            ("TERM", "x"),
+            ("PATH", "/b"),
+            ("FFF_MCP_SHARED", "1"),
+            ("GIT_EDITOR", "true"),
+            ("GIT_TRACE2_EVENT", "/t"),
+        ];
+        for (var, value) in same {
+            assert_eq!(base, key_with(&[(var, value), ("HOME", "/h")]), "{var}");
+        }
+        let split = [
+            "XDG_CONFIG_HOME",
+            "GIT_CONFIG_GLOBAL",
+            "GIT_DIR",
+            "GIT_SOMETHING_NEW",
+            "FFF_SCM_BACKEND",
+        ];
+        for var in split {
+            assert_ne!(base, key_with(&[("HOME", "/h"), (var, "/x")]), "{var}");
+        }
+        assert_ne!(base, key_with(&[("HOME", "/other")]));
+        let vars = [("HOME", "/h"), ("PATH", "/a")].map(|(k, v)| (k.into(), v.into()));
+        assert_ne!(base, key(&args, vars, Some(b"other".as_slice())), "boot");
     }
 
     // Why pidfds cannot be used here (old kernel, seccomp), if they cannot.
@@ -1050,6 +1357,109 @@ done
         thread::sleep(Duration::from_secs(30));
     }
 
+    const SHOW_THREAD: &str = "FFF_MCP_TEST_SHOW_THREAD";
+
+    // Run by the test below as its own process: prints the id of one of its threads,
+    // which has a start time but cannot be pinned (pidfd_open takes process ids only).
+    // Does nothing in an ordinary test run.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stand_in_with_a_thread() {
+        if std::env::var_os(SHOW_THREAD).is_none() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let link = fs::read_link("/proc/thread-self").unwrap();
+            let tid = link.file_name().unwrap().to_string_lossy().into_owned();
+            tx.send(tid).unwrap();
+            thread::sleep(Duration::from_secs(30));
+        });
+        println!("thread {}", rx.recv().unwrap());
+        thread::sleep(Duration::from_secs(30));
+    }
+
+    // A live process and the id of one of its threads (see stand_in_with_a_thread).
+    #[cfg(target_os = "linux")]
+    fn thread_that_cannot_be_pinned() -> (Child, u32) {
+        let mut process = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "shared::tests::stand_in_with_a_thread"])
+            .args(["--nocapture", "--test-threads=1"])
+            .env(SHOW_THREAD, "1")
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let out = BufReader::new(process.stdout.take().unwrap());
+        let tid = (out.lines().map_while(Result::ok))
+            .find_map(|line| line.rsplit_once("thread ")?.1.trim().parse().ok())
+            .unwrap();
+        (process, tid)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn recovery_waits_for_a_supervisor_it_cannot_pin() {
+        if let Some(reason) = pidfd_unavailable() {
+            eprintln!("skipped: {reason}");
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut process, tid) = thread_that_cannot_be_pinned();
+        // The supervisor still holds owner.lock while it stops on its own.
+        let held = open_lock(&tmp.path().join("owner.lock")).unwrap();
+        held.lock().unwrap();
+        publish_identities(tmp.path(), identity_of(tid), &[]);
+        let stopping = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(300));
+            held.unlock().unwrap();
+        });
+        replace_stuck_supervisor(tmp.path(), Duration::from_secs(5)).unwrap();
+        stopping.join().unwrap();
+        assert!(
+            process.try_wait().unwrap().is_none(),
+            "a supervisor that could not be pinned was signalled"
+        );
+        let _ = process.kill();
+        let _ = process.wait();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn recovery_waits_for_but_never_signals_a_child_it_cannot_pin() {
+        if let Some(reason) = pidfd_unavailable() {
+            eprintln!("skipped: {reason}");
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut process, tid) = thread_that_cannot_be_pinned();
+        // The supervisor is gone and owner.lock is free, but its child cannot be shown gone.
+        publish_identities(tmp.path(), (0, 0), &[identity_of(tid)]);
+        let started = Instant::now();
+        assert!(
+            replace_stuck_supervisor(tmp.path(), Duration::from_millis(300)).is_err(),
+            "a child that could not be checked was treated as gone"
+        );
+        assert!(
+            started.elapsed() >= Duration::from_millis(300),
+            "recovery gave up before its grace period"
+        );
+        // With owner.lock free the supervisor record does not matter, even when it cannot
+        // be checked; the live child is what recovery ends.
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        publish_identities(tmp.path(), identity_of(tid), &[identity_of(child.id())]);
+        replace_stuck_supervisor(tmp.path(), Duration::from_secs(5)).unwrap();
+        assert!(
+            child.try_wait().unwrap().is_some(),
+            "the child was not ended"
+        );
+        assert!(
+            process.try_wait().unwrap().is_none(),
+            "a process that could not be pinned was signalled"
+        );
+        let _ = process.kill();
+        let _ = process.wait();
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn recovery_waits_for_a_child_its_supervisor_left_behind() {
@@ -1078,7 +1488,7 @@ done
         let state = tmp.path().join("state.json");
         let deadline = Instant::now() + Duration::from_secs(1);
         let children = loop {
-            let children = read_state(tmp.path()).map(|s| s["children"].clone());
+            let children = read_state(tmp.path()).ok().map(|s| s["children"].clone());
             if let Some(Value::Array(children)) = children
                 && !children.is_empty()
             {
@@ -1121,7 +1531,7 @@ done
         replies.recv_timeout(Duration::from_secs(5)).unwrap();
         // A client cannot close another session: only the supervisor's own message counts.
         let forged = json!({"jsonrpc": "2.0", "method": SESSION_CLOSED,
-            "params": {"session": "0"}});
+            "params": {"session": "forged"}});
         write_line(&mut one, &forged).unwrap();
         one.shutdown(std::net::Shutdown::Both).unwrap();
         let log = tmp.path().join("serve.log");
@@ -1140,7 +1550,11 @@ done
         assert!(tag.is_string(), "untagged request: {call}");
         assert_eq!(&closed["params"]["session"], tag);
         assert_eq!(text.matches(SESSION_CLOSED).count(), 1, "{text}");
-        mux.stop_child();
+        assert!(
+            !text.contains("forged"),
+            "a forged close reached the child: {text}"
+        );
+        mux.shutdown();
     }
 
     #[test]

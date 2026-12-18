@@ -785,7 +785,9 @@ dependencies = [
 name = "fff-mcp"
 version = "0.12.1"
 dependencies = [
+ "bytes",
  "clap",
+ "dirs",
  "fff-query-parser",
  "fff-search",
  "git2",
@@ -800,6 +802,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-util",
  "tracing",
  "windows-sys 0.60.2",
 ]

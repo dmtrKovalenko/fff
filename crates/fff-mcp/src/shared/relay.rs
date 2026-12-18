@@ -13,9 +13,10 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use super::{START_BUDGET, lock, rpc_error};
+use super::{Inbound, START_BUDGET, inbound, lock, rpc_error};
 
-// Reconnects in a row without a single reply before the relay gives up.
+// Reconnect attempts in a row without a single reply before the relay gives up. An
+// attempt that fails and one that connects and then closes without a reply count alike.
 const RECONNECTS: usize = 3;
 
 struct Link {
@@ -86,65 +87,74 @@ where
                     let error = rpc_error(id, -32603, "the shared fff-mcp restarted; retry");
                     let _ = write_message(&mut output, &error);
                 }
-                failures += 1;
-                let next = if failures > RECONNECTS {
-                    Err(io::Error::other("no replies after reconnecting"))
-                } else {
-                    thread::sleep(Duration::from_millis(100 * failures as u64));
-                    reconnect()
-                        .and_then(|conn| replay(conn, held.init.as_deref()))
-                        .and_then(Upstream::new)
-                };
-                match next {
-                    Ok(up) => {
-                        held.conn = up.conn;
-                        replies = up.replies;
+                // The new connection is used only once its initialize is replayed and its
+                // reply reader is set up.
+                let up = loop {
+                    // A host that has gone needs no server.
+                    if closing.load(Ordering::Relaxed) {
+                        return;
                     }
-                    Err(e) => {
-                        eprintln!("fff-mcp: lost the shared server: {e}");
+                    failures += 1;
+                    if failures > RECONNECTS {
+                        eprintln!("fff-mcp: lost the shared server after {RECONNECTS} attempts");
                         std::process::exit(1);
                     }
+                    thread::sleep(Duration::from_millis(100 * failures as u64));
+                    let next = reconnect()
+                        .and_then(|conn| replay(conn, held.init.as_deref()))
+                        .and_then(Upstream::new);
+                    match next {
+                        Ok(up) => break up,
+                        Err(e) => eprintln!("fff-mcp: could not reach the shared server: {e}"),
+                    }
+                };
+                // The replayed initialize was answered, so this server works.
+                if held.init.is_some() {
+                    failures = 0;
                 }
+                held.conn = up.conn;
+                replies = up.replies;
             }
         });
     }
     let mut line = Vec::new();
+    // Every line goes on: the server skips or answers it the way the child would.
     while input.read_until(b'\n', &mut line).unwrap_or(0) > 0 {
-        if !line.trim_ascii().is_empty() {
-            if line.last() != Some(&b'\n') {
-                line.push(b'\n');
-            }
-            let mut held = lock(&link);
-            if let Some((id, method)) = request(&line) {
-                if method == "initialize" {
+        if line.last() != Some(&b'\n') {
+            line.push(b'\n');
+        }
+        let mut held = lock(&link);
+        match inbound(&line) {
+            Inbound::Request { initialize } => {
+                if initialize {
                     held.init = Some(line.clone());
                 }
-                held.pending.insert(id.to_string(), id);
-            } else if let Some(id) = cancelled(&line) {
-                // The host gave up on it, so a reconnect must not answer it.
-                held.pending.remove(&id.to_string());
+                if let Some(id) = field(&line, "/id") {
+                    held.pending.insert(id.to_string(), id);
+                }
             }
-            // A failed write is settled by the reconnect, which answers pending requests.
-            let _ = (&held.conn).write_all(&line);
+            // The host gave up on it, so a reconnect must not answer it.
+            Inbound::Cancel => {
+                if let Some(id) = field(&line, "/params/requestId") {
+                    held.pending.remove(&id.to_string());
+                }
+            }
+            _ => {}
         }
+        // A failed write is settled by the reconnect, which answers pending requests.
+        let _ = (&held.conn).write_all(&line);
+        drop(held);
         line.clear();
     }
     closing.store(true, Ordering::Relaxed);
     let _ = lock(&link).conn.shutdown(std::net::Shutdown::Both);
 }
 
-fn request(line: &[u8]) -> Option<(Value, String)> {
+// Only lines the server reads as a request or a cancellation are tracked (see inbound).
+fn field(line: &[u8], pointer: &str) -> Option<Value> {
+    let line = line.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(line);
     let msg: Value = serde_json::from_slice(line).ok()?;
-    let method = msg.get("method")?.as_str()?.to_owned();
-    Some((msg.get("id")?.clone(), method))
-}
-
-fn cancelled(line: &[u8]) -> Option<Value> {
-    let msg: Value = serde_json::from_slice(line).ok()?;
-    if msg.get("method")?.as_str()? != "notifications/cancelled" || msg.get("id").is_some() {
-        return None;
-    }
-    msg.pointer("/params/requestId").cloned()
+    msg.pointer(pointer).cloned()
 }
 
 fn response_id(line: &[u8]) -> Option<Value> {
@@ -161,7 +171,7 @@ fn replay(mut conn: UnixStream, init: Option<&[u8]>) -> io::Result<UnixStream> {
     let Some(init) = init else {
         return Ok(conn);
     };
-    let id = request(init).map(|(id, _)| id);
+    let id = field(init, "/id");
     conn.write_all(init)?;
     conn.set_read_timeout(Some(START_BUDGET))?;
     let mut line = Vec::new();
@@ -221,6 +231,17 @@ mod tests {
         rx.recv_timeout(Duration::from_secs(5)).unwrap()
     }
 
+    fn initialize(id: u64) -> Value {
+        json!({"jsonrpc": "2.0", "id": id, "method": "initialize", "params": {
+            "protocolVersion": "2025-06-18", "capabilities": {},
+            "clientInfo": {"name": "test", "version": "0"}}})
+    }
+
+    fn tool_call(id: u64) -> Value {
+        json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {"name": "grep", "arguments": {}}})
+    }
+
     #[test]
     fn a_session_survives_its_supervisor() {
         let (relay_side, first_server) = UnixStream::pair().unwrap();
@@ -245,27 +266,18 @@ mod tests {
 
         let first = lines(first_server.try_clone().unwrap());
         let mut first_server = first_server;
-        send(
-            &mut host,
-            json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {}}),
-        );
+        send(&mut host, initialize(0));
         assert_eq!(next(&first)["method"], "initialize");
         send(
             &mut first_server,
             json!({"jsonrpc": "2.0", "id": 0, "result": {}}),
         );
         assert_eq!(next(&replies)["id"], 0);
-        send(
-            &mut host,
-            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {}}),
-        );
+        send(&mut host, tool_call(1));
         assert_eq!(next(&first)["id"], 1);
 
         // Request 3 is cancelled by the host, so only request 1 is still in flight.
-        send(
-            &mut host,
-            json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {}}),
-        );
+        send(&mut host, tool_call(3));
         assert_eq!(next(&first)["id"], 3);
         send(
             &mut host,
@@ -273,6 +285,15 @@ mod tests {
                 "params": {"requestId": 3}}),
         );
         assert_eq!(next(&first)["method"], "notifications/cancelled");
+        // Neither is a cancellation the server acts on: one lacks "jsonrpc": "2.0", the
+        // other has a reason that is not a string. Request 1 stays in flight.
+        let unversioned = json!({"method": "notifications/cancelled", "params": {"requestId": 1}});
+        send(&mut host, unversioned);
+        assert!(next(&first).get("jsonrpc").is_none());
+        let unknown = json!({"jsonrpc": "2.0", "method": "notifications/cancelled",
+            "params": {"requestId": 1, "reason": 5}});
+        send(&mut host, unknown);
+        assert_eq!(next(&first)["params"]["reason"], 5);
 
         // The supervisor goes away with request 1 in flight.
         first_server.shutdown(std::net::Shutdown::Both).unwrap();
@@ -291,10 +312,7 @@ mod tests {
             json!({"jsonrpc": "2.0", "id": 0, "result": {}}),
         );
         assert_eq!(next(&second)["method"], "notifications/initialized");
-        send(
-            &mut host,
-            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {}}),
-        );
+        send(&mut host, tool_call(2));
         assert_eq!(next(&second)["id"], 2);
         send(
             &mut second_server,
@@ -305,5 +323,134 @@ mod tests {
             replies.recv_timeout(Duration::from_millis(300)).is_err(),
             "the replayed initialize reply leaked to the host"
         );
+    }
+
+    #[test]
+    fn a_failed_reconnect_is_retried() {
+        let (relay_side, first_server) = UnixStream::pair().unwrap();
+        let (second_side, second_server) = UnixStream::pair().unwrap();
+        let (mut host, host_input) = UnixStream::pair().unwrap();
+        let (host_output, host_view) = UnixStream::pair().unwrap();
+        // The first attempt finds no supervisor, as while the old one is still stopping.
+        let mut attempts = vec![Ok(second_side), Err(io::Error::other("no supervisor yet"))];
+        let reconnect = move || {
+            attempts
+                .pop()
+                .unwrap_or_else(|| Err(io::Error::other("no supervisor")))
+        };
+        let relayed = thread::spawn(move || {
+            relay(
+                Upstream::new(relay_side).unwrap(),
+                reconnect,
+                BufReader::new(host_input),
+                host_output,
+            )
+        });
+        let replies = lines(host_view);
+        let first = lines(first_server.try_clone().unwrap());
+        let mut first_server = first_server;
+        send(&mut host, initialize(0));
+        assert_eq!(next(&first)["method"], "initialize");
+        send(
+            &mut first_server,
+            json!({"jsonrpc": "2.0", "id": 0, "result": {}}),
+        );
+        assert_eq!(next(&replies)["id"], 0);
+        first_server.shutdown(std::net::Shutdown::Both).unwrap();
+
+        let second = lines(second_server.try_clone().unwrap());
+        let mut second_server = second_server;
+        assert_eq!(next(&second)["method"], "initialize");
+        send(
+            &mut second_server,
+            json!({"jsonrpc": "2.0", "id": 0, "result": {}}),
+        );
+        assert_eq!(next(&second)["method"], "notifications/initialized");
+        send(&mut host, tool_call(5));
+        assert_eq!(next(&second)["id"], 5);
+        // The host goes first, so the relay stops without reconnecting.
+        drop(host);
+        relayed.join().unwrap();
+    }
+
+    #[test]
+    fn lines_go_to_the_server_as_the_host_sent_them() {
+        let (relay_side, server) = UnixStream::pair().unwrap();
+        let (mut host, host_input) = UnixStream::pair().unwrap();
+        let (host_output, _host_view) = UnixStream::pair().unwrap();
+        let reconnect = || Err(io::Error::other("no supervisor"));
+        let relayed = thread::spawn(move || {
+            relay(
+                Upstream::new(relay_side).unwrap(),
+                reconnect,
+                BufReader::new(host_input),
+                host_output,
+            )
+        });
+        // Local mode answers a line of blanks with a parse error, so the server must see it.
+        host.write_all(b" \t\r\n").unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let (mut seen, mut server) = (String::new(), BufReader::new(server));
+        server.read_line(&mut seen).unwrap();
+        assert_eq!(seen, " \t\r\n");
+        // The host goes first, so the relay stops without reconnecting.
+        drop(host);
+        relayed.join().unwrap();
+    }
+
+    #[test]
+    fn an_idle_session_outlives_more_supervisors_than_the_retry_budget() {
+        let (relay_side, first_server) = UnixStream::pair().unwrap();
+        let (mut host, host_input) = UnixStream::pair().unwrap();
+        let (host_output, host_view) = UnixStream::pair().unwrap();
+        let pairs: Vec<_> = (0..=RECONNECTS + 1)
+            .map(|_| UnixStream::pair().unwrap())
+            .collect();
+        let (mut sides, servers): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
+        sides.reverse();
+        let reconnect = move || (sides.pop()).ok_or_else(|| io::Error::other("no supervisor"));
+        let relayed = thread::spawn(move || {
+            relay(
+                Upstream::new(relay_side).unwrap(),
+                reconnect,
+                BufReader::new(host_input),
+                host_output,
+            )
+        });
+        let replies = lines(host_view);
+        let first = lines(first_server.try_clone().unwrap());
+        let mut first_server = first_server;
+        send(&mut host, initialize(0));
+        assert_eq!(next(&first)["method"], "initialize");
+        send(
+            &mut first_server,
+            json!({"jsonrpc": "2.0", "id": 0, "result": {}}),
+        );
+        assert_eq!(next(&replies)["id"], 0);
+        first_server.shutdown(std::net::Shutdown::Both).unwrap();
+
+        // Each new supervisor answers the replayed initialize and then goes away while
+        // the host sends nothing.
+        let last = servers.len() - 1;
+        for (n, mut server) in servers.into_iter().enumerate() {
+            let seen = lines(server.try_clone().unwrap());
+            assert_eq!(next(&seen)["method"], "initialize", "supervisor {n}");
+            send(
+                &mut server,
+                json!({"jsonrpc": "2.0", "id": 0, "result": {}}),
+            );
+            assert_eq!(next(&seen)["method"], "notifications/initialized");
+            if n < last {
+                server.shutdown(std::net::Shutdown::Both).unwrap();
+                continue;
+            }
+            send(&mut host, tool_call(9));
+            assert_eq!(next(&seen)["id"], 9);
+        }
+        // The host goes first, so the relay stops without reconnecting.
+        drop(host);
+        relayed.join().unwrap();
     }
 }

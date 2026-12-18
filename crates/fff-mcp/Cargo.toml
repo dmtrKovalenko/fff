@@ -36,6 +36,10 @@ clap = { version = "4", features = ["derive", "env"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+# Shared mode (Unix only): the home guard and rmcp's line codec.
+dirs = { workspace = true }
+bytes = "1"
+tokio-util = { version = "0.7", features = ["codec"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.60", features = [

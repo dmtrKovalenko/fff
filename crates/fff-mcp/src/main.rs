@@ -363,7 +363,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.shared {
         let base_path =
             std::fs::canonicalize(&base_path).unwrap_or_else(|_| base_path.clone().into());
-        if shared::proxy_to_daemon(&base_path, args.shared_child_args(&base_path)) {
+        // The child gets the resolved root, while the home guard compares paths as written.
+        // Compared here in one representation, so shared mode never indexes a home the
+        // local server would refuse; serving locally then applies its own check.
+        let home = dirs::home_dir().and_then(|home| std::fs::canonicalize(home).ok());
+        let refused_home = !args.enable_home_scan && home.as_deref() == Some(base_path.as_path());
+        if !refused_home && shared::proxy_to_daemon(&base_path, args.shared_child_args(&base_path))
+        {
             return Ok(());
         }
     }
