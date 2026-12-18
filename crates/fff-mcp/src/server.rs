@@ -10,7 +10,7 @@ use rayon::prelude::*;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::*;
 use rmcp::{ServerHandler, schemars, tool, tool_handler, tool_router};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -249,6 +249,10 @@ const MAX_SESSION_CURSORS: usize = 1024;
 struct SessionCursors {
     stores: HashMap<String, Arc<Mutex<CursorStore>>>,
     order: VecDeque<String>,
+    // Recently closed sessions. A tool call read before the close can still be running
+    // and must not recreate the session's store.
+    closed: HashSet<String>,
+    closed_order: VecDeque<String>,
 }
 
 #[derive(Clone)]
@@ -292,6 +296,12 @@ impl FffServer {
             .session_cursors
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        if sessions.closed.contains(session) {
+            return Self {
+                cursor_store: Arc::new(Mutex::new(CursorStore::new())),
+                ..self.clone()
+            };
+        }
         // The least recently used session loses its store first; its cursors then expire.
         if let Some(position) = sessions.order.iter().position(|s| s == session) {
             let recent = sessions.order.remove(position).unwrap();
@@ -319,6 +329,13 @@ impl FffServer {
             .unwrap_or_else(|e| e.into_inner());
         sessions.stores.remove(session);
         sessions.order.retain(|s| s != session);
+        if sessions.closed.insert(session.to_owned()) {
+            sessions.closed_order.push_back(session.to_owned());
+        }
+        while sessions.closed_order.len() > MAX_SESSION_CURSORS {
+            let oldest = sessions.closed_order.pop_front().unwrap();
+            sessions.closed.remove(&oldest);
+        }
     }
 
     fn bump_activity(&self) {
@@ -3776,5 +3793,10 @@ mod tests {
 
         server.release_session("a");
         assert_eq!(store("a").lock().unwrap().get(&mine), None);
+        // A tool call that finishes after the close does not bring the store back.
+        store("a").lock().unwrap().store(2);
+        let sessions = server.session_cursors.lock().unwrap();
+        assert!(!sessions.stores.contains_key("a"));
+        assert!(!sessions.order.contains(&"a".to_owned()));
     }
 }

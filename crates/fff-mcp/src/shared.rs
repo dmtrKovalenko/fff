@@ -78,20 +78,22 @@ pub(crate) fn supervise(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     // Held until cleanup ends, so new clients wait and then start a fresh supervisor.
     let clients = open_lock(&dir.join("clients.lock"))?;
     let result = mux.run(&sock, &clients);
-    let _ = fs::remove_file(&state);
     let _ = fs::remove_file(&sock);
+    // Recovery finds the child through state.json, so it stays until the child is gone.
     mux.stop_child();
+    let _ = fs::remove_file(&state);
     drop(owner);
     result
 }
 
-fn connect(base_path: &Path, args: &[OsString]) -> io::Result<(UnixStream, PathBuf, File)> {
+fn connect(base_path: &Path, args: &[OsString]) -> io::Result<(relay::Upstream, PathBuf, File)> {
     let dir = state_dir(args)?;
     // Held for the whole session: the supervisor counts clients by this lock.
     let clients = open_lock(&dir.join("clients.lock"))?;
     clients.lock_shared()?;
     let sock = ensure_supervisor(&dir, base_path, args)?;
-    Ok((UnixStream::connect(sock)?, dir, clients))
+    let up = relay::Upstream::new(UnixStream::connect(sock)?)?;
+    Ok((up, dir, clients))
 }
 
 // Set by SIGTERM: the supervisor then stops its child before it releases owner.lock.
@@ -133,6 +135,9 @@ struct State {
     generation: u64,
     router: Router,
     sessions: HashMap<u64, Arc<Session>>,
+    // Every child not reaped yet, with its start time: the one serving, one still in its
+    // handshake and ones being stopped.
+    children: Vec<(u32, Option<u64>)>,
 }
 
 struct Mux {
@@ -161,6 +166,7 @@ impl Mux {
         sock: &Path,
         clients: &File,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        self.publish(&self.lock());
         self.start_child(&mut self.lock())?;
         let listener = UnixListener::bind(sock)?;
         fs::set_permissions(sock, fs::Permissions::from_mode(0o600))?;
@@ -171,7 +177,6 @@ impl Mux {
                 thread::spawn(move || mux.serve(conn));
             }
         });
-        self.publish(&self.lock());
         let idle = idle_timeout();
         let step = (idle / 3).clamp(Duration::from_millis(200), Duration::from_secs(5));
         loop {
@@ -205,13 +210,11 @@ impl Mux {
         *self.last_active.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
     }
 
-    // Called with the state lock held, so the file always matches the current child.
+    // Called with the state lock held, so the file always lists the live children.
     fn publish(&self, st: &State) {
-        let child = st.server.as_ref().map(|s| s.child.id());
         let me = std::process::id();
         let start = process_start(me as i32);
-        let child_start = child.and_then(|pid| process_start(pid as i32));
-        let data = json!({"pid": me, "start": start, "fff_pid": child, "fff_start": child_start});
+        let data = json!({"pid": me, "start": start, "children": st.children});
         let (path, tmp) = (self.dir.join("state.json"), self.dir.join("state.tmp"));
         if let Err(e) = fs::write(&tmp, data.to_string()).and_then(|_| fs::rename(&tmp, &path)) {
             tracing::warn!("could not write {}: {e}", path.display());
@@ -234,6 +237,10 @@ impl Mux {
             command.env_remove(name);
         }
         let mut child = command.spawn()?;
+        // Published before the handshake, so recovery can stop a child that never answers.
+        let pid = child.id();
+        st.children.push((pid, process_start(pid as i32)));
+        self.publish(st);
         let (mut stdin, stdout) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
         let mut reader = BufReader::new(stdout);
         let init = match handshake(&child, &mut stdin, &mut reader) {
@@ -241,6 +248,8 @@ impl Mux {
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                st.children.retain(|c| c.0 != pid);
+                self.publish(st);
                 return Err(e);
             }
         };
@@ -253,7 +262,6 @@ impl Mux {
             stdin: Arc::new(Mutex::new(stdin)),
             generation,
         });
-        self.publish(st);
         let mux = self.clone();
         thread::spawn(move || mux.read_child(reader, generation));
         Ok(())
@@ -270,9 +278,7 @@ impl Mux {
         // its output can take a while to exit, and every session needs that lock.
         let (server, lost) = {
             let mut st = self.lock();
-            let server = (st.server)
-                .take_if(|s| s.generation == generation)
-                .inspect(|_| self.publish(&st));
+            let server = (st.server).take_if(|s| s.generation == generation);
             let lost: Vec<_> = (st.router.drop_generation(generation).into_iter())
                 .filter_map(|route| Some((st.sessions.get(&route.session)?.clone(), route.id)))
                 .collect();
@@ -285,7 +291,7 @@ impl Mux {
                 "fff-mcp exited; the next request starts it again",
             ));
         }
-        let code = server.map(|mut server| stop_group(&mut server.child, Duration::from_secs(1)));
+        let code = server.map(|mut server| self.stop(&mut server.child, Duration::from_secs(1)));
         tracing::info!(?code, pending = lost.len(), "shared fff-mcp exited");
     }
 
@@ -351,6 +357,10 @@ impl Mux {
         if method.is_empty() || method == "notifications/initialized" {
             return;
         }
+        // Reserved for the supervisor's own cleanup, which writes to the child directly.
+        if method == SESSION_CLOSED && id.is_none() {
+            return;
+        }
         let mut failure = None;
         let mut failed = None;
         // A dying child can still look alive; on a failed write, replace it once.
@@ -359,9 +369,9 @@ impl Mux {
                 let mut st = self.lock();
                 let stale = st.server.as_ref().map(|s| s.generation) == failed && failed.is_some();
                 if stale && let Some(mut dead) = st.server.take() {
-                    self.publish(&st);
                     // Reaped on its own thread, outside the state lock.
-                    thread::spawn(move || stop_group(&mut dead.child, Duration::ZERO));
+                    let mux = self.clone();
+                    thread::spawn(move || mux.stop(&mut dead.child, Duration::ZERO));
                 }
                 let alive =
                     (st.server.as_mut()).is_some_and(|s| matches!(s.child.try_wait(), Ok(None)));
@@ -456,8 +466,17 @@ impl Mux {
     fn stop_child(&self) {
         let server = self.lock().server.take();
         if let Some(mut server) = server {
-            stop_group(&mut server.child, Duration::from_secs(10));
+            self.stop(&mut server.child, Duration::from_secs(10));
         }
+    }
+
+    // Stops and reaps a child, then drops it from state.json. Not under the state lock.
+    fn stop(&self, child: &mut Child, grace: Duration) -> Option<i32> {
+        let code = stop_group(child, grace);
+        let mut st = self.lock();
+        st.children.retain(|c| c.0 != child.id());
+        self.publish(&st);
+        code
     }
 }
 
@@ -481,9 +500,13 @@ fn handshake(
     reader: &mut BufReader<ChildStdout>,
 ) -> io::Result<Value> {
     // Kill the child if it never answers or the supervisor is told to stop, which ends
-    // the read below.
+    // the read below. The timer may signal only while this function runs: the caller
+    // reaps the child after it returns, and the pid could then belong to another process.
     let (done, timer) = mpsc::channel::<()>();
     let pid = child.id() as libc::pid_t;
+    // Some(fired) while the timer may still signal; None once the handshake is over.
+    let gate = Arc::new(Mutex::new(Some(false)));
+    let timer_gate = gate.clone();
     thread::spawn(move || {
         let deadline = Instant::now() + START_BUDGET;
         while Instant::now() < deadline && !STOP.load(Ordering::Relaxed) {
@@ -494,7 +517,10 @@ fn handshake(
                 return;
             }
         }
-        unsafe { libc::kill(pid, libc::SIGKILL) };
+        if let Some(fired) = lock(&timer_gate).as_mut() {
+            *fired = true;
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
     });
     // Ask for the newest version so each session can negotiate down from it.
     let request = json!({"jsonrpc": "2.0", "id": INIT_ID, "method": "initialize", "params": {
@@ -522,6 +548,12 @@ fn handshake(
         }
     })();
     let _ = done.send(());
+    // After this the timer cannot signal; if it already did, the child is being killed.
+    if lock(&gate).take() == Some(true) {
+        return Err(io::Error::other(
+            "fff-mcp did not finish initialize in time",
+        ));
+    }
     result
 }
 
@@ -591,11 +623,18 @@ fn ensure_supervisor(dir: &Path, base_path: &Path, args: &[OsString]) -> io::Res
 // (outside Linux) nothing is signalled and the caller serves locally.
 fn replace_stuck_supervisor(dir: &Path, grace: Duration) -> io::Result<()> {
     let owner = open_lock(&dir.join("owner.lock"))?;
-    let released = |wait: Duration| {
+    let state = read_state(dir).unwrap_or_default();
+    let supervisor = identity(&state["pid"], &state["start"]).and_then(Pinned::new);
+    let children: Vec<_> = (state["children"].as_array().into_iter().flatten())
+        .filter_map(|c| identity(&c[0], &c[1]).and_then(Pinned::new))
+        .collect();
+    // Settled once owner.lock is free and every published child has exited.
+    let settled = |wait: Duration| {
         let deadline = Instant::now() + wait;
         loop {
-            if owner.try_lock().is_ok() {
-                return owner.unlock().is_ok();
+            let free = owner.try_lock().is_ok() && owner.unlock().is_ok();
+            if free && children.iter().all(Pinned::exited) {
+                return true;
             }
             if Instant::now() >= deadline {
                 return false;
@@ -603,24 +642,21 @@ fn replace_stuck_supervisor(dir: &Path, grace: Duration) -> io::Result<()> {
             thread::sleep(Duration::from_millis(100));
         }
     };
-    if released(Duration::ZERO) {
+    if settled(Duration::ZERO) {
         return Ok(());
     }
-    let state = read_state(dir);
-    let supervisor = state.as_ref().and_then(|s| identity(s, "pid", "start"));
-    let child = state
-        .as_ref()
-        .and_then(|s| identity(s, "fff_pid", "fff_start"));
-    if let Some((pid, start)) = supervisor {
-        signal(pid, start, libc::SIGTERM);
+    // A live supervisor stops its children on SIGTERM; children it left behind get it.
+    match &supervisor {
+        Some(supervisor) if !supervisor.exited() => supervisor.signal(libc::SIGTERM),
+        _ => children.iter().for_each(|c| c.signal(libc::SIGTERM)),
     }
-    if released(grace) {
+    if settled(grace) {
         return Ok(());
     }
-    for (pid, start) in [supervisor, child].into_iter().flatten() {
-        signal(pid, start, libc::SIGKILL);
+    for process in supervisor.iter().chain(&children) {
+        process.signal(libc::SIGKILL);
     }
-    if released(Duration::from_secs(2)) {
+    if settled(Duration::from_secs(2)) {
         Ok(())
     } else {
         Err(io::Error::other("a stuck shared server did not exit"))
@@ -631,9 +667,8 @@ fn read_state(dir: &Path) -> Option<Value> {
     serde_json::from_slice(&fs::read(dir.join("state.json")).ok()?).ok()
 }
 
-fn identity(state: &Value, pid: &str, start: &str) -> Option<(i32, u64)> {
-    let pid = i32::try_from(state.get(pid)?.as_i64()?).ok()?;
-    Some((pid, state.get(start)?.as_u64()?))
+fn identity(pid: &Value, start: &Value) -> Option<(i32, u64)> {
+    Some((i32::try_from(pid.as_i64()?).ok()?, start.as_u64()?))
 }
 
 // Start time of a process in clock ticks since boot (field 22 of /proc/<pid>/stat).
@@ -653,33 +688,67 @@ fn process_start(_pid: i32) -> Option<u64> {
     None
 }
 
+// A published process held by a pidfd. The pidfd is opened before the start time is
+// checked, so a reused pid never receives a signal.
 #[cfg(target_os = "linux")]
-fn signal(pid: i32, start: u64, signal: libc::c_int) -> bool {
-    use std::os::fd::{FromRawFd, OwnedFd};
-    if pid <= 1 {
-        return false;
+struct Pinned(std::os::fd::OwnedFd);
+
+#[cfg(target_os = "linux")]
+impl Pinned {
+    fn new((pid, start): (i32, u64)) -> Option<Self> {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        if pid <= 1 {
+            return None;
+        }
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        if fd < 0 {
+            return None;
+        }
+        let pidfd = unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) };
+        (process_start(pid) == Some(start)).then_some(Self(pidfd))
     }
-    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
-    if fd < 0 {
-        return false;
-    }
-    let pidfd = unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) };
-    // The pidfd now refers to one process; check that it is the one that published.
-    process_start(pid) == Some(start)
-        && unsafe {
+
+    fn signal(&self, signal: libc::c_int) {
+        use std::os::fd::AsRawFd;
+        unsafe {
             libc::syscall(
                 libc::SYS_pidfd_send_signal,
-                std::os::fd::AsRawFd::as_raw_fd(&pidfd),
+                self.0.as_raw_fd(),
                 signal,
                 std::ptr::null::<libc::siginfo_t>(),
                 0,
             )
-        } == 0
+        };
+    }
+
+    // A pidfd becomes readable when its process exits.
+    fn exited(&self) -> bool {
+        use std::os::fd::AsRawFd;
+        let mut fd = libc::pollfd {
+            fd: self.0.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut fd, 1, 0) };
+        ready == 1
+    }
 }
 
+// Without pidfds nothing is signalled, and children cannot be watched.
 #[cfg(not(target_os = "linux"))]
-fn signal(_pid: i32, _start: u64, _signal: libc::c_int) -> bool {
-    false
+struct Pinned;
+
+#[cfg(not(target_os = "linux"))]
+impl Pinned {
+    fn new(_: (i32, u64)) -> Option<Self> {
+        None
+    }
+
+    fn signal(&self, _: libc::c_int) {}
+
+    fn exited(&self) -> bool {
+        true
+    }
 }
 
 fn supervisor_child_args() -> Vec<OsString> {
@@ -701,7 +770,9 @@ fn without_supervise_flag(raw: impl IntoIterator<Item = OsString>) -> Vec<OsStri
 
 fn state_dir(args: &[OsString]) -> io::Result<PathBuf> {
     let mut hasher = DefaultHasher::new();
-    (VERSION, args).hash(&mut hasher);
+    // The child checks the home directory against the HOME it inherits, so hosts with
+    // different homes must not share one.
+    (VERSION, args, std::env::var_os("HOME")).hash(&mut hasher);
     let root = match std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) {
         Some(dir) if dir.is_absolute() => dir.join("fff-mcp"),
         _ => std::env::temp_dir().join(format!("fff-mcp-{}", unsafe { libc::getuid() })),
@@ -888,10 +959,13 @@ done
         reason
     }
 
-    fn publish_identities(dir: &Path, supervisor: (u32, u64), child: Option<(u32, u64)>) {
-        let data = json!({"pid": supervisor.0, "start": supervisor.1,
-            "fff_pid": child.map(|c| c.0), "fff_start": child.map(|c| c.1)});
+    fn publish_identities(dir: &Path, supervisor: (u32, u64), children: &[(u32, u64)]) {
+        let data = json!({"pid": supervisor.0, "start": supervisor.1, "children": children});
         fs::write(dir.join("state.json"), data.to_string()).unwrap();
+    }
+
+    fn identity_of(pid: u32) -> (u32, u64) {
+        (pid, process_start(pid as i32).unwrap())
     }
 
     #[cfg(target_os = "linux")]
@@ -910,14 +984,14 @@ done
         let start = process_start(other.id() as i32).unwrap();
 
         // Same pid, other start time: another process now has that pid.
-        publish_identities(tmp.path(), (other.id(), start + 1), None);
+        publish_identities(tmp.path(), (other.id(), start + 1), &[]);
         assert!(replace_stuck_supervisor(tmp.path(), Duration::from_millis(300)).is_err());
         assert!(
             matches!(other.try_wait(), Ok(None)),
             "a process with a reused pid was signalled"
         );
 
-        publish_identities(tmp.path(), (other.id(), start), None);
+        publish_identities(tmp.path(), (other.id(), start), &[]);
         assert!(replace_stuck_supervisor(tmp.path(), Duration::from_millis(300)).is_err());
         assert_eq!(other.wait().unwrap().signal(), Some(libc::SIGTERM));
     }
@@ -932,11 +1006,11 @@ done
         }
         let tmp = tempfile::tempdir().unwrap();
         let lock_path = tmp.path().join("owner.lock");
-        // Holds owner.lock and ignores SIGTERM, like a supervisor stuck in its cleanup.
-        let mut supervisor = Command::new("sh")
-            .arg("-c")
-            .arg("trap '' TERM; exec 9>\"$0\"; flock -x 9; exec sleep 30")
-            .arg(&lock_path)
+        let mut supervisor = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "shared::tests::stand_in_holding_a_lock"])
+            .args(["--nocapture", "--test-threads=1"])
+            .env(HOLD_LOCK, &lock_path)
+            .stdout(Stdio::null())
             .spawn()
             .unwrap();
         let probe = open_lock(&lock_path).unwrap();
@@ -950,16 +1024,85 @@ done
             thread::sleep(Duration::from_millis(20));
         }
         let mut child = Command::new("sleep").arg("30").spawn().unwrap();
-        let identity = |pid: u32| (pid, process_start(pid as i32).unwrap());
         publish_identities(
             tmp.path(),
-            identity(supervisor.id()),
-            Some(identity(child.id())),
+            identity_of(supervisor.id()),
+            &[identity_of(child.id())],
         );
 
         replace_stuck_supervisor(tmp.path(), Duration::from_millis(300)).unwrap();
         assert_eq!(supervisor.wait().unwrap().signal(), Some(libc::SIGKILL));
         assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
+    }
+
+    const HOLD_LOCK: &str = "FFF_MCP_TEST_HOLD_LOCK";
+
+    // Run by the test above as its own process: holds the lock and ignores SIGTERM, like
+    // a supervisor stuck in its cleanup. Does nothing in an ordinary test run.
+    #[test]
+    fn stand_in_holding_a_lock() {
+        let Some(path) = std::env::var_os(HOLD_LOCK) else {
+            return;
+        };
+        unsafe { libc::signal(libc::SIGTERM, libc::SIG_IGN) };
+        let lock = open_lock(Path::new(&path)).unwrap();
+        lock.lock().unwrap();
+        thread::sleep(Duration::from_secs(30));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn recovery_waits_for_a_child_its_supervisor_left_behind() {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(reason) = pidfd_unavailable() {
+            eprintln!("skipped: {reason}");
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        // The supervisor is gone and owner.lock is free, but its child still runs.
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        publish_identities(tmp.path(), (0, 0), &[identity_of(child.id())]);
+        replace_stuck_supervisor(tmp.path(), Duration::from_secs(5)).unwrap();
+        let status = child.try_wait().unwrap();
+        assert_eq!(status.and_then(|s| s.signal()), Some(libc::SIGTERM));
+    }
+
+    #[test]
+    fn a_child_in_its_handshake_is_published() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Never answers initialize, and exits after a while.
+        let args = ["-c", "sleep 2"].map(OsString::from).to_vec();
+        let mux = Arc::new(Mux::new(tmp.path().into(), "/bin/sh".into(), args));
+        let starting = mux.clone();
+        let start = thread::spawn(move || starting.start_child(&mut starting.lock()).is_err());
+        let state = tmp.path().join("state.json");
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let children = loop {
+            let children = read_state(tmp.path()).map(|s| s["children"].clone());
+            if let Some(Value::Array(children)) = children
+                && !children.is_empty()
+            {
+                break children;
+            }
+            assert!(Instant::now() < deadline, "no child in {}", state.display());
+            thread::sleep(Duration::from_millis(20));
+        };
+        let pid = children[0][0].as_i64().unwrap() as i32;
+        assert_eq!(
+            unsafe { libc::kill(pid, 0) },
+            0,
+            "the published child is gone"
+        );
+        assert!(
+            start.join().unwrap(),
+            "a child that never answered was accepted"
+        );
+        let after = read_state(tmp.path()).unwrap();
+        assert_eq!(
+            after["children"],
+            json!([]),
+            "a reaped child is still published"
+        );
     }
 
     #[test]
@@ -976,6 +1119,10 @@ done
         let (mut one, replies) = session(&mux);
         call(&mut one, 1, "y");
         replies.recv_timeout(Duration::from_secs(5)).unwrap();
+        // A client cannot close another session: only the supervisor's own message counts.
+        let forged = json!({"jsonrpc": "2.0", "method": SESSION_CLOSED,
+            "params": {"session": "0"}});
+        write_line(&mut one, &forged).unwrap();
         one.shutdown(std::net::Shutdown::Both).unwrap();
         let log = tmp.path().join("serve.log");
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -987,8 +1134,11 @@ done
             assert!(Instant::now() < deadline, "no {SESSION_CLOSED} in {text}");
             thread::sleep(Duration::from_millis(20));
         };
-        assert_eq!(closed["params"]["session"], "1");
         let text = fs::read_to_string(&log).unwrap();
+        let call: Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+        let tag = &call["params"]["_meta"][crate::server::SESSION_META];
+        assert!(tag.is_string(), "untagged request: {call}");
+        assert_eq!(&closed["params"]["session"], tag);
         assert_eq!(text.matches(SESSION_CLOSED).count(), 1, "{text}");
         mux.stop_child();
     }

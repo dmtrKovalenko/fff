@@ -330,24 +330,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .to_string()
     });
 
-    let base_path = match Repository::discover(&base_path) {
-        _ if args.exact_base_path => base_path,
-        Ok(repo) => {
-            if let Some(workdir) = repo.workdir() {
-                let git_root = workdir.to_string_lossy().to_string();
-                tracing::info!("Discovered git root: {}", git_root);
-                git_root
-            } else {
-                tracing::info!("Git repository is bare, using base path: {}", base_path);
+    // The shared supervisor already resolved the root; discovery would only repeat it.
+    let base_path = if args.exact_base_path {
+        base_path
+    } else {
+        match Repository::discover(&base_path) {
+            Ok(repo) => {
+                if let Some(workdir) = repo.workdir() {
+                    let git_root = workdir.to_string_lossy().to_string();
+                    tracing::info!("Discovered git root: {}", git_root);
+                    git_root
+                } else {
+                    tracing::info!("Git repository is bare, using base path: {}", base_path);
+                    base_path
+                }
+            }
+            Err(_) => {
+                tracing::info!(
+                    "No git repository found, indexing from base path: {}",
+                    base_path
+                );
                 base_path
             }
-        }
-        Err(_) => {
-            tracing::info!(
-                "No git repository found, indexing from base path: {}",
-                base_path
-            );
-            base_path
         }
     };
 

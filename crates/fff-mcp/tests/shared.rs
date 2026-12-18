@@ -351,8 +351,10 @@ fn state_dir(run: &Path) -> PathBuf {
 fn state(dir: &Path) -> (u32, Option<u32>) {
     let data: Value =
         serde_json::from_slice(&std::fs::read(dir.join("state.json")).unwrap()).unwrap();
-    let pid = |key: &str| data[key].as_u64().map(|pid| pid as u32);
-    (pid("pid").unwrap(), pid("fff_pid"))
+    let pid = |value: &Value| value.as_u64().map(|pid| pid as u32);
+    // Children are listed oldest first; the last one is the newest.
+    let child = data["children"].as_array().and_then(|c| c.last());
+    (pid(&data["pid"]).unwrap(), child.and_then(|c| pid(&c[0])))
 }
 
 fn children(parent: u32) -> Vec<u32> {

@@ -26,17 +26,34 @@ struct Link {
     init: Option<Vec<u8>>,
 }
 
-pub(super) fn relay<R, W, F>(first: UnixStream, mut reconnect: F, mut input: R, output: W)
+// A supervisor connection whose reply reader is already set up, so a failure shows
+// before the session's input is touched.
+pub(super) struct Upstream {
+    conn: UnixStream,
+    replies: UnixStream,
+}
+
+impl Upstream {
+    pub(super) fn new(conn: UnixStream) -> io::Result<Self> {
+        Ok(Self {
+            replies: conn.try_clone()?,
+            conn,
+        })
+    }
+}
+
+pub(super) fn relay<R, W, F>(first: Upstream, mut reconnect: F, mut input: R, output: W)
 where
     R: BufRead,
     W: Write + Send + 'static,
     F: FnMut() -> io::Result<UnixStream> + Send + 'static,
 {
     let link = Arc::new(Mutex::new(Link {
-        conn: first,
+        conn: first.conn,
         pending: HashMap::new(),
         init: None,
     }));
+    let mut replies = first.replies;
     let closing = Arc::new(AtomicBool::new(false));
     {
         let (link, closing) = (link.clone(), closing.clone());
@@ -44,10 +61,7 @@ where
         thread::spawn(move || {
             let mut failures = 0;
             loop {
-                let Ok(conn) = lock(&link).conn.try_clone() else {
-                    break;
-                };
-                let mut reader = BufReader::new(conn);
+                let mut reader = BufReader::new(replies);
                 let mut line = Vec::new();
                 while reader.read_until(b'\n', &mut line).unwrap_or(0) > 0 {
                     if let Some(id) = response_id(&line) {
@@ -77,10 +91,15 @@ where
                     Err(io::Error::other("no replies after reconnecting"))
                 } else {
                     thread::sleep(Duration::from_millis(100 * failures as u64));
-                    reconnect().and_then(|conn| replay(conn, held.init.as_deref()))
+                    reconnect()
+                        .and_then(|conn| replay(conn, held.init.as_deref()))
+                        .and_then(Upstream::new)
                 };
                 match next {
-                    Ok(conn) => held.conn = conn,
+                    Ok(up) => {
+                        held.conn = up.conn;
+                        replies = up.replies;
+                    }
                     Err(e) => {
                         eprintln!("fff-mcp: lost the shared server: {e}");
                         std::process::exit(1);
@@ -101,6 +120,9 @@ where
                     held.init = Some(line.clone());
                 }
                 held.pending.insert(id.to_string(), id);
+            } else if let Some(id) = cancelled(&line) {
+                // The host gave up on it, so a reconnect must not answer it.
+                held.pending.remove(&id.to_string());
             }
             // A failed write is settled by the reconnect, which answers pending requests.
             let _ = (&held.conn).write_all(&line);
@@ -115,6 +137,14 @@ fn request(line: &[u8]) -> Option<(Value, String)> {
     let msg: Value = serde_json::from_slice(line).ok()?;
     let method = msg.get("method")?.as_str()?.to_owned();
     Some((msg.get("id")?.clone(), method))
+}
+
+fn cancelled(line: &[u8]) -> Option<Value> {
+    let msg: Value = serde_json::from_slice(line).ok()?;
+    if msg.get("method")?.as_str()? != "notifications/cancelled" || msg.get("id").is_some() {
+        return None;
+    }
+    msg.pointer("/params/requestId").cloned()
 }
 
 fn response_id(line: &[u8]) -> Option<Value> {
@@ -205,7 +235,7 @@ mod tests {
         };
         thread::spawn(move || {
             relay(
-                relay_side,
+                Upstream::new(relay_side).unwrap(),
                 reconnect,
                 BufReader::new(host_input),
                 host_output,
@@ -230,6 +260,19 @@ mod tests {
             json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {}}),
         );
         assert_eq!(next(&first)["id"], 1);
+
+        // Request 3 is cancelled by the host, so only request 1 is still in flight.
+        send(
+            &mut host,
+            json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {}}),
+        );
+        assert_eq!(next(&first)["id"], 3);
+        send(
+            &mut host,
+            json!({"jsonrpc": "2.0", "method": "notifications/cancelled",
+                "params": {"requestId": 3}}),
+        );
+        assert_eq!(next(&first)["method"], "notifications/cancelled");
 
         // The supervisor goes away with request 1 in flight.
         first_server.shutdown(std::net::Shutdown::Both).unwrap();
