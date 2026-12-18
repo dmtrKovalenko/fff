@@ -409,6 +409,7 @@ fn a_home_reached_through_a_symlink_is_refused_as_in_local_mode() {
     let mut client = Command::new(BIN)
         .arg(&home)
         .args(["--shared", "--no-update-check", "--no-warmup", "--no-watch"])
+        .arg("--enable-home-scan=false")
         .arg("--log-file")
         .arg(run.join("fff.log"))
         .current_dir(&home)

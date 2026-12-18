@@ -25,6 +25,10 @@ struct Link {
     pending: HashMap<String, Value>,
     // The session's initialize request, replayed to a new supervisor.
     init: Option<Vec<u8>>,
+    // Set while the reply thread finds a new supervisor. Input lines wait in `queued`
+    // instead of the lock, so input and shutdown never wait for a reconnect.
+    down: bool,
+    queued: Vec<Vec<u8>>,
 }
 
 // A supervisor connection whose reply reader is already set up, so a failure shows
@@ -53,6 +57,8 @@ where
         conn: first.conn,
         pending: HashMap::new(),
         init: None,
+        down: false,
+        queued: Vec::new(),
     }));
     let mut replies = first.replies;
     let closing = Arc::new(AtomicBool::new(false));
@@ -74,6 +80,8 @@ where
                         .and_then(|_| output.flush())
                         .is_err()
                     {
+                        // The host cannot hear replies any more, so input stops too.
+                        closing.store(true, Ordering::Relaxed);
                         return;
                     }
                     line.clear();
@@ -81,11 +89,18 @@ where
                 if closing.load(Ordering::Relaxed) {
                     return;
                 }
-                // Held while reconnecting, so the session's next writes wait for the new link.
-                let mut held = lock(&link);
-                for (_, id) in held.pending.drain() {
+                let (init, lost) = {
+                    let mut held = lock(&link);
+                    held.down = true;
+                    let lost: Vec<_> = held.pending.drain().map(|(_, id)| id).collect();
+                    (held.init.clone(), lost)
+                };
+                for id in lost {
                     let error = rpc_error(id, -32603, "the shared fff-mcp restarted; retry");
-                    let _ = write_message(&mut output, &error);
+                    if write_message(&mut output, &error).is_err() {
+                        closing.store(true, Ordering::Relaxed);
+                        return;
+                    }
                 }
                 // The new connection is used only once its initialize is replayed and its
                 // reply reader is set up.
@@ -101,7 +116,7 @@ where
                     }
                     thread::sleep(Duration::from_millis(100 * failures as u64));
                     let next = reconnect()
-                        .and_then(|conn| replay(conn, held.init.as_deref()))
+                        .and_then(|conn| replay(conn, init.as_deref()))
                         .and_then(Upstream::new);
                     match next {
                         Ok(up) => break up,
@@ -109,10 +124,20 @@ where
                     }
                 };
                 // The replayed initialize was answered, so this server works.
-                if held.init.is_some() {
+                if init.is_some() {
                     failures = 0;
                 }
+                let mut held = lock(&link);
+                if closing.load(Ordering::Relaxed) {
+                    return;
+                }
+                // Lines sent while down go first, in the order the host sent them.
+                for line in std::mem::take(&mut held.queued) {
+                    let _ = (&up.conn).write_all(&line);
+                }
                 held.conn = up.conn;
+                held.down = false;
+                drop(held);
                 replies = up.replies;
             }
         });
@@ -120,6 +145,9 @@ where
     let mut line = Vec::new();
     // Every line goes on: the server skips or answers it the way the child would.
     while input.read_until(b'\n', &mut line).unwrap_or(0) > 0 {
+        if closing.load(Ordering::Relaxed) {
+            break;
+        }
         if line.last() != Some(&b'\n') {
             line.push(b'\n');
         }
@@ -142,7 +170,11 @@ where
             _ => {}
         }
         // A failed write is settled by the reconnect, which answers pending requests.
-        let _ = (&held.conn).write_all(&line);
+        if held.down {
+            held.queued.push(line.clone());
+        } else {
+            let _ = (&held.conn).write_all(&line);
+        }
         drop(held);
         line.clear();
     }
@@ -450,6 +482,116 @@ mod tests {
             assert_eq!(next(&seen)["id"], 9);
         }
         // The host goes first, so the relay stops without reconnecting.
+        drop(host);
+        relayed.join().unwrap();
+    }
+
+    // A Write whose every write fails, as a host that closed its end of stdout.
+    struct Closed;
+
+    impl Write for Closed {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::Error::from(io::ErrorKind::BrokenPipe))
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn joined_within(handle: thread::JoinHandle<()>, limit: Duration) -> bool {
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = handle.join();
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(limit).is_ok()
+    }
+
+    #[test]
+    fn input_stops_once_the_host_output_is_gone() {
+        let (relay_side, mut server) = UnixStream::pair().unwrap();
+        let (mut host, host_input) = UnixStream::pair().unwrap();
+        let reconnect = || Err(io::Error::other("no supervisor"));
+        let relayed = thread::spawn(move || {
+            relay(
+                Upstream::new(relay_side).unwrap(),
+                reconnect,
+                BufReader::new(host_input),
+                Closed,
+            )
+        });
+        // The reply cannot reach the host, so the session is over.
+        send(
+            &mut server,
+            json!({"jsonrpc": "2.0", "method": "notifications/progress"}),
+        );
+        thread::sleep(Duration::from_millis(300));
+        send(&mut host, tool_call(1));
+        assert!(
+            joined_within(relayed, Duration::from_secs(5)),
+            "the relay kept reading input after the host output failed"
+        );
+        drop(host);
+    }
+
+    #[test]
+    fn input_and_shutdown_do_not_wait_for_a_reconnect() {
+        let (relay_side, first_server) = UnixStream::pair().unwrap();
+        let (second_side, _second_server) = UnixStream::pair().unwrap();
+        let (mut host, host_input) = UnixStream::pair().unwrap();
+        let (host_output, _host_view) = UnixStream::pair().unwrap();
+        let mut spare = Some(second_side);
+        let reconnect = move || {
+            thread::sleep(Duration::from_secs(2));
+            spare
+                .take()
+                .ok_or_else(|| io::Error::other("no supervisor"))
+        };
+        let relayed = thread::spawn(move || {
+            relay(
+                Upstream::new(relay_side).unwrap(),
+                reconnect,
+                BufReader::new(host_input),
+                host_output,
+            )
+        });
+        first_server.shutdown(std::net::Shutdown::Both).unwrap();
+        thread::sleep(Duration::from_millis(300));
+        // The reconnect is under way; the host sends a request and then goes.
+        send(&mut host, tool_call(4));
+        drop(host);
+        assert!(
+            joined_within(relayed, Duration::from_secs(1)),
+            "the relay waited for the reconnect to stop"
+        );
+    }
+
+    #[test]
+    fn a_request_sent_during_a_reconnect_reaches_the_new_server() {
+        let (relay_side, first_server) = UnixStream::pair().unwrap();
+        let (second_side, second_server) = UnixStream::pair().unwrap();
+        let (mut host, host_input) = UnixStream::pair().unwrap();
+        let (host_output, _host_view) = UnixStream::pair().unwrap();
+        let mut spare = Some(second_side);
+        let reconnect = move || {
+            thread::sleep(Duration::from_secs(1));
+            spare
+                .take()
+                .ok_or_else(|| io::Error::other("no supervisor"))
+        };
+        let relayed = thread::spawn(move || {
+            relay(
+                Upstream::new(relay_side).unwrap(),
+                reconnect,
+                BufReader::new(host_input),
+                host_output,
+            )
+        });
+        first_server.shutdown(std::net::Shutdown::Both).unwrap();
+        thread::sleep(Duration::from_millis(300));
+        send(&mut host, tool_call(4));
+        let second = lines(second_server.try_clone().unwrap());
+        assert_eq!(next(&second)["id"], 4);
         drop(host);
         relayed.join().unwrap();
     }

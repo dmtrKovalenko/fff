@@ -128,6 +128,15 @@ struct Server {
     // and a child blocked on full stdout stops reading stdin.
     stdin: Arc<Mutex<ChildStdin>>,
     generation: u64,
+    launch: u64,
+}
+
+// A child as recorded. The launch number, not the pid, says which entry leaves when a
+// child is reaped: a newer child can already have the pid of one being cleaned up.
+struct Launch {
+    token: u64,
+    pid: u32,
+    start: Option<u64>,
 }
 
 #[derive(Default)]
@@ -139,7 +148,8 @@ struct State {
     sessions: HashMap<u64, Arc<Session>>,
     // Every child not reaped yet, with its start time: the one serving, one still in its
     // handshake and ones being stopped. An entry leaves only when its child is reaped.
-    children: Vec<(u32, Option<u64>)>,
+    children: Vec<Launch>,
+    launches: u64,
     // Set by shutdown: no child starts after it.
     stopping: bool,
 }
@@ -221,7 +231,8 @@ impl Mux {
     fn publish(&self, st: &State) -> io::Result<()> {
         let me = std::process::id();
         let start = process_start(me as i32);
-        let data = json!({"pid": me, "start": start, "children": st.children});
+        let children: Vec<_> = st.children.iter().map(|c| (c.pid, c.start)).collect();
+        let data = json!({"pid": me, "start": start, "children": children});
         let (path, tmp) = (self.dir.join("state.json"), self.dir.join("state.tmp"));
         fs::write(&tmp, data.to_string()).and_then(|_| fs::rename(&tmp, &path))
     }
@@ -229,10 +240,10 @@ impl Mux {
     // Drops a reaped child from the record. A failed write leaves the entry until the next
     // write; on Linux recovery shows it gone by its start time, elsewhere only once no
     // process has its pid.
-    fn unregister(&self, st: &mut State, pid: u32) {
-        st.children.retain(|c| c.0 != pid);
+    fn unregister(&self, st: &mut State, token: u64) {
+        st.children.retain(|c| c.token != token);
         if let Err(e) = self.publish(st) {
-            tracing::warn!("could not record that child {pid} exited: {e}");
+            tracing::warn!("could not record that child launch {token} exited: {e}");
         }
         self.reaped.notify_all();
     }
@@ -258,12 +269,19 @@ impl Mux {
         let mut child = command.spawn()?;
         // Published before the handshake, so recovery can stop a child that never answers.
         let pid = child.id();
-        st.children.push((pid, process_start(pid as i32)));
+        st.launches += 1;
+        let launch = st.launches;
+        let start = process_start(pid as i32);
+        st.children.push(Launch {
+            token: launch,
+            pid,
+            start,
+        });
         // A child missing from the record could outlive a crash unseen, so it is not served.
         if let Err(e) = self.publish(st) {
             let _ = child.kill();
             let _ = child.wait();
-            st.children.retain(|c| c.0 != pid);
+            st.children.retain(|c| c.token != launch);
             return Err(io::Error::other(format!("could not record the child: {e}")));
         }
         let (mut stdin, stdout) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
@@ -273,7 +291,7 @@ impl Mux {
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                self.unregister(st, pid);
+                self.unregister(st, launch);
                 return Err(e);
             }
         };
@@ -285,6 +303,7 @@ impl Mux {
             child,
             stdin: Arc::new(Mutex::new(stdin)),
             generation,
+            launch,
         });
         let mux = self.clone();
         thread::spawn(move || mux.read_child(reader, generation));
@@ -315,7 +334,8 @@ impl Mux {
                 "fff-mcp exited; the next request starts it again",
             ));
         }
-        let code = server.map(|mut server| self.stop(&mut server.child, Duration::from_secs(1)));
+        let code = server
+            .map(|mut server| self.stop(&mut server.child, server.launch, Duration::from_secs(1)));
         tracing::info!(?code, pending = lost.len(), "shared fff-mcp exited");
     }
 
@@ -509,10 +529,10 @@ impl Mux {
             return;
         };
         if matches!(status, Ok(Some(_))) {
-            self.unregister(st, server.child.id());
+            self.unregister(st, server.launch);
         } else {
             let mux = self.clone();
-            thread::spawn(move || mux.stop(&mut server.child, Duration::ZERO));
+            thread::spawn(move || mux.stop(&mut server.child, server.launch, Duration::ZERO));
         }
     }
 
@@ -526,7 +546,7 @@ impl Mux {
             st.server.take()
         };
         if let Some(mut server) = server {
-            self.stop(&mut server.child, Duration::from_secs(10));
+            self.stop(&mut server.child, server.launch, Duration::from_secs(10));
         }
         let mut st = self.lock();
         while !st.children.is_empty() {
@@ -535,9 +555,9 @@ impl Mux {
     }
 
     // Stops and reaps a child, then drops it from state.json. Not under the state lock.
-    fn stop(&self, child: &mut Child, grace: Duration) -> Option<i32> {
+    fn stop(&self, child: &mut Child, launch: u64, grace: Duration) -> Option<i32> {
         let code = stop_group(child, grace);
-        self.unregister(&mut self.lock(), child.id());
+        self.unregister(&mut self.lock(), launch);
         code
     }
 }
@@ -641,6 +661,7 @@ fn ensure_supervisor(dir: &Path, base_path: &Path, args: &[OsString]) -> io::Res
         .arg(dir)
         .args(args)
         .current_dir(base_path)
+        .envs(client_env(&std::env::current_dir()?, std::env::vars_os()))
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log);
@@ -821,6 +842,36 @@ fn selects_files(name: &OsStr) -> bool {
         || (name.starts_with(b"FFF_") && !listed(FLAG_ENVS))
 }
 
+// Git paths that local mode resolves against the client's working directory. The shared
+// child runs in the repository root, so a relative value is made absolute here, both for
+// the key and for the supervisor's environment.
+const GIT_PATHS: &[&str] = &[
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_COMMON_DIR",
+];
+
+fn client_env(
+    cwd: &Path,
+    vars: impl IntoIterator<Item = (OsString, OsString)>,
+) -> Vec<(OsString, OsString)> {
+    (vars.into_iter())
+        .map(|(name, value)| {
+            let listed = GIT_PATHS.iter().any(|p| OsStr::new(p) == name);
+            if listed && !value.is_empty() && Path::new(&value).is_relative() {
+                let value = cwd.join(&value).into_os_string();
+                (name, value)
+            } else {
+                (name, value)
+            }
+        })
+        .collect()
+}
+
 // The boot is part of the key: a record left by another boot names processes that are
 // gone, and a new process can have the same pid and start time there.
 fn key(
@@ -849,7 +900,8 @@ fn boot_id() -> Option<Vec<u8>> {
 }
 
 fn state_dir(args: &[OsString]) -> io::Result<PathBuf> {
-    let key = key(args, std::env::vars_os(), boot_id().as_deref());
+    let env = client_env(&std::env::current_dir()?, std::env::vars_os());
+    let key = key(args, env, boot_id().as_deref());
     let root = match std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) {
         Some(dir) if dir.is_absolute() => dir.join("fff-mcp"),
         _ => std::env::temp_dir().join(format!("fff-mcp-{}", unsafe { libc::getuid() })),
@@ -1093,6 +1145,63 @@ done
         mux.shutdown();
     }
 
+    #[test]
+    fn a_relative_git_path_is_resolved_against_the_client_directory() {
+        let vars = || {
+            vec![
+                (
+                    OsString::from("GIT_CONFIG_GLOBAL"),
+                    OsString::from("gitconfig"),
+                ),
+                (
+                    OsString::from("GIT_CONFIG_SYSTEM"),
+                    OsString::from("/etc/gitconfig"),
+                ),
+            ]
+        };
+        let a = client_env(Path::new("/a"), vars());
+        assert!(
+            a.contains(&("GIT_CONFIG_GLOBAL".into(), "/a/gitconfig".into())),
+            "{a:?}"
+        );
+        assert!(
+            a.contains(&("GIT_CONFIG_SYSTEM".into(), "/etc/gitconfig".into())),
+            "{a:?}"
+        );
+        let b = client_env(Path::new("/b"), vars());
+        assert_ne!(key(&[], a, None), key(&[], b, None));
+    }
+
+    #[test]
+    fn a_child_leaves_the_record_by_its_launch_not_its_pid() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mux = Mux::new(
+            tmp.path().to_owned(),
+            PathBuf::from("/bin/true"),
+            Vec::new(),
+        );
+        let mut st = mux.lock();
+        // A newer child took the pid of a reaped one before the old entry left.
+        st.children.push(Launch {
+            token: 1,
+            pid: 42,
+            start: Some(1),
+        });
+        st.children.push(Launch {
+            token: 2,
+            pid: 42,
+            start: Some(2),
+        });
+        mux.unregister(&mut st, 1);
+        let left: Vec<u64> = st.children.iter().map(|c| c.token).collect();
+        assert_eq!(left, [2]);
+        drop(st);
+        assert_eq!(
+            read_state(tmp.path()).unwrap()["children"],
+            json!([[42, 2]])
+        );
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn shutdown_waits_for_a_child_already_being_stopped() {
@@ -1100,7 +1209,7 @@ done
         let (mux, marker) = fake_child(tmp.path());
         fs::write(&marker, "").unwrap();
         mux.start_child(&mut mux.lock()).unwrap();
-        let pid = mux.lock().children[0].0;
+        let pid = mux.lock().children[0].pid;
         let (mut one, _replies) = session(&mux);
         call(&mut one, 1, &"x".repeat(128));
         // The child closes its output and lingers; its reader takes it out of the serving
@@ -1123,7 +1232,7 @@ done
         // Its reader sees no end of output, so only the next request finds it gone.
         fs::write(marker.with_extension("detach"), "").unwrap();
         mux.start_child(&mut mux.lock()).unwrap();
-        let old = mux.lock().children[0].0;
+        let old = mux.lock().children[0].pid;
         let deadline = Instant::now() + Duration::from_secs(5);
         while !exited(old) {
             assert!(Instant::now() < deadline, "the child never exited");
@@ -1133,7 +1242,7 @@ done
         call(&mut one, 1, "y");
         let reply = replies.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(reply.get("result").is_some(), "{reply}");
-        let children: Vec<u32> = mux.lock().children.iter().map(|c| c.0).collect();
+        let children: Vec<u32> = mux.lock().children.iter().map(|c| c.pid).collect();
         assert!(
             !children.contains(&old),
             "reaped child {old} is still recorded: {children:?}"
