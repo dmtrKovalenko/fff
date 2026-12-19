@@ -1,7 +1,19 @@
 use std::collections::{HashMap, VecDeque};
-use std::hash::{Hash, Hasher};
+use std::hash::{BuildHasher, Hash, Hasher};
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const MAX_CURSORS: usize = 20;
+
+// Cursor ids are never reused: not by a store created after another was dropped, and
+// not by a later fff-mcp process. A cursor the store no longer holds is then reported
+// as expired instead of silently pointing at another search.
+static NEXT_CURSOR: AtomicU64 = AtomicU64::new(1);
+static PROCESS_TAG: LazyLock<String> = LazyLock::new(|| {
+    let random = std::collections::hash_map::RandomState::new().hash_one(std::process::id());
+    // All 64 bits: a restarted process must not draw the tag of an earlier one.
+    format!("{random:016x}")
+});
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct GrepCursor {
@@ -124,7 +136,6 @@ impl GrepStage {
 
 /// Stores cursor state for paginated grep results.
 pub struct CursorStore {
-    counter: u64,
     /// Map from cursor ID string → file offset for next page.
     cursors: HashMap<String, GrepCursor>,
     /// Insertion order for LRU eviction.
@@ -134,7 +145,6 @@ pub struct CursorStore {
 impl CursorStore {
     pub fn new() -> Self {
         Self {
-            counter: 0,
             cursors: HashMap::new(),
             insertion_order: VecDeque::new(),
         }
@@ -149,8 +159,11 @@ impl CursorStore {
     }
 
     pub(crate) fn store_grep(&mut self, cursor: GrepCursor) -> String {
-        self.counter = self.counter.wrapping_add(1);
-        let id = self.counter.to_string();
+        let id = format!(
+            "{}-{}",
+            *PROCESS_TAG,
+            NEXT_CURSOR.fetch_add(1, Ordering::Relaxed)
+        );
 
         self.cursors.insert(id.clone(), cursor);
         self.insertion_order.push_back(id.clone());
@@ -181,4 +194,27 @@ fn file_id(result: &fff::GrepResult<'_>, index: usize, picker: &fff::FilePicker)
     let mut hasher = std::hash::DefaultHasher::new();
     result.files[index].relative_path(picker).hash(&mut hasher);
     hasher.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_process_tag_keeps_all_64_bits() {
+        assert_eq!(PROCESS_TAG.len(), 16);
+        assert!(PROCESS_TAG.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn a_new_store_never_reissues_an_old_id() {
+        let mut first = CursorStore::new();
+        let old = first.store(5);
+        let mut second = CursorStore::new();
+        let new = second.store(10);
+        assert_ne!(old, new);
+        assert_eq!(second.get(&old), None);
+        assert_eq!(second.get(&new), Some(10));
+        assert_eq!(first.get(&old), Some(5));
+    }
 }

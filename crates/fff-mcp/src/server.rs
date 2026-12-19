@@ -10,6 +10,7 @@ use rayon::prelude::*;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::*;
 use rmcp::{ServerHandler, schemars, tool, tool_handler, tool_router};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -236,10 +237,29 @@ pub struct MultiGrepParams {
     pub definitions_only: bool,
 }
 
+// Shared-mode sessions tag requests with this _meta key to keep their own cursors.
+pub(crate) const SESSION_META: &str = "fff/session";
+// Sent by the shared supervisor when a session disconnects, so its cursors are released.
+pub(crate) const SESSION_CLOSED: &str = "notifications/fff/session_closed";
+// Sessions are released when they close; this bound only guards against a supervisor
+// that never says so.
+const MAX_SESSION_CURSORS: usize = 1024;
+
+#[derive(Default)]
+struct SessionCursors {
+    stores: HashMap<String, Arc<Mutex<CursorStore>>>,
+    order: VecDeque<String>,
+    // Recently closed sessions. A tool call read before the close can still be running
+    // and must not recreate the session's store.
+    closed: HashSet<String>,
+    closed_order: VecDeque<String>,
+}
+
 #[derive(Clone)]
 pub struct FffServer {
     picker: SharedFilePicker,
     cursor_store: Arc<Mutex<CursorStore>>,
+    session_cursors: Arc<Mutex<SessionCursors>>,
     update_notice_sent: Arc<AtomicBool>,
     last_activity: Arc<AtomicU64>,
     scan_ready: Arc<AtomicBool>,
@@ -257,6 +277,7 @@ impl FffServer {
         Self {
             picker,
             cursor_store: Arc::new(Mutex::new(CursorStore::new())),
+            session_cursors: Arc::default(),
             update_notice_sent: Arc::new(AtomicBool::new(false)),
             last_activity: Arc::new(AtomicU64::new(now_secs())),
             scan_ready: Arc::new(AtomicBool::new(false)),
@@ -265,6 +286,56 @@ impl FffServer {
 
     pub fn last_activity(&self) -> Arc<AtomicU64> {
         self.last_activity.clone()
+    }
+
+    fn for_session(&self, meta: &Meta) -> Self {
+        let Some(session) = meta.0.get(SESSION_META).and_then(|v| v.as_str()) else {
+            return self.clone();
+        };
+        let mut sessions = self
+            .session_cursors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if sessions.closed.contains(session) {
+            return Self {
+                cursor_store: Arc::new(Mutex::new(CursorStore::new())),
+                ..self.clone()
+            };
+        }
+        // The least recently used session loses its store first; its cursors then expire.
+        if let Some(position) = sessions.order.iter().position(|s| s == session) {
+            let recent = sessions.order.remove(position).unwrap();
+            sessions.order.push_back(recent);
+        } else {
+            sessions.order.push_back(session.to_owned());
+            while sessions.order.len() > MAX_SESSION_CURSORS {
+                let oldest = sessions.order.pop_front().unwrap();
+                sessions.stores.remove(&oldest);
+            }
+        }
+        let store = (sessions.stores.entry(session.to_owned()))
+            .or_insert_with(|| Arc::new(Mutex::new(CursorStore::new())))
+            .clone();
+        Self {
+            cursor_store: store,
+            ..self.clone()
+        }
+    }
+
+    fn release_session(&self, session: &str) {
+        let mut sessions = self
+            .session_cursors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        sessions.stores.remove(session);
+        sessions.order.retain(|s| s != session);
+        if sessions.closed.insert(session.to_owned()) {
+            sessions.closed_order.push_back(session.to_owned());
+        }
+        while sessions.closed_order.len() > MAX_SESSION_CURSORS {
+            let oldest = sessions.closed_order.pop_front().unwrap();
+            sessions.closed.remove(&oldest);
+        }
     }
 
     fn bump_activity(&self) {
@@ -302,6 +373,25 @@ impl FffServer {
         }
     }
 
+    // A cursor this store does not hold (evicted, from another session or from an earlier
+    // fff-mcp) is an error, as MCP pagination asks for invalid cursors, never a fresh search.
+    fn resume<T>(
+        &self,
+        cursor: Option<&str>,
+        get: impl FnOnce(&CursorStore, &str) -> Option<T>,
+    ) -> Result<Option<T>, ErrorData> {
+        let Some(id) = cursor.map(str::trim).filter(|id| !id.is_empty()) else {
+            return Ok(None);
+        };
+        let found = get(&*self.lock_cursors()?, id);
+        found.map(Some).ok_or_else(|| {
+            ErrorData::invalid_params(
+                format!("cursor {id} is unknown or expired; repeat the search without cursor"),
+                None,
+            )
+        })
+    }
+
     fn lock_cursors(&self) -> Result<std::sync::MutexGuard<'_, CursorStore>, ErrorData> {
         self.cursor_store.lock().map_err(|e| {
             ErrorData::internal_error(format!("Failed to acquire cursor store lock: {e}"), None)
@@ -336,10 +426,8 @@ impl FffServer {
             normalize_max_results(params.max_results, default_page).min(MAX_GREP_PAGE);
         let output_mode = OutputMode::new(params.output_mode.as_deref());
         let context = normalize_context(params.context);
-        let mut cursor = params
-            .cursor
-            .as_deref()
-            .and_then(|id| self.cursor_store.lock().ok()?.get_grep(id))
+        let mut cursor = self
+            .resume(params.cursor.as_deref(), CursorStore::get_grep)?
             .unwrap_or(GrepCursor {
                 stage: if params.definitions_only {
                     GrepStage::Definitions
@@ -780,6 +868,14 @@ impl FffServer {
             open_world_hint = false
         )
     )]
+    fn find_files_tool(
+        &self,
+        params: Parameters<FindFilesParams>,
+        meta: Meta,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.for_session(&meta).find_files(params)
+    }
+
     fn find_files(
         &self,
         Parameters(params): Parameters<FindFilesParams>,
@@ -790,10 +886,8 @@ impl FffServer {
         let max_results = normalize_max_results(params.max_results, 20);
         let query = &params.query;
 
-        let page_offset = params
-            .cursor
-            .as_deref()
-            .and_then(|id| self.cursor_store.lock().ok()?.get(id))
+        let page_offset = self
+            .resume(params.cursor.as_deref(), CursorStore::get)?
             .unwrap_or(0);
 
         let guard = self.picker.read().map_err(|e| {
@@ -930,6 +1024,14 @@ impl FffServer {
             open_world_hint = false
         )
     )]
+    fn grep_tool(
+        &self,
+        params: Parameters<GrepParams>,
+        meta: Meta,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.for_session(&meta).grep(params)
+    }
+
     fn grep(
         &self,
         Parameters(mut params): Parameters<GrepParams>,
@@ -971,6 +1073,14 @@ impl FffServer {
             open_world_hint = false
         )
     )]
+    fn multi_grep_tool(
+        &self,
+        params: Parameters<MultiGrepParams>,
+        meta: Meta,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.for_session(&meta).multi_grep(params)
+    }
+
     fn multi_grep(
         &self,
         Parameters(params): Parameters<MultiGrepParams>,
@@ -990,10 +1100,8 @@ impl FffServer {
         let context = normalize_context(params.context);
         let output_mode = OutputMode::new(params.output_mode.as_deref());
 
-        let mut cursor = params
-            .cursor
-            .as_deref()
-            .and_then(|id| self.cursor_store.lock().ok()?.get_grep(id))
+        let mut cursor = self
+            .resume(params.cursor.as_deref(), CursorStore::get_grep)?
             .unwrap_or(GrepCursor {
                 stage: if params.definitions_only {
                     GrepStage::Definitions
@@ -1081,6 +1189,21 @@ impl FffServer {
 
 #[tool_handler]
 impl ServerHandler for FffServer {
+    fn on_custom_notification(
+        &self,
+        notification: rmcp::model::CustomNotification,
+        _context: rmcp::service::NotificationContext<rmcp::RoleServer>,
+    ) -> impl std::future::Future<Output = ()> + Send + '_ {
+        if notification.method == SESSION_CLOSED
+            && let Some(session) = (notification.params.as_ref())
+                .and_then(|p| p.get("session"))
+                .and_then(|s| s.as_str())
+        {
+            self.release_session(session);
+        }
+        std::future::ready(())
+    }
+
     fn get_info(&self) -> ServerInfo {
         let notice = crate::update_check::get_update_notice();
         let instructions = if notice.is_empty() {
@@ -3623,5 +3746,57 @@ mod tests {
             .as_str()
             .unwrap()
             .to_owned()
+    }
+
+    #[test]
+    fn shared_sessions_keep_their_own_cursors() {
+        let server = FffServer::new(SharedFilePicker::default());
+        let meta = |session: &str| {
+            let mut meta = Meta::default();
+            meta.0.insert(SESSION_META.into(), session.into());
+            meta
+        };
+        let mine = server
+            .for_session(&meta("a"))
+            .cursor_store
+            .lock()
+            .unwrap()
+            .store(7);
+        for offset in 0..40 {
+            server
+                .for_session(&meta("b"))
+                .cursor_store
+                .lock()
+                .unwrap()
+                .store(offset);
+        }
+        let store = server.for_session(&meta("a")).cursor_store.clone();
+        assert_eq!(store.lock().unwrap().get(&mine), Some(7));
+        assert!(server.cursor_store.lock().unwrap().get(&mine).is_none());
+    }
+
+    #[test]
+    fn a_live_session_keeps_its_cursors_until_it_closes() {
+        let server = FffServer::new(SharedFilePicker::default());
+        let meta = |session: &str| {
+            let mut meta = Meta::default();
+            meta.0.insert(SESSION_META.into(), session.into());
+            meta
+        };
+        let store = |session: &str| server.for_session(&meta(session)).cursor_store.clone();
+        let mine = store("a").lock().unwrap().store(7);
+        // Many other sessions come and go; "a" stays connected.
+        for other in 0..100 {
+            store(&format!("other-{other}")).lock().unwrap().store(1);
+        }
+        assert_eq!(store("a").lock().unwrap().get(&mine), Some(7));
+
+        server.release_session("a");
+        assert_eq!(store("a").lock().unwrap().get(&mine), None);
+        // A tool call that finishes after the close does not bring the store back.
+        store("a").lock().unwrap().store(2);
+        let sessions = server.session_cursors.lock().unwrap();
+        assert!(!sessions.stores.contains_key("a"));
+        assert!(!sessions.order.contains(&"a".to_owned()));
     }
 }
