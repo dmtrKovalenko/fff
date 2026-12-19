@@ -374,6 +374,7 @@ type FFFLibrary = ReturnType<typeof dlopen<typeof ffiDefinition>>;
 
 let lib: FFFLibrary | null = null;
 let mappedLib: ReturnType<typeof dlopen<typeof mappedDefinition>> | null = null;
+let resolvedLibraryPath: string | null = null;
 
 /**
  * Load the native library
@@ -387,12 +388,17 @@ function mappedLibrary() {
 }
 
 function libraryPath(): string {
-  const isEmbedded = embeddedLibPath?.includes("$bunfs") ?? false;
+  if (resolvedLibraryPath) return resolvedLibraryPath;
+  const isEmbedded =
+    (embeddedLibPath?.includes("$bunfs") ?? false) &&
+    // FFF_C_LIB overrides the embedded copy on FreeBSD, even when set after import.
+    !(process.platform === "freebsd" && process.env.FFF_C_LIB);
   const binaryPath = isEmbedded ? embeddedLibPath : (findBinary() ?? embeddedLibPath);
   if (!binaryPath) {
     throw new Error(libNotFoundMessage());
   }
 
+  resolvedLibraryPath = binaryPath;
   return binaryPath;
 }
 
