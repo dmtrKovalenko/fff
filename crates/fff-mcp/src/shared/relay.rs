@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -19,6 +19,10 @@ use super::{Inbound, START_BUDGET, inbound, lock, rpc_error};
 // attempt that fails and one that connects and then closes without a reply count alike.
 const RECONNECTS: usize = 3;
 
+// Input queued while reconnecting, in bytes. Past it the relay stops reading input until
+// the new server is there, as the host's writes then wait.
+const QUEUE_BYTES: usize = 1 << 20;
+
 struct Link {
     conn: UnixStream,
     // Requests sent upstream and not answered yet.
@@ -29,6 +33,9 @@ struct Link {
     // instead of the lock, so input and shutdown never wait for a reconnect.
     down: bool,
     queued: Vec<Vec<u8>>,
+    queued_bytes: usize,
+    // Bumped when a connection is lost, so a flush for an older one stops.
+    epoch: u64,
 }
 
 // A supervisor connection whose reply reader is already set up, so a failure shows
@@ -59,11 +66,15 @@ where
         init: None,
         down: false,
         queued: Vec::new(),
+        queued_bytes: 0,
+        epoch: 0,
     }));
+    // Signalled when the queue shrinks, the link comes back or the relay is closing.
+    let moved = Arc::new(Condvar::new());
     let mut replies = first.replies;
     let closing = Arc::new(AtomicBool::new(false));
     {
-        let (link, closing) = (link.clone(), closing.clone());
+        let (link, closing, moved) = (link.clone(), closing.clone(), moved.clone());
         let mut output = output;
         thread::spawn(move || {
             let mut failures = 0;
@@ -82,6 +93,7 @@ where
                     {
                         // The host cannot hear replies any more, so input stops too.
                         closing.store(true, Ordering::Relaxed);
+                        moved.notify_all();
                         return;
                     }
                     line.clear();
@@ -89,16 +101,18 @@ where
                 if closing.load(Ordering::Relaxed) {
                     return;
                 }
-                let (init, lost) = {
+                let (init, lost, epoch) = {
                     let mut held = lock(&link);
                     held.down = true;
+                    held.epoch += 1;
                     let lost: Vec<_> = held.pending.drain().map(|(_, id)| id).collect();
-                    (held.init.clone(), lost)
+                    (held.init.clone(), lost, held.epoch)
                 };
                 for id in lost {
                     let error = rpc_error(id, -32603, "the shared fff-mcp restarted; retry");
                     if write_message(&mut output, &error).is_err() {
                         closing.store(true, Ordering::Relaxed);
+                        moved.notify_all();
                         return;
                     }
                 }
@@ -127,17 +141,10 @@ where
                 if init.is_some() {
                     failures = 0;
                 }
-                let mut held = lock(&link);
-                if closing.load(Ordering::Relaxed) {
-                    return;
-                }
-                // Lines sent while down go first, in the order the host sent them.
-                for line in std::mem::take(&mut held.queued) {
-                    let _ = (&up.conn).write_all(&line);
-                }
-                held.conn = up.conn;
-                held.down = false;
-                drop(held);
+                // The queue goes out on its own thread while this one reads the replies,
+                // so a server that answers as it reads never waits for us.
+                let (link, closing, moved) = (link.clone(), closing.clone(), moved.clone());
+                thread::spawn(move || flush(&link, &moved, &closing, up.conn, epoch));
                 replies = up.replies;
             }
         });
@@ -152,6 +159,17 @@ where
             line.push(b'\n');
         }
         let mut held = lock(&link);
+        // A full queue stops input until the new server is there; one line always fits.
+        while held.down
+            && !held.queued.is_empty()
+            && held.queued_bytes + line.len() > QUEUE_BYTES
+            && !closing.load(Ordering::Relaxed)
+        {
+            held = moved.wait(held).unwrap_or_else(|e| e.into_inner());
+        }
+        if closing.load(Ordering::Relaxed) {
+            break;
+        }
         match inbound(&line) {
             Inbound::Request { initialize } => {
                 if initialize {
@@ -171,6 +189,7 @@ where
         }
         // A failed write is settled by the reconnect, which answers pending requests.
         if held.down {
+            held.queued_bytes += line.len();
             held.queued.push(line.clone());
         } else {
             let _ = (&held.conn).write_all(&line);
@@ -180,6 +199,32 @@ where
     }
     closing.store(true, Ordering::Relaxed);
     let _ = lock(&link).conn.shutdown(std::net::Shutdown::Both);
+}
+
+// Writes the lines queued while the link was down to the new connection, in the order the
+// host sent them, then installs it. Lines queued meanwhile go in the next round. A flush
+// for a connection already lost again stops; its lines are settled by that reconnect.
+fn flush(link: &Mutex<Link>, moved: &Condvar, closing: &AtomicBool, conn: UnixStream, epoch: u64) {
+    loop {
+        let mut held = lock(link);
+        if held.epoch != epoch || closing.load(Ordering::Relaxed) {
+            return;
+        }
+        if held.queued.is_empty() {
+            held.conn = conn;
+            held.down = false;
+            drop(held);
+            moved.notify_all();
+            return;
+        }
+        let batch = std::mem::take(&mut held.queued);
+        held.queued_bytes = 0;
+        drop(held);
+        moved.notify_all();
+        for line in batch {
+            let _ = (&conn).write_all(&line);
+        }
+    }
 }
 
 // Only lines the server reads as a request or a cancellation are tracked (see inbound).
@@ -242,6 +287,7 @@ fn write_message(out: &mut impl Write, msg: &Value) -> io::Result<()> {
 mod tests {
     use super::*;
     use std::sync::mpsc;
+    use std::time::Instant;
 
     fn lines(stream: UnixStream) -> mpsc::Receiver<Value> {
         let (tx, rx) = mpsc::channel();
@@ -525,13 +571,40 @@ mod tests {
             &mut server,
             json!({"jsonrpc": "2.0", "method": "notifications/progress"}),
         );
-        thread::sleep(Duration::from_millis(300));
-        send(&mut host, tool_call(1));
-        assert!(
-            joined_within(relayed, Duration::from_secs(5)),
-            "the relay kept reading input after the host output failed"
-        );
-        drop(host);
+        // Each line wakes the input loop until it sees the failure; once the relay has
+        // gone, the write fails, which is fine.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !relayed.is_finished() {
+            assert!(
+                Instant::now() < deadline,
+                "the relay kept reading input after the host output failed"
+            );
+            let _ = write_message(&mut host, &tool_call(1));
+            thread::sleep(Duration::from_millis(50));
+        }
+        relayed.join().unwrap();
+    }
+
+    // A reconnect that reports when it starts, which is after the link is marked down,
+    // and then waits until it is let go.
+    fn held_reconnect(
+        side: UnixStream,
+    ) -> (
+        impl FnMut() -> io::Result<UnixStream> + Send + 'static,
+        mpsc::Receiver<()>,
+        mpsc::Sender<()>,
+    ) {
+        let (started_tx, started) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel();
+        let mut spare = Some(side);
+        let reconnect = move || {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv();
+            spare
+                .take()
+                .ok_or_else(|| io::Error::other("no supervisor"))
+        };
+        (reconnect, started, release)
     }
 
     #[test]
@@ -540,13 +613,7 @@ mod tests {
         let (second_side, _second_server) = UnixStream::pair().unwrap();
         let (mut host, host_input) = UnixStream::pair().unwrap();
         let (host_output, _host_view) = UnixStream::pair().unwrap();
-        let mut spare = Some(second_side);
-        let reconnect = move || {
-            thread::sleep(Duration::from_secs(2));
-            spare
-                .take()
-                .ok_or_else(|| io::Error::other("no supervisor"))
-        };
+        let (reconnect, started, _release) = held_reconnect(second_side);
         let relayed = thread::spawn(move || {
             relay(
                 Upstream::new(relay_side).unwrap(),
@@ -556,12 +623,12 @@ mod tests {
             )
         });
         first_server.shutdown(std::net::Shutdown::Both).unwrap();
-        thread::sleep(Duration::from_millis(300));
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
         // The reconnect is under way; the host sends a request and then goes.
         send(&mut host, tool_call(4));
         drop(host);
         assert!(
-            joined_within(relayed, Duration::from_secs(1)),
+            joined_within(relayed, Duration::from_secs(2)),
             "the relay waited for the reconnect to stop"
         );
     }
@@ -572,13 +639,7 @@ mod tests {
         let (second_side, second_server) = UnixStream::pair().unwrap();
         let (mut host, host_input) = UnixStream::pair().unwrap();
         let (host_output, _host_view) = UnixStream::pair().unwrap();
-        let mut spare = Some(second_side);
-        let reconnect = move || {
-            thread::sleep(Duration::from_secs(1));
-            spare
-                .take()
-                .ok_or_else(|| io::Error::other("no supervisor"))
-        };
+        let (reconnect, started, release) = held_reconnect(second_side);
         let relayed = thread::spawn(move || {
             relay(
                 Upstream::new(relay_side).unwrap(),
@@ -588,10 +649,104 @@ mod tests {
             )
         });
         first_server.shutdown(std::net::Shutdown::Both).unwrap();
-        thread::sleep(Duration::from_millis(300));
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
         send(&mut host, tool_call(4));
+        release.send(()).unwrap();
         let second = lines(second_server.try_clone().unwrap());
         assert_eq!(next(&second)["id"], 4);
+        drop(host);
+        relayed.join().unwrap();
+    }
+
+    #[test]
+    fn a_large_queued_burst_reaches_a_server_that_answers_as_it_reads() {
+        let (relay_side, first_server) = UnixStream::pair().unwrap();
+        let (second_side, second_server) = UnixStream::pair().unwrap();
+        let (mut host, host_input) = UnixStream::pair().unwrap();
+        let (host_output, host_view) = UnixStream::pair().unwrap();
+        let (reconnect, started, release) = held_reconnect(second_side);
+        let relayed = thread::spawn(move || {
+            relay(
+                Upstream::new(relay_side).unwrap(),
+                reconnect,
+                BufReader::new(host_input),
+                host_output,
+            )
+        });
+        first_server.shutdown(std::net::Shutdown::Both).unwrap();
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
+        const BURST: u64 = 200;
+        // About 800 KB: under QUEUE_BYTES, but more than the socket holds while the
+        // server is not reading.
+        for id in 0..BURST {
+            send(
+                &mut host,
+                json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+                    "params": {"name": "grep", "arguments": {"pad": "y".repeat(4000)}}}),
+            );
+        }
+        // The new server answers each request with a large reply before it reads on, so
+        // it stops reading once nobody reads its replies.
+        thread::spawn(move || {
+            let mut writer = second_server.try_clone().unwrap();
+            for line in BufReader::new(second_server).lines().map_while(Result::ok) {
+                let id = serde_json::from_str::<Value>(&line).unwrap()["id"].clone();
+                let reply =
+                    json!({"jsonrpc": "2.0", "id": id, "result": {"pad": "x".repeat(64 * 1024)}});
+                if write_message(&mut writer, &reply).is_err() {
+                    break;
+                }
+            }
+        });
+        let replies = lines(host_view);
+        release.send(()).unwrap();
+        for _ in 0..BURST {
+            let reply = replies
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the queued burst stalled");
+            assert!(reply.get("result").is_some(), "{reply}");
+        }
+        drop(host);
+        relayed.join().unwrap();
+    }
+
+    #[test]
+    fn queued_input_is_bounded_while_reconnecting() {
+        let (relay_side, first_server) = UnixStream::pair().unwrap();
+        let (second_side, second_server) = UnixStream::pair().unwrap();
+        let (host, host_input) = UnixStream::pair().unwrap();
+        let (host_output, _host_view) = UnixStream::pair().unwrap();
+        let (reconnect, started, release) = held_reconnect(second_side);
+        let relayed = thread::spawn(move || {
+            relay(
+                Upstream::new(relay_side).unwrap(),
+                reconnect,
+                BufReader::new(host_input),
+                host_output,
+            )
+        });
+        first_server.shutdown(std::net::Shutdown::Both).unwrap();
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
+        // Three times the queue limit: the relay stops reading once its queue is full,
+        // so the host's writes wait until the new server is there.
+        let line = format!("{}\n", " ".repeat(1023));
+        let count = 3 * QUEUE_BYTES / line.len();
+        let writer = thread::spawn(move || {
+            let mut host = host;
+            for _ in 0..count {
+                host.write_all(line.as_bytes()).unwrap();
+            }
+            host
+        });
+        thread::sleep(Duration::from_millis(500));
+        assert!(
+            !writer.is_finished(),
+            "the relay queued input without bound"
+        );
+        let seen = thread::spawn(move || BufReader::new(second_server).lines().take(count).count());
+        release.send(()).unwrap();
+        let host = writer.join().unwrap();
+        assert_eq!(seen.join().unwrap(), count);
         drop(host);
         relayed.join().unwrap();
     }
