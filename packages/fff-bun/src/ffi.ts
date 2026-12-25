@@ -42,15 +42,33 @@ import { createGrepCursor, definitionModeToInt, err } from "./fff-api";
 /**
  * Read a native pointer field exactly.
  *
- * \`read.ptr\` returns a JS Number, which loses precision above 2^53 - 1.
+ * `read.ptr` returns a JS Number, which loses precision above 2^53 - 1.
  * On Android 11+ Bionic/Scudo returns tagged heap pointers (e.g. 0xb4...),
  * so a rounded pointer causes crashes in later FFI calls. Read the raw u64
- * as a BigInt instead; Bun FFI and CString both accept BigInt pointers.
+ * as a BigInt instead, then normalize at runtime boundaries: Bun < 1.4 only
+ * accepts JS numbers for pointer arguments, while newer Bun accepts BigInt
+ * pointers for addresses above Number.MAX_SAFE_INTEGER.
  */
 type NativePtr = Pointer | bigint;
 
+const MAX_SAFE_POINTER = BigInt(Number.MAX_SAFE_INTEGER);
+
+/**
+ * Cast a raw address to a Pointer accepted by Bun FFI and `read.*`.
+ *
+ * Use a JS Number when the address is exactly representable: older Bun
+ * runtimes reject BigInt pointer arguments, and all non-tagged addresses fit.
+ * Keep a BigInt only for tagged pointer values above 2^53 (newer Bun FFI).
+ */
+function asPtr(n: number | bigint): Pointer {
+  if (typeof n === "bigint" && n <= MAX_SAFE_POINTER) {
+    return Number(n) as unknown as Pointer;
+  }
+  return n as unknown as Pointer;
+}
+
 function readPtr(base: NativePtr | number, offset: number): bigint {
-  return read.u64(base, offset);
+  return read.u64(asPtr(base), offset);
 }
 
 /** Grep mode constants matching the C API (u8). */
@@ -441,8 +459,9 @@ function encodeString(s: string): Uint8Array {
  */
 function readCString(pointer: NativePtr | number | null): string | null {
   if (pointer === null || pointer === 0 || pointer === 0n) return null;
-  // Cast through unknown so both Pointer and bigint addresses are accepted
-  return new CString(pointer as unknown as Pointer).toString();
+  // asPtr normalizes exact addresses to JS Numbers for older Bun runtimes and
+  // keeps BigInt only for tagged pointers above Number.MAX_SAFE_INTEGER.
+  return new CString(asPtr(pointer)).toString();
 }
 
 /**
@@ -499,20 +518,21 @@ function readResultEnvelope(
   if (resultPtr === null) {
     return err("FFI returned null pointer");
   }
+  const ptr = asPtr(resultPtr);
 
-  const success = read.u8(resultPtr, RES_SUCCESS) !== 0;
+  const success = read.u8(ptr, RES_SUCCESS) !== 0;
   const library = loadLibrary();
 
   if (!success) {
-    const errorPtr = readPtr(resultPtr, RES_ERROR);
+    const errorPtr = readPtr(ptr, RES_ERROR);
     const errorMsg = readCString(errorPtr) || "Unknown error";
-    library.symbols.fff_free_result(resultPtr);
+    library.symbols.fff_free_result(ptr);
     return err(errorMsg);
   }
 
-  const handlePtr = readPtr(resultPtr, RES_HANDLE);
-  const intValue = Number(read.i64(resultPtr, RES_INT_VALUE));
-  library.symbols.fff_free_result(resultPtr);
+  const handlePtr = readPtr(ptr, RES_HANDLE);
+  const intValue = Number(read.i64(ptr, RES_INT_VALUE));
+  library.symbols.fff_free_result(ptr);
   return { success: true, handlePtr, intValue };
 }
 
@@ -538,8 +558,9 @@ function parseStringResult(resultPtr: NativePtr | null): Result<string | null> {
   if (envelope.handlePtr === 0n) return { ok: true, value: null };
 
   const library = loadLibrary();
-  const str = readCString(envelope.handlePtr);
-  library.symbols.fff_free_string(asPtr(envelope.handlePtr));
+  const handle = asPtr(envelope.handlePtr);
+  const str = readCString(handle);
+  library.symbols.fff_free_string(handle);
   return { ok: true, value: str };
 }
 
@@ -551,8 +572,9 @@ function parseJsonResult<T>(resultPtr: NativePtr | null): Result<T> {
   if (envelope.handlePtr === 0n) return { ok: true, value: undefined as T };
 
   const library = loadLibrary();
-  const jsonStr = readCString(envelope.handlePtr);
-  library.symbols.fff_free_string(asPtr(envelope.handlePtr));
+  const handle = asPtr(envelope.handlePtr);
+  const jsonStr = readCString(handle);
+  library.symbols.fff_free_string(handle);
 
   if (jsonStr === null || jsonStr === "") return { ok: true, value: undefined as T };
 
@@ -658,23 +680,23 @@ function readCreateResult(
   if (resultPtr === null) {
     return err("FFI returned null pointer");
   }
+  const ptr = asPtr(resultPtr);
 
-  const success = read.u8(resultPtr, RES_SUCCESS) !== 0;
+  const success = read.u8(ptr, RES_SUCCESS) !== 0;
 
   if (success) {
-    const handlePtr = readPtr(resultPtr, RES_HANDLE);
-    const handle = handlePtr;
-    library.symbols.fff_free_result(resultPtr);
+    const handlePtr = readPtr(ptr, RES_HANDLE);
+    library.symbols.fff_free_result(ptr);
 
-    if (handle === 0n) {
+    if (handlePtr === 0n) {
       return err("Native finder creation returned a null handle");
     }
 
-    return { ok: true, value: asPtr(handle) };
+    return { ok: true, value: asPtr(handlePtr) };
   } else {
-    const errorPtr = readPtr(resultPtr, RES_ERROR);
+    const errorPtr = readPtr(ptr, RES_ERROR);
     const errorMsg = readCString(errorPtr) || "Unknown error";
-    library.symbols.fff_free_result(resultPtr);
+    library.symbols.fff_free_result(ptr);
     return err(errorMsg);
   }
 }
@@ -743,11 +765,6 @@ const SC_PATH_ALIGN = 32; // i32         (4)
 const SC_EXACT = 36; // bool        (1 + 3 pad)
 const SC_MTYPE = 40; // *mut c_char (8)
 const SC_SIZE_OF = 48;
-
-/** Cast a raw address to Pointer for read.* helper calls. */
-function asPtr(n: number | bigint): Pointer {
-  return n as unknown as Pointer;
-}
 
 /**
  * Read an FffFileItem struct at the given raw address.
@@ -1501,7 +1518,7 @@ export function readWatchEventBatch(batchPtr: NativePtr | number | null): WatchE
     return [];
   }
 
-  const bp = batchPtr as unknown as Pointer;
+  const bp = asPtr(batchPtr);
   const symbols = loadLibrary().symbols;
   const count = symbols.fff_watch_events_count(bp);
 
