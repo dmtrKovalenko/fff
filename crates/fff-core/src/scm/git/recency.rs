@@ -1,7 +1,7 @@
 #[cfg(any(feature = "gitoxide", feature = "libgit2"))]
 use ahash::AHashMap;
 #[cfg(feature = "libgit2")]
-use git2::{DiffOptions, Oid, Repository};
+use git2::{DiffOptions, ObjectType, Oid, Repository};
 #[cfg(any(feature = "gitoxide", feature = "libgit2"))]
 use std::path::Path;
 
@@ -88,9 +88,14 @@ pub(crate) fn compute_git_recency(
         }
         let tree = commit.tree().ok()?;
         let parent = commit.parent(0).ok().and_then(|p| p.tree().ok());
+        if parent.as_ref().is_some_and(|p| p.id() == tree.id()) {
+            return Some(());
+        }
         let mut options = DiffOptions::new();
         if let Some(subdir) = subdir.as_deref() {
             options.pathspec(subdir);
+        } else if let Some(parent) = &parent {
+            restrict_tree_diff(repo, parent.id(), tree.id(), &mut options);
         }
         let diff = repo
             .diff_tree_to_tree(parent.as_ref(), Some(&tree), Some(&mut options))
@@ -163,4 +168,45 @@ fn resolve_base_branch(repo: &Repository) -> Option<(String, Oid)> {
                     .target()
             }?))
         })
+}
+
+// libgit2 expands unchanged trees. Narrow the diff only when all changes are in subdirectories.
+#[cfg(feature = "libgit2")]
+fn restrict_tree_diff(repo: &Repository, old: Oid, new: Oid, options: &mut DiffOptions) {
+    let mut pending = vec![(old, new, Vec::new())];
+    let mut budget = 64;
+    while let Some((old, new, prefix)) = pending.pop() {
+        let siblings = pending.len();
+        if budget > 0
+            && let (Ok(old), Ok(new)) = (repo.find_tree(old), repo.find_tree(new))
+            && old.len() == new.len()
+        {
+            for (a, b) in old.iter().zip(new.iter()) {
+                let name = a.name_bytes();
+                let aligned = name == b.name_bytes() && a.filemode_raw() == b.filemode_raw();
+                if aligned && a.id() == b.id() {
+                    continue;
+                }
+                if !aligned
+                    || a.kind() != Some(ObjectType::Tree)
+                    || budget == 0
+                    || !name
+                        .iter()
+                        .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(c))
+                {
+                    // A rename, mode change or file edit needs the entire parent.
+                    pending.truncate(siblings);
+                    break;
+                }
+                let mut path = prefix.clone();
+                path.extend_from_slice(name);
+                path.push(b'/');
+                pending.push((a.id(), b.id(), path));
+                budget -= 1;
+            }
+        }
+        if pending.len() == siblings && !prefix.is_empty() {
+            options.disable_pathspec_match(true).pathspec(prefix);
+        }
+    }
 }
