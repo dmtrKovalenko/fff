@@ -24,7 +24,7 @@ local function keep_cursor_on_insert_leave()
   local win = vim.api.nvim_get_current_win()
   local buf = vim.api.nvim_win_get_buf(win)
   local cursor = vim.api.nvim_win_get_cursor(win)
-  vim.api.nvim_create_autocmd('ModeChanged', {
+  local id = vim.api.nvim_create_autocmd('ModeChanged', {
     pattern = 'i:*',
     once = true,
     callback = function()
@@ -33,6 +33,8 @@ local function keep_cursor_on_insert_leave()
       end
     end,
   })
+  -- Insert may end without ModeChanged (e.g. with blink.cmp); never leave it pending (#1053).
+  vim.schedule(function() pcall(vim.api.nvim_del_autocmd, id) end)
 end
 
 function M.relayout()
