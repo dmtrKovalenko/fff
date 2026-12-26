@@ -322,13 +322,10 @@ impl FileSync {
     }
 
     fn find_base_file_index(&self, dir_idx: u32, filename: &str, arena: ArenaPtr) -> Option<usize> {
-        let mut fname = String::new();
         find_partitioned_file(&self.files[..self.base_count], self.indexable_count, |f| {
-            f.parent_dir_index.cmp(&dir_idx).then_with(|| {
-                fname.clear();
-                f.write_file_name_from_arena(arena, &mut fname);
-                fname.as_str().cmp(filename)
-            })
+            f.parent_dir_index
+                .cmp(&dir_idx)
+                .then_with(|| f.path.filename_str(arena).cmp(filename))
         })
     }
 
@@ -351,17 +348,14 @@ impl FileSync {
             })
             .collect();
 
-        let mut name = String::new();
         for (index, file) in self.files[..self.base_count].iter().enumerate() {
             let Some(&Some(previous_dir)) = previous_dirs.get(file.parent_dir_index as usize)
             else {
                 continue;
             };
 
-            name.clear();
-            file.write_file_name_from_arena(arena, &mut name);
             let Some(old) = previous
-                .find_base_file_index(previous_dir, &name, previous_arena)
+                .find_base_file_index(previous_dir, file.path.filename_str(arena), previous_arena)
                 .map(|i| &previous.files[i])
             else {
                 continue;
@@ -2058,11 +2052,13 @@ impl FilePicker {
         let dir_rel = &rel_path[..file_item.path.filename_offset as usize];
         let parent_dir = self.sync_data.find_or_add_dir(dir_rel)?;
 
-        let chunked = self
-            .sync_data
-            .layers
-            .session_mut()
-            .add_file_immediate(rel_path, file_item.path.filename_offset);
+        let dir = &self.sync_data.dirs[parent_dir as usize];
+        let session = self.sync_data.layers.session_mut();
+        let chunked = if dir.layer_id() == SESSION_LAYER {
+            session.add_file_with_parent(rel_path, &dir.path)
+        } else {
+            session.add_file_immediate(rel_path, file_item.path.filename_offset)
+        };
 
         file_item.set_path(chunked);
         file_item.set_layer(SESSION_LAYER);
@@ -2419,8 +2415,11 @@ impl FileSync {
         });
         walked_dirs.dedup();
 
-        let mut builder = crate::simd_path::ChunkedPathStoreBuilder::new(pairs.len());
-        let dirs = populates_dirs_files_chunked_storage(&mut pairs, &walked_dirs, &mut builder);
+        let mut builder = crate::simd_path::ChunkedPathStoreBuilder::with_capacity(
+            pairs.len(),
+            walked_dirs.len(),
+        );
+        let dirs = build_paths(&mut pairs, &walked_dirs, &mut builder);
         drop(walked_dirs);
 
         let mut files: Vec<FileItem> = pairs.into_iter().map(|(file, _)| file).collect();
@@ -2533,12 +2532,8 @@ pub(crate) fn warmup_mmaps(
     }
 }
 
-/// This does both thing (yes sorry all the OOP morons)
-/// in one go: populates files chunked storage and builds the dir table from
-/// `walked_dirs` (every dir the walker visited: sorted, '/'-terminated,
-/// deduped), merging file parents in a single lockstep sweep so dirs with no
-/// files (empty subtrees, pure ancestors) are indexed and searchable too.
-fn populates_dirs_files_chunked_storage<'a>(
+// Merge sorted parents and walked directories, including empty subtrees.
+fn build_paths<'a>(
     pairs: &'a mut [(FileItem, String)],
     walked_dirs: &[String],
     chunk_storage: &mut crate::simd_path::ChunkedPathStoreBuilder,
@@ -3164,7 +3159,7 @@ mod tests {
             .collect();
 
         let mut builder = crate::simd_path::ChunkedPathStoreBuilder::new(pairs.len());
-        let dirs = populates_dirs_files_chunked_storage(&mut pairs, &walked, &mut builder);
+        let dirs = build_paths(&mut pairs, &walked, &mut builder);
         let store = builder.finish();
         let arena = store.as_arena_ptr();
 
