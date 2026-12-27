@@ -565,7 +565,6 @@ fn match_and_score_in_arena_inner<'a, const WITH_CURRENT_FILE: bool>(
         |bufs: &mut ScoreBuffers, path_match: &neo_frizbee::Match, check_filename: bool| {
             let ScoreBuffers {
                 dir_buf,
-                fname_buf,
                 last_dir_penalty,
                 filename_matcher,
             } = bufs;
@@ -607,7 +606,7 @@ fn match_and_score_in_arena_inner<'a, const WITH_CURRENT_FILE: bool>(
             let check_fallback = !end_col_filename_match && check_filename;
             let check_special = !end_col_filename_match && (5..=11).contains(&fname_len);
             let filename = if check_exact || check_fallback || check_special {
-                file.path.filename_str(arena, fname_buf)
+                file.path.filename_str(arena)
             } else {
                 ""
             };
@@ -849,7 +848,6 @@ const SCORE_BATCH: usize = (FILENAME_FALLBACK_LIMIT + 1).next_power_of_two();
 
 struct ScoreBuffers {
     dir_buf: String,
-    fname_buf: String,
     last_dir_penalty: Option<(u32, i32)>,
     filename_matcher: Option<neo_frizbee::Matcher>,
 }
@@ -858,7 +856,6 @@ impl ScoreBuffers {
     fn new() -> Self {
         Self {
             dir_buf: String::with_capacity(64),
-            fname_buf: String::with_capacity(32),
             last_dir_penalty: None,
             filename_matcher: None,
         }
@@ -1682,7 +1679,7 @@ mod tests {
 
     #[test]
     fn directory_pages_match_full_rankings_with_ties_and_deleted_entries() {
-        let mut builder = crate::simd_path::ChunkedPathStoreBuilder::new(SCORE_BATCH);
+        let mut builder = crate::simd_path::ChunkedPathStoreBuilder::with_capacity(0, SCORE_BATCH);
         let dirs: Vec<_> = (0..SCORE_BATCH + 256)
             .map(|i| {
                 let path = builder.add_dir_immediate(&format!("src/dir{i}/"));

@@ -173,6 +173,33 @@ fn imported_partitions_survive_skipped_paths_and_remapped_parents() {
 }
 
 #[test]
+fn resaving_a_layer_preserves_names_shared_with_skipped_files() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let input = root.join("input.fff");
+    let output = root.join("output.fff");
+    let skipped = "src/日本語-controller.rs";
+    let kept = "src/widgets/日本語-controller.rs";
+    let base = snapshot(&[skipped, "src/widgets/other.rs"]);
+    snapshot(&[skipped, kept]).save(&input).unwrap();
+
+    for overlay in restored_snapshots(&input) {
+        let mut p = unscanned(root);
+        p.import_base(base.clone(), None).unwrap();
+        let id = p.import_layer(overlay).unwrap();
+        assert_eq!(layer_paths(&p, id), [kept]);
+        p.save_layer(id, &output).unwrap();
+
+        for saved in restored_snapshots(&output) {
+            let mut reader = unscanned(root);
+            reader.import_base(saved, None).unwrap();
+            assert!(reader.get_file_by_path(root.join(skipped)).is_none());
+            assert_eq!(search_paths(&reader, "controller"), [kept]);
+        }
+    }
+}
+
+#[test]
 fn imported_layer_is_searchable_and_sealed_lookups_work() {
     let tmp = TempDir::new().expect("tempdir");
     let base = tmp.path();
@@ -723,7 +750,7 @@ fn serialized_paths_exclude_deleted_and_skipped_records() {
         snapshot.write_to(&mut bytes).unwrap();
         assert!(!bytes.windows(marker.len()).any(|w| w == marker.as_bytes()));
         assert_eq!(
-            bytes.windows(kept.len()).any(|w| w == kept.as_bytes()),
+            bytes.windows(b"found.rs".len()).any(|w| w == b"found.rs"),
             expected.contains(&kept)
         );
         let loaded = LayerSnapshot::from_bytes(&bytes).unwrap();
@@ -752,7 +779,7 @@ fn serialized_paths_exclude_deleted_and_skipped_records() {
 
 fn restored_snapshots(path: &std::path::Path) -> impl Iterator<Item = LayerSnapshot> {
     let copied = LayerSnapshot::load(path).unwrap();
-    // SAFETY: both tests keep their private snapshot file immutable.
+    // SAFETY: tests keep the underlying file immutable while readers are open.
     let mapped =
         cfg!(target_endian = "little").then(|| unsafe { LayerSnapshot::map(path) }.unwrap());
     std::iter::once(copied).chain(mapped)

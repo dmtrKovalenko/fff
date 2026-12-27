@@ -11,10 +11,11 @@ use std::sync::Arc;
 use crate::constants::PATH_BUF_SIZE;
 use crate::error::Error;
 use crate::file_picker::is_indexable;
-use crate::simd_path::{ChunkedPathStore, ChunkedString, SimdChunk};
+use crate::simd_path::{ChunkedPathStore, ChunkedPathStoreBuilder, ChunkedString, SimdChunk};
 use crate::types::{DirItem, FileItem};
 
-const FORMAT: [u8; 8] = *b"FFFRKYV4";
+const LEGACY_FORMAT: [u8; 8] = *b"FFFRKYV4";
+const FORMAT: [u8; 8] = *b"FFFRKYV5";
 
 #[derive(Archive, Serialize)]
 struct DiskSnapshot<'a> {
@@ -162,9 +163,9 @@ impl LayerSnapshot {
         Self::from_bytes(&bytes)
     }
 
-    /// Maps a trusted snapshot without validating path records or sort order.
+    /// Maps trusted V5 paths directly. V4 paths are checked and converted in memory.
     /// # Safety
-    /// Only map intact output from this build on the same platform. Keep the file immutable
+    /// Only map intact FFF snapshots from the same platform. Keep the file immutable
     /// until all readers close. Corrupt records or in-place writes can cause undefined behavior.
     pub unsafe fn map(path: impl AsRef<Path>) -> Result<Self, Error> {
         let path = path.as_ref();
@@ -205,8 +206,8 @@ impl LayerSnapshot {
                 "snapshot label too long",
             ));
         }
-        let packed = self.compact_paths_for_write()?;
-        let store = packed.as_ref().unwrap_or(&self.store);
+        let packed = self.compact_paths_for_write();
+        let store = packed.as_ref().map_or(self.store.as_ref(), |(s, _)| s);
         // Relative pointers must reach the first chunk from the archive root.
         let max_bytes = store.arena_bytes() as u128
             + label.len() as u128
@@ -220,15 +221,11 @@ impl LayerSnapshot {
                 "snapshot exceeds rkyv offset range",
             ));
         }
-        let mut next = 0;
+        let mut offsets = packed.as_ref().map(|(_, offsets)| offsets.iter().copied());
         let mut path = |p: &ChunkedString, last_segment| {
-            let index = if packed.is_some() {
-                let start = next;
-                next += p.chunk_count() as u32;
-                start
-            } else {
-                p.index_offset()
-            };
+            let index = offsets
+                .as_mut()
+                .map_or_else(|| p.index_offset(), |it| it.next().unwrap());
             DiskPath {
                 index,
                 len: p.byte_len,
@@ -266,44 +263,32 @@ impl LayerSnapshot {
         Ok(out.pos() as u64)
     }
 
-    fn compact_paths_for_write(&self) -> io::Result<Option<ChunkedPathStore>> {
-        let paths = self
+    fn compact_paths_for_write(&self) -> Option<(ChunkedPathStore, Vec<u32>)> {
+        let words = self.store.indices();
+        let used = self
             .dirs
             .iter()
             .map(|d| &d.path)
-            .chain(self.files.iter().map(|f| &f.path));
-        // Chunks are shared, but each path appends its own run of indices.
-        let words = paths.clone().map(|p| p.chunk_count() as u64).sum::<u64>();
-        if words == self.store.indices().len() as u64 {
-            return Ok(None);
+            .chain(self.files.iter().map(|f| &f.path))
+            .map(|p| p.stored_words(words) as u64)
+            .sum::<u64>();
+        if used == words.len() as u64 {
+            return None;
         }
-        if words == 0 {
-            return Ok(Some(ChunkedPathStore::empty()));
+        let arena = self.store.as_arena_ptr();
+        let mut builder = ChunkedPathStoreBuilder::with_capacity(self.files.len(), self.dirs.len());
+        let mut offsets = Vec::with_capacity(self.dirs.len() + self.files.len());
+        let mut path = String::new();
+        for dir in &self.dirs {
+            dir.path.write_to_string(arena, &mut path);
+            offsets.push(builder.add_dir_immediate(&path).index_offset());
         }
-        let words = u32::try_from(words).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "snapshot exceeds format limits",
-            )
-        })?;
-        // Copy only referenced chunks in record order, without decoding or rehashing paths.
-        let chunks = self.store.chunks();
-        let indices = self.store.indices();
-        let mut remap = vec![u32::MAX; chunks.len()];
-        let mut live = Vec::with_capacity(chunks.len().min(words as usize));
-        let mut packed = Vec::with_capacity(words as usize);
-        for path in paths {
-            let start = path.index_offset() as usize;
-            for &index in &indices[start..start + path.chunk_count()] {
-                let slot = &mut remap[index as usize];
-                if *slot == u32::MAX {
-                    *slot = live.len() as u32;
-                    live.push(chunks[index as usize]);
-                }
-                packed.push(*slot);
-            }
+        // Rebuild shared names too. The original occurrence may have been deleted.
+        for file in &self.files {
+            let parent = offsets[file.parent_dir_index as usize];
+            offsets.push(builder.add_file_name(parent, file.path.filename_str(arena)));
         }
-        Ok(Some(ChunkedPathStore::from_parts(live, packed)))
+        Some((builder.finish(), offsets))
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
@@ -318,7 +303,8 @@ impl LayerSnapshot {
     fn decode(bytes: &[u8], map: Option<Arc<memmap2::Mmap>>) -> Result<Self, Error> {
         let data = rkyv::access::<ArchivedDiskSnapshot, ArchiveError>(bytes)
             .map_err(|_| Error::LayerFormat("invalid or obsolete snapshot, rebuild the index"))?;
-        if data.format != FORMAT || data.label.len() > u16::MAX as usize {
+        let legacy = data.format == LEGACY_FORMAT;
+        if (!legacy && data.format != FORMAT) || data.label.len() > u16::MAX as usize {
             return Err(Error::LayerFormat("invalid snapshot header"));
         }
         let indexable_count = data.indexable_count.to_native() as usize;
@@ -326,7 +312,7 @@ impl LayerSnapshot {
             return Err(Error::LayerFormat("invalid partition boundary"));
         }
         let label = (!data.label.is_empty()).then(|| Box::from(data.label.get()));
-        let store = if let Some(map) = map {
+        let mut store = if let Some(map) = map {
             let range = |ptr: *const u8, len| {
                 let start = ptr as usize - bytes.as_ptr() as usize;
                 start..start + len
@@ -346,15 +332,16 @@ impl LayerSnapshot {
             )
         };
         // Only unsafe map accepts trusted paths. Safe byte loads must check each descriptor.
-        let trusted = matches!(store, ChunkedPathStore::Mapped { .. });
-        let arena = store.as_arena_ptr();
+        let trusted = !legacy && matches!(store, ChunkedPathStore::Mapped { .. });
+        let mut upgrade = legacy
+            .then(|| ChunkedPathStoreBuilder::with_capacity(data.files.len(), data.dirs.len()));
         let (mut buf, mut previous_buf) = (&mut [0; PATH_BUF_SIZE], &mut [0; PATH_BUF_SIZE]);
         let mut dirs: Vec<DirItem> = Vec::new();
         dirs.try_reserve_exact(data.dirs.len())
             .map_err(|_| Error::LayerFormat("directory table too large"))?;
         for dir in data.dirs.iter() {
             let last = dir.last_segment.to_native();
-            let path = disk_path(dir, dir.len.to_native());
+            let mut path = disk_path(dir, dir.len.to_native());
             if !trusted {
                 let text = checked_path(&path, &store, buf)?;
                 if !(text.is_empty() || text.strip_suffix('/').is_some_and(is_relative_file_path))
@@ -367,6 +354,9 @@ impl LayerSnapshot {
                 }) {
                     return Err(Error::LayerFormat("directory table out of order"));
                 }
+                if let Some(builder) = &mut upgrade {
+                    path = builder.add_dir_immediate(text);
+                }
                 std::mem::swap(&mut buf, &mut previous_buf);
             }
             dirs.push(DirItem::new(path, last));
@@ -377,9 +367,11 @@ impl LayerSnapshot {
             .try_reserve_exact(data.files.len())
             .map_err(|_| Error::LayerFormat("file table too large"))?;
         let mut sorted = true;
+        let words = store.indices();
+        let arena = store.as_arena_ptr();
         for record in data.files.iter() {
             let offset = record.path.last_segment.to_native();
-            let path = disk_path(&record.path, offset);
+            let mut path = disk_path(&record.path, offset);
             let parent = record.parent.to_native();
             let size = record.size.to_native();
             let mut file = FileItem::new_raw(
@@ -393,36 +385,55 @@ impl LayerSnapshot {
             file.parent_dir_index = parent;
             file.set_definition_language(record.language);
             if !trusted {
-                let text = checked_path(&path, &store, buf)?;
-                let (prefix, name) = text
-                    .split_at_checked(offset as usize)
-                    .ok_or(Error::LayerFormat("invalid filename offset"))?;
+                let dir = &dirs
+                    .get(parent as usize)
+                    .ok_or(Error::LayerFormat("invalid parent directory"))?
+                    .path;
+                let (name, arena) = if let Some(builder) = &mut upgrade {
+                    // V4 stores full file paths as chunk runs, like directories.
+                    path.filename_offset = path.byte_len;
+                    let text = checked_path(&path, &store, buf)?;
+                    let (prefix, name) = text
+                        .split_at_checked(offset as usize)
+                        .ok_or(Error::LayerFormat("invalid filename offset"))?;
+                    if !dir.equals(builder.as_arena_ptr(), prefix) {
+                        return Err(Error::LayerFormat("parent directory does not match path"));
+                    }
+                    path = builder.add_file_with_parent(text, dir);
+                    (name, builder.as_arena_ptr())
+                } else {
+                    if usize::from(path.byte_len) >= PATH_BUF_SIZE {
+                        return Err(Error::LayerFormat("file path too long"));
+                    }
+                    // The directory has already been validated. Check its offset and the name.
+                    let name = path
+                        .checked_filename(words, dir)
+                        .ok_or(Error::LayerFormat("invalid file record or UTF-8"))?;
+                    (name, arena)
+                };
                 if !is_file_name(name) || (offset == 0 && has_drive_prefix(name)) {
                     return Err(Error::LayerFormat("invalid file path"));
-                }
-                if !dirs
-                    .get(parent as usize)
-                    .is_some_and(|d| d.path.equals(arena, prefix))
-                {
-                    return Err(Error::LayerFormat("parent directory does not match path"));
                 }
                 if is_indexable(&file) != (files.len() < indexable_count) {
                     return Err(Error::LayerFormat("invalid partition boundary"));
                 }
                 if let Some(prev) = files.last() {
-                    let order = prev.parent_dir_index.cmp(&parent).then_with(|| {
-                        previous_buf[..prev.path.byte_len as usize].cmp(text.as_bytes())
-                    });
+                    let order = prev
+                        .parent_dir_index
+                        .cmp(&parent)
+                        .then_with(|| prev.path.filename_str(arena).cmp(name));
                     if files.len() == indexable_count {
                         sorted = order.is_lt();
                     } else if !order.is_lt() {
                         return Err(Error::LayerFormat("file table out of order"));
                     }
                 }
-                std::mem::swap(&mut buf, &mut previous_buf);
             }
             file.set_path(path);
             files.push(file);
+        }
+        if let Some(builder) = upgrade {
+            store = builder.finish();
         }
         if !sorted {
             check_duplicate_paths(&files, &store, indexable_count)?;
@@ -461,14 +472,10 @@ fn check_duplicate_paths(
     mid: usize,
 ) -> Result<(), Error> {
     let arena = store.as_arena_ptr();
-    let mut left = [0u8; PATH_BUF_SIZE];
-    let mut right = [0u8; PATH_BUF_SIZE];
-    let mut compare = |a: &FileItem, b: &FileItem| {
-        a.parent_dir_index.cmp(&b.parent_dir_index).then_with(|| {
-            a.path
-                .read_to_buf(arena, &mut left)
-                .cmp(b.path.read_to_buf(arena, &mut right))
-        })
+    let compare = |a: &FileItem, b: &FileItem| {
+        a.parent_dir_index
+            .cmp(&b.parent_dir_index)
+            .then_with(|| a.path.filename_str(arena).cmp(b.path.filename_str(arena)))
     };
     let (mut i, mut j) = (0, mid);
     while i < mid && j < files.len() {
@@ -577,7 +584,7 @@ pub(crate) mod tests {
             "shared-prefix-01/private-marker01.rs",
             "shared-prefix-01/δ.rs",
         ]);
-        assert!(original.compact_paths_for_write().unwrap().is_none());
+        assert!(original.compact_paths_for_write().is_none());
         let mut filtered = original.clone();
         filtered.files.remove(1);
         filtered.indexable_count -= 1;
@@ -588,12 +595,85 @@ pub(crate) mod tests {
         let decoded = LayerSnapshot::from_bytes(&bytes).unwrap();
         assert!(decoded.relative_paths().eq(filtered.relative_paths()));
         assert!(decoded.dir_paths().eq(original.dir_paths()));
-        assert!(decoded.compact_paths_for_write().unwrap().is_none());
+        assert!(decoded.compact_paths_for_write().is_none());
         assert_eq!(original.file_count(), 3);
         assert!(Arc::ptr_eq(&original.store, &filtered.store));
         let mut again = Vec::new();
         decoded.write_to(&mut again).unwrap();
         assert_eq!(again, bytes);
+    }
+
+    #[test]
+    fn shared_names_survive_removing_the_original() {
+        let mut snap = snapshot(&["a/日本語-long-name.rs", "b/日本語-long-name.rs"]);
+        let arena = snap.store.as_arena_ptr();
+        let first = snap.files[0].path.filename_str(arena);
+        let second = snap.files[1].path.filename_str(arena);
+        assert_eq!(first.as_ptr(), second.as_ptr());
+        let mut bytes = Vec::new();
+        snap.write_to(&mut bytes).unwrap();
+        let data = archived(&bytes);
+        let record = data.files[1].path.index.to_native() as usize;
+        for word in [record, record + 1] {
+            let mut bad = bytes.clone();
+            let start = offset(&bytes, &data.indices[word]);
+            bad[start..start + 4].fill(0xff);
+            assert!(LayerSnapshot::from_bytes(&bad).is_err());
+        }
+        snap.files.remove(0);
+        snap.indexable_count -= 1;
+        bytes.clear();
+        snap.write_to(&mut bytes).unwrap();
+        let loaded = LayerSnapshot::from_bytes(&bytes).unwrap();
+        assert!(loaded.relative_paths().eq(["b/日本語-long-name.rs"]));
+    }
+
+    #[test]
+    fn legacy_chunked_files_upgrade_on_load() {
+        let mut chunks = [SimdChunk::default(); 2];
+        chunks[0].0[..4].copy_from_slice(b"src/");
+        chunks[1].0[..11].copy_from_slice(b"src/main.rs");
+        let snapshot = DiskSnapshot {
+            format: LEGACY_FORMAT,
+            indexable_count: 1,
+            label: "old",
+            chunks: &chunks,
+            indices: &[0, 1],
+            dirs: vec![DiskPath {
+                index: 0,
+                len: 4,
+                last_segment: 0,
+            }],
+            files: vec![DiskFile {
+                size: 7,
+                modified: 9,
+                parent: 0,
+                path: DiskPath {
+                    index: 1,
+                    len: 11,
+                    last_segment: 4,
+                },
+                binary: false,
+                language: 0,
+            }],
+        };
+        let bytes = rkyv::to_bytes::<ArchiveError>(&snapshot).unwrap();
+        let loaded = LayerSnapshot::from_bytes(&bytes).unwrap();
+        assert_eq!(loaded.label(), Some("old"));
+        assert!(loaded.relative_paths().eq(["src/main.rs"]));
+        assert_eq!(
+            loaded.files[0].file_name(loaded.store.as_arena_ptr()),
+            "main.rs"
+        );
+        let mut upgraded = Vec::new();
+        loaded.write_to(&mut upgraded).unwrap();
+        assert_eq!(archived(&upgraded).format, FORMAT);
+        assert!(
+            LayerSnapshot::from_bytes(&upgraded)
+                .unwrap()
+                .relative_paths()
+                .eq(loaded.relative_paths())
+        );
     }
 
     #[test]

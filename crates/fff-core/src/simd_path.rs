@@ -3,12 +3,9 @@ use memmap2::Mmap;
 use std::ops::Range;
 use std::sync::Arc;
 
-/// SIMD chunk size in bytes (matches NEON/SSE2 register width).
-/// This must stay in sync with neo_frizbee's internal chunk size.
-pub(crate) const SIMD_CHUNK_BYTES: usize = 16;
+const SIMD_CHUNK_BYTES: usize = 16;
 
-/// Read-only view of a path store: 16-byte chunk arena plus the flat table of
-/// per-path chunk indices. Both point into the owning store.
+/// Read-only directory chunks and path records in the owning store.
 #[derive(Clone, Copy)]
 pub struct ArenaPtr {
     chunks: *const u8,
@@ -72,8 +69,8 @@ impl std::fmt::Debug for SimdChunk {
 
 pub use crate::constants::PATH_BUF_SIZE;
 
-/// A path stored as a run of chunk indices in the owning store's flat index
-/// table. 8 bytes; every read needs the store's `ArenaPtr`.
+// Directories (filename_offset == byte_len) contain chunk IDs.
+// File records contain an arena-local directory offset followed by a packed name.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct ChunkedString {
     index_offset: u32,
@@ -101,8 +98,96 @@ impl ChunkedString {
     }
 
     #[inline]
-    pub fn chunk_count(&self) -> usize {
-        chunks_needed(self.byte_len as usize)
+    pub fn index_offset(&self) -> u32 {
+        self.index_offset
+    }
+
+    #[inline]
+    fn name_len(&self) -> usize {
+        self.byte_len.saturating_sub(self.filename_offset) as usize
+    }
+
+    #[inline]
+    fn directory(&self, arena: ArenaPtr) -> &[u32] {
+        let count = usize::from(self.filename_offset.min(self.byte_len)).div_ceil(SIMD_CHUNK_BYTES);
+        if count == 0 {
+            return &[];
+        }
+        // Files start with the arena-local directory offset. Layer imports can remap parent IDs.
+        unsafe {
+            let mut start = arena.indices.add(self.index_offset as usize);
+            if self.name_len() != 0 {
+                start = arena.indices.add(*start as usize);
+            }
+            core::slice::from_raw_parts(start, count)
+        }
+    }
+
+    #[inline]
+    pub(crate) fn filename_str(&self, arena: ArenaPtr) -> &str {
+        let len = self.name_len();
+        if len == 0 {
+            return "";
+        }
+        // Builders and checked snapshot loads guarantee a complete UTF-8 name at this offset.
+        unsafe {
+            let word = arena.indices.add(self.index_offset as usize + 1);
+            let ptr = word.sub(back_distance(*word)).cast();
+            std::str::from_utf8_unchecked(core::slice::from_raw_parts(ptr, len))
+        }
+    }
+
+    pub(crate) fn stored_words(&self, words: &[u32]) -> usize {
+        let len = self.name_len();
+        if len == 0 {
+            usize::from(self.byte_len).div_ceil(SIMD_CHUNK_BYTES)
+        } else if back_distance(words[self.index_offset as usize + 1]) != 0 {
+            2
+        } else {
+            1 + len.div_ceil(4)
+        }
+    }
+
+    fn checked_name_bytes<'a>(&self, words: &'a [u32]) -> Option<(u32, &'a [u8])> {
+        let len = usize::from(self.byte_len.checked_sub(self.filename_offset)?);
+        let start = self.index_offset as usize;
+        let parent = *words.get(start)?;
+        let word = start.checked_add(1)?;
+        let distance = back_distance(*words.get(word)?);
+        if distance != 0 && distance <= len.div_ceil(4) {
+            return None;
+        }
+        let offset = word.checked_sub(distance)?;
+        Some((parent, word_bytes(words.get(offset..)?).get(..len)?))
+    }
+
+    pub(crate) fn checked_filename<'a>(&self, words: &'a [u32], dir: &Self) -> Option<&'a str> {
+        let (parent, name) = self.checked_name_bytes(words)?;
+        if self.filename_offset != dir.byte_len || parent != dir.index_offset {
+            return None;
+        }
+        std::str::from_utf8(name).ok()
+    }
+
+    pub(crate) fn checked_str<'a>(
+        &self,
+        chunks: &[SimdChunk],
+        words: &[u32],
+        buf: &'a mut [u8],
+    ) -> Option<&'a str> {
+        let text = buf.get_mut(..self.byte_len as usize)?;
+        let (dir, name) = text.split_at_mut_checked(self.filename_offset as usize)?;
+        let parent = if name.is_empty() {
+            self.index_offset
+        } else {
+            let (parent, bytes) = self.checked_name_bytes(words)?;
+            name.copy_from_slice(bytes);
+            parent
+        };
+        read_chunks(dir, chunks, words.get(parent as usize..)?)?;
+        let text = std::str::from_utf8(text).ok()?;
+        text.is_char_boundary(self.filename_offset as usize)
+            .then_some(text)
     }
 
     #[inline]
@@ -110,14 +195,18 @@ impl ChunkedString {
         if other.len() != self.byte_len as usize {
             return false;
         }
-        self.indices(arena)
-            .iter()
-            .zip(other.as_bytes().chunks(SIMD_CHUNK_BYTES))
-            .all(|(&index, expected)| {
-                let actual =
-                    unsafe { core::slice::from_raw_parts(arena.chunk_ptr(index), expected.len()) };
-                actual == expected
-            })
+        let (dir, name) = other.as_bytes().split_at(other.len() - self.name_len());
+        name == self.filename_str(arena).as_bytes()
+            && self
+                .directory(arena)
+                .iter()
+                .zip(dir.chunks(SIMD_CHUNK_BYTES))
+                .all(|(&index, expected)| {
+                    let actual = unsafe {
+                        core::slice::from_raw_parts(arena.chunk_ptr(index), expected.len())
+                    };
+                    actual == expected
+                })
     }
 
     #[inline]
@@ -126,178 +215,61 @@ impl ChunkedString {
         arena: ArenaPtr,
         other: &[u8],
     ) -> usize {
-        let indices = self.indices(arena);
-        let mut end = self.byte_len as usize;
-        let mut matched = 0;
-        while end > 0 && matched < other.len() {
-            let chunk = (end - 1) / SIMD_CHUNK_BYTES;
-            let len = end - chunk * SIMD_CHUNK_BYTES;
-            let bytes =
-                unsafe { core::slice::from_raw_parts(arena.chunk_ptr(indices[chunk]), len) };
-            for (&a, &b) in bytes
-                .iter()
-                .rev()
-                .zip(other[..other.len() - matched].iter().rev())
-            {
-                if !a.eq_ignore_ascii_case(&b) {
-                    return matched;
-                }
-                matched += 1;
+        let name = self.filename_str(arena).as_bytes();
+        let mut matched = matching_suffix(name, other);
+        if matched < name.len() || matched == other.len() {
+            return matched;
+        }
+        let mut remaining = self.byte_len as usize - name.len();
+        for &chunk in self.directory(arena).iter().rev() {
+            let len = (remaining - 1) % SIMD_CHUNK_BYTES + 1;
+            let bytes = unsafe { core::slice::from_raw_parts(arena.chunk_ptr(chunk), len) };
+            let count = matching_suffix(bytes, &other[..other.len() - matched]);
+            matched += count;
+            if count < len || matched == other.len() {
+                break;
             }
-            end -= len;
+            remaining -= len;
         }
         matched
     }
 
     #[inline]
     pub(crate) fn has_extension(&self, arena: ArenaPtr, extension: &str) -> bool {
-        let filename_len = (self.byte_len - self.filename_offset) as usize;
-        if filename_len <= extension.len() + 1 {
+        if self.name_len() <= extension.len() + 1 {
             return false;
         }
-        let dot = self.byte_len as usize - extension.len() - 1;
-        let chunk = self.indices(arena)[dot / SIMD_CHUNK_BYTES];
-        let byte = unsafe { *arena.chunk_ptr(chunk).add(dot % SIMD_CHUNK_BYTES) };
-        byte == b'.'
-            && self.common_suffix_len_ignore_ascii_case(arena, extension.as_bytes())
-                == extension.len()
+        let name = self.filename_str(arena).as_bytes();
+        let dot = name.len() - extension.len() - 1;
+        name[dot] == b'.' && name[dot + 1..].eq_ignore_ascii_case(extension.as_bytes())
     }
 
-    #[inline]
-    fn indices<'a>(&self, arena: ArenaPtr) -> &'a [u32] {
-        let count = self.chunk_count();
-        if count == 0 {
-            return &[];
-        }
-        unsafe { core::slice::from_raw_parts(arena.indices.add(self.index_offset as usize), count) }
-    }
-
-    // A decoded or cloned descriptor must be checked before using pointer-based readers.
-    pub(crate) fn checked_str<'a>(
-        &self,
-        chunks: &[SimdChunk],
-        indices: &[u32],
-        buf: &'a mut [u8],
-    ) -> Option<&'a str> {
-        let start = self.index_offset as usize;
-        let indices = indices.get(start..start.checked_add(self.chunk_count())?)?;
-        let text = buf.get_mut(..self.byte_len as usize)?;
-        for (out, &index) in text.chunks_mut(SIMD_CHUNK_BYTES).zip(indices) {
-            out.copy_from_slice(&chunks.get(index as usize)?.0[..out.len()]);
-        }
-        std::str::from_utf8(text).ok()
-    }
-
-    #[inline]
-    pub fn index_offset(&self) -> u32 {
-        self.index_offset
-    }
-
-    #[inline]
-    fn write_slice_to_vec(
-        indices: &[u32],
-        arena: ArenaPtr,
-        offset_in_chunk: usize,
-        len: usize,
-        vec: &mut Vec<u8>,
-    ) {
-        let mut written = 0usize;
-        for (i, &idx) in indices.iter().enumerate() {
-            let chunk_bytes =
-                unsafe { core::slice::from_raw_parts(arena.chunk_ptr(idx), SIMD_CHUNK_BYTES) };
-            let start = if i == 0 { offset_in_chunk } else { 0 };
-            let end = SIMD_CHUNK_BYTES.min(start + (len - written));
-            vec.extend_from_slice(&chunk_bytes[start..end]);
-            written += end - start;
-        }
-    }
-
-    #[inline]
-    pub(crate) fn filename_str<'a>(&'a self, arena: ArenaPtr, scratch: &'a mut String) -> &'a str {
-        let fname_offset = self.filename_offset as usize;
-        let fname_len = self.byte_len as usize - fname_offset;
-        if fname_len == 0 {
-            return "";
-        }
-
-        let indices = self.indices(arena);
-        let start_chunk = fname_offset / SIMD_CHUNK_BYTES;
-        let offset_in_chunk = fname_offset % SIMD_CHUNK_BYTES;
-
-        if offset_in_chunk + fname_len <= SIMD_CHUNK_BYTES {
-            let ptr = arena.chunk_ptr(indices[start_chunk]);
-            let slice = unsafe { core::slice::from_raw_parts(ptr.add(offset_in_chunk), fname_len) };
-            return unsafe { core::str::from_utf8_unchecked(slice) };
-        }
-
-        self.write_filename_to(arena, scratch);
-        scratch
-    }
-
-    /// Truncates at `buf.len()` if exceeded -- use `[u8; PATH_BUF_SIZE]` to avoid.
     #[inline]
     pub fn read_to_buf<'a>(&self, arena: ArenaPtr, buf: &'a mut [u8]) -> &'a str {
-        let total = (self.byte_len as usize).min(buf.len());
-        let indices = self.indices(arena);
-        let chunks_to_copy = total.div_ceil(SIMD_CHUNK_BYTES).min(indices.len());
-
-        for (i, &idx) in indices[..chunks_to_copy].iter().enumerate() {
-            let dst_offset = i * SIMD_CHUNK_BYTES;
-            let take = SIMD_CHUNK_BYTES.min(total - dst_offset);
-
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    arena.chunk_ptr(idx),
-                    buf.as_mut_ptr().add(dst_offset),
-                    take,
-                );
-            }
+        let total = self.byte_len as usize;
+        let indices = self.directory(arena);
+        let name = self.filename_str(arena);
+        let dir = total - name.len();
+        if buf.len() < total.max(indices.len() * SIMD_CHUNK_BYTES) {
+            return copy_truncated(buf, arena, indices, dir, name);
         }
-
-        // A shorter caller-owned buffer can end in the middle of a code point.
-        let len = if total < self.byte_len as usize {
-            core::str::from_utf8(&buf[..total]).map_or_else(|error| error.valid_up_to(), str::len)
-        } else {
-            total
-        };
-        unsafe { core::str::from_utf8_unchecked(&buf[..len]) }
+        // The destination covers the final padded chunk. Both parts are valid UTF-8.
+        unsafe {
+            copy_parts(buf.as_mut_ptr(), arena, indices, dir, name);
+            std::str::from_utf8_unchecked(&buf[..total])
+        }
     }
 
     #[inline]
     pub fn write_dir_to(&self, arena: ArenaPtr, out: &mut String) {
         out.clear();
-
-        let dir_len = self.filename_offset as usize;
-        out.reserve(dir_len);
-        let indices = self.indices(arena);
-        let dir_chunks = chunks_needed(dir_len).min(indices.len());
-        let vec = unsafe { out.as_mut_vec() };
-        for (i, &idx) in indices[..dir_chunks].iter().enumerate() {
-            let take = SIMD_CHUNK_BYTES.min(dir_len - i * SIMD_CHUNK_BYTES);
-            vec.extend_from_slice(unsafe {
-                core::slice::from_raw_parts(arena.chunk_ptr(idx), take)
-            });
-        }
+        self.append_parts(arena, "", out);
     }
 
     #[inline]
     pub fn write_filename_to(&self, arena: ArenaPtr, out: &mut String) {
         out.clear();
-
-        let fname_offset = self.filename_offset as usize;
-        let fname_len = self.byte_len as usize - fname_offset;
-        out.reserve(fname_len);
-        let indices = self.indices(arena);
-        let start_chunk = fname_offset / SIMD_CHUNK_BYTES;
-        let offset_in_chunk = fname_offset % SIMD_CHUNK_BYTES;
-        let needed_chunks = chunks_needed(offset_in_chunk + fname_len);
-        Self::write_slice_to_vec(
-            &indices[start_chunk..start_chunk + needed_chunks],
-            arena,
-            offset_in_chunk,
-            fname_len,
-            unsafe { out.as_mut_vec() },
-        );
+        out.push_str(self.filename_str(arena));
     }
 
     #[inline]
@@ -306,18 +278,24 @@ impl ChunkedString {
         self.append_to_string(arena, out);
     }
 
+    #[inline]
     pub(crate) fn append_to_string(&self, arena: ArenaPtr, out: &mut String) {
-        let total = self.byte_len as usize;
-        if total == 0 {
-            return;
-        }
-        out.reserve(total);
-        let vec = unsafe { out.as_mut_vec() };
-        for (i, &idx) in self.indices(arena).iter().enumerate() {
-            let take = SIMD_CHUNK_BYTES.min(total - i * SIMD_CHUNK_BYTES);
-            vec.extend_from_slice(unsafe {
-                core::slice::from_raw_parts(arena.chunk_ptr(idx), take)
-            });
+        self.append_parts(arena, self.filename_str(arena), out);
+    }
+
+    #[inline]
+    fn append_parts(&self, arena: ArenaPtr, name: &str, out: &mut String) {
+        let indices = self.directory(arena);
+        let dir = self.byte_len as usize - self.name_len();
+        let total = dir + name.len();
+        out.reserve(total.max(indices.len() * SIMD_CHUNK_BYTES));
+        // Capacity covers whole chunks. The filename overwrites any directory padding.
+        // Only the initialized UTF-8 path becomes visible.
+        unsafe {
+            let bytes = out.as_mut_vec();
+            let dst = bytes.as_mut_ptr().add(bytes.len());
+            copy_parts(dst, arena, indices, dir, name);
+            bytes.set_len(bytes.len() + total);
         }
     }
 }
@@ -326,19 +304,9 @@ impl std::fmt::Debug for ChunkedString {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ChunkedString")
             .field("index_offset", &self.index_offset)
-            .field("chunks", &self.chunk_count())
             .field("byte_len", &self.byte_len)
             .field("filename_offset", &self.filename_offset)
             .finish()
-    }
-}
-
-#[inline]
-const fn chunks_needed(byte_len: usize) -> usize {
-    if byte_len == 0 {
-        0
-    } else {
-        byte_len.div_ceil(SIMD_CHUNK_BYTES)
     }
 }
 
@@ -356,10 +324,6 @@ pub(crate) enum ChunkedPathStore {
 }
 
 impl ChunkedPathStore {
-    pub fn empty() -> Self {
-        Self::from_parts(Vec::new(), Vec::new())
-    }
-
     pub fn from_parts(arena: Vec<SimdChunk>, indices: Vec<u32>) -> Self {
         Self::Owned { arena, indices }
     }
@@ -397,24 +361,31 @@ impl ChunkedPathStore {
     }
 }
 
-// Most paths fit into 64 bytes = 4 chunks; dedup keeps the arena well below that.
-const EST_CHUNKS_PER_PATH: usize = 4;
+const NAME_CACHE_SLOTS: usize = 16_384;
+// Stable eviction order keeps repeated snapshot writes deterministic.
+const NAME_HASH: ahash::RandomState = ahash::RandomState::with_seeds(0, 0, 0, 0);
 
-/// At runtime the builder should be split out from the store after `finish()`.
 #[derive(Clone, Debug)]
 pub(crate) struct ChunkedPathStoreBuilder {
     arena: Vec<SimdChunk>,
     indices: Vec<u32>,
+    names: Vec<(u32, u16)>,
     chunk_dedup: AHashMap<[u8; SIMD_CHUNK_BYTES], u32>,
 }
 
 impl ChunkedPathStoreBuilder {
     pub fn new(estimated_files: usize) -> Self {
-        let est_indices = estimated_files * EST_CHUNKS_PER_PATH;
+        Self::with_capacity(estimated_files, estimated_files / 4)
+    }
+
+    pub(crate) fn with_capacity(files: usize, dirs: usize) -> Self {
+        // Most directories contribute one new chunk. Six words cover a parent and a 20-byte name.
+        let chunks = dirs + dirs / 4;
         Self {
-            arena: Vec::with_capacity(est_indices / 2),
-            indices: Vec::with_capacity(est_indices),
-            chunk_dedup: AHashMap::with_capacity(est_indices / 2),
+            arena: Vec::with_capacity(chunks),
+            indices: Vec::with_capacity((files + dirs) * 6),
+            names: vec![(0, 0); files.min(NAME_CACHE_SLOTS).next_power_of_two()],
+            chunk_dedup: AHashMap::with_capacity(chunks),
         }
     }
 
@@ -443,40 +414,67 @@ impl ChunkedPathStoreBuilder {
         self.arena.len() * SIMD_CHUNK_BYTES + self.indices.len() * std::mem::size_of::<u32>()
     }
 
-    /// Like [`add_file_immediate`] but for directory paths where the entire
-    /// string is the "directory" portion (filename_offset == byte_len).
-    pub fn add_dir_immediate(&mut self, dir_rel_path: &str) -> ChunkedString {
-        self.add_file_immediate(dir_rel_path, dir_rel_path.len() as u16)
+    pub fn add_dir_immediate(&mut self, path: &str) -> ChunkedString {
+        let len = u16::try_from(path.len()).expect("directory too long");
+        let start = self.next_word();
+        self.add_chunks(path.as_bytes());
+        ChunkedString::new(start, len, len)
     }
 
-    pub fn add_file_immediate(&mut self, rel_path: &str, filename_offset: u16) -> ChunkedString {
-        let path_bytes = rel_path.as_bytes();
-        let index_offset = self.indices.len() as u32;
-        self.add_chunks(path_bytes);
-
-        ChunkedString::new(index_offset, path_bytes.len() as u16, filename_offset)
+    pub fn add_file_immediate(&mut self, path: &str, filename_offset: u16) -> ChunkedString {
+        let parent = self.add_dir_immediate(&path[..filename_offset as usize]);
+        self.add_file_with_parent(path, &parent)
     }
 
-    // `parent` must be a byte prefix of `relative_path` already stored in this builder.
     pub(crate) fn add_file_with_parent(
         &mut self,
-        relative_path: &str,
+        path: &str,
         parent: &ChunkedString,
     ) -> ChunkedString {
-        let index_offset = self.indices.len() as u32;
-        let parent_chunks = usize::from(parent.byte_len) / SIMD_CHUNK_BYTES;
-        let parent_start = parent.index_offset as usize;
-        debug_assert!(usize::from(parent.byte_len) <= relative_path.len());
-        debug_assert!(parent.equals(
-            self.as_arena_ptr(),
-            &relative_path[..usize::from(parent.byte_len)]
-        ));
-        // Only complete parent chunks match; the boundary chunk also contains filename bytes.
-        self.indices
-            .extend_from_within(parent_start..parent_start + parent_chunks);
-        self.add_chunks(&relative_path.as_bytes()[parent_chunks * SIMD_CHUNK_BYTES..]);
+        let (dir, name) = path.split_at(parent.byte_len as usize);
+        debug_assert!(parent.equals(self.as_arena_ptr(), dir));
+        if name.is_empty() {
+            return parent.clone();
+        }
+        let len = u16::try_from(path.len()).expect("file path too long");
+        let start = self.add_file_name(parent.index_offset, name);
+        ChunkedString::new(start, len, parent.byte_len)
+    }
 
-        ChunkedString::new(index_offset, relative_path.len() as u16, parent.byte_len)
+    pub(crate) fn add_file_name(&mut self, parent: u32, name: &str) -> u32 {
+        let start = self.next_word();
+        self.indices.push(parent);
+        self.add_name(name);
+        start
+    }
+
+    fn next_word(&self) -> u32 {
+        u32::try_from(self.indices.len()).expect("path arena exceeds u32 word offsets")
+    }
+
+    fn add_name(&mut self, name: &str) {
+        let start = self.next_word();
+        if name.len() > 4 {
+            let slot = NAME_HASH.hash_one(name.as_bytes()) as usize & (self.names.len() - 1);
+            let (prev, len) = self.names[slot];
+            let distance = start - prev;
+            if name.len() == len as usize
+                && distance <= u32::MAX >> 8
+                && &word_bytes(&self.indices[prev as usize..])[..name.len()] == name.as_bytes()
+            {
+                self.indices.push(((distance << 8) | 0xff).to_le());
+                return;
+            }
+            self.names[slot] = (start, name.len() as u16);
+        }
+        let (words, tail) = name.as_bytes().as_chunks::<4>();
+        self.indices
+            .extend(words.iter().copied().map(u32::from_ne_bytes));
+        if !tail.is_empty() {
+            let mut word = [0; 4];
+            word[..tail.len()].copy_from_slice(tail);
+            self.indices.push(u32::from_ne_bytes(word));
+        }
     }
 
     fn add_chunks(&mut self, path_bytes: &[u8]) {
@@ -487,7 +485,7 @@ impl ChunkedPathStoreBuilder {
             let arena_idx = match self.chunk_dedup.get(&chunk_bytes) {
                 Some(&idx) => idx,
                 None => {
-                    let idx = self.arena.len() as u32;
+                    let idx = u32::try_from(self.arena.len()).expect("too many directory chunks");
                     self.arena.push(SimdChunk(chunk_bytes));
                     self.chunk_dedup.insert(chunk_bytes, idx);
                     idx
@@ -497,6 +495,84 @@ impl ChunkedPathStoreBuilder {
             self.indices.push(arena_idx);
         }
     }
+}
+
+// dst must have space for the full directory chunks and for the unpadded path.
+#[inline]
+unsafe fn copy_parts(dst: *mut u8, arena: ArenaPtr, indices: &[u32], dir: usize, name: &str) {
+    unsafe {
+        for (i, &id) in indices.iter().enumerate() {
+            std::ptr::copy_nonoverlapping(
+                arena.chunk_ptr(id),
+                dst.add(i * SIMD_CHUNK_BYTES),
+                SIMD_CHUNK_BYTES,
+            );
+        }
+        // Copy both ends of common filename lengths without a variable-size memcpy.
+        // The two writes may overlap each other, but never the source.
+        let dst = dst.add(dir);
+        let src = name.as_ptr();
+        let n = name.len();
+        if (8..16).contains(&n) {
+            std::ptr::copy_nonoverlapping(src, dst, 8);
+            std::ptr::copy_nonoverlapping(src.add(n - 8), dst.add(n - 8), 8);
+        } else if (16..=32).contains(&n) {
+            std::ptr::copy_nonoverlapping(src, dst, 16);
+            std::ptr::copy_nonoverlapping(src.add(n - 16), dst.add(n - 16), 16);
+        } else {
+            std::ptr::copy_nonoverlapping(src, dst, n);
+        }
+    }
+}
+
+#[cold]
+fn copy_truncated<'a>(
+    buf: &'a mut [u8],
+    arena: ArenaPtr,
+    indices: &[u32],
+    dir: usize,
+    name: &str,
+) -> &'a str {
+    let len = buf.len().min(dir + name.len());
+    let (prefix, suffix) = buf[..len].split_at_mut(dir.min(len));
+    for (out, &idx) in prefix.chunks_mut(SIMD_CHUNK_BYTES).zip(indices) {
+        out.copy_from_slice(unsafe { std::slice::from_raw_parts(arena.chunk_ptr(idx), out.len()) });
+    }
+    suffix.copy_from_slice(&name.as_bytes()[..suffix.len()]);
+    let end = std::str::from_utf8(&buf[..len]).map_or_else(|err| err.valid_up_to(), str::len);
+    unsafe { std::str::from_utf8_unchecked(&buf[..end]) }
+}
+
+// UTF-8 cannot start with 0xff. The other three bytes point back to an inline name.
+#[inline]
+fn back_distance(word: u32) -> usize {
+    let word = u32::from_le(word);
+    if word as u8 == 0xff {
+        (word >> 8) as usize
+    } else {
+        0
+    }
+}
+
+fn word_bytes(words: &[u32]) -> &[u8] {
+    // u32 has no padding.
+    unsafe { std::slice::from_raw_parts(words.as_ptr().cast(), size_of_val(words)) }
+}
+
+fn matching_suffix(a: &[u8], b: &[u8]) -> usize {
+    a.iter()
+        .rev()
+        .zip(b.iter().rev())
+        .take_while(|(a, b)| a.eq_ignore_ascii_case(b))
+        .count()
+}
+
+fn read_chunks(dst: &mut [u8], chunks: &[SimdChunk], words: &[u32]) -> Option<()> {
+    let ids = words.get(..dst.len().div_ceil(SIMD_CHUNK_BYTES))?;
+    for (out, &id) in dst.chunks_mut(SIMD_CHUNK_BYTES).zip(ids) {
+        out.copy_from_slice(&chunks.get(id as usize)?.0[..out.len()]);
+    }
+    Some(())
 }
 
 #[cfg(test)]
@@ -550,9 +626,50 @@ mod tests {
 
     #[test]
     fn short_path_buffers_stop_at_a_character_boundary() {
-        let (store, paths, _) = build_test_store(&["a/é.rs"]);
-        let mut buf = [0; 3];
-        assert_eq!(paths[0].read_to_buf(store.as_arena_ptr(), &mut buf), "a/");
+        let text = "0123456789abcde日本語/é🦀.rs";
+        let (store, paths, _) = build_test_store(&[text]);
+        let mut buf = [0; 64];
+        for len in 0..=buf.len() {
+            let end = text.floor_char_boundary(len.min(text.len()));
+            assert_eq!(
+                paths[0].read_to_buf(store.as_arena_ptr(), &mut buf[..len]),
+                &text[..end]
+            );
+        }
+    }
+
+    #[test]
+    fn name_cache_collisions_and_growth_preserve_each_filename() {
+        let mut builder = ChunkedPathStoreBuilder::new(1);
+        let paths = ["a/first.rs", "b/other.rs", "c/first.rs", "d/first.rs"];
+        let records = paths.map(|p| builder.add_file_immediate(p, 2));
+        let store = builder.finish();
+        let arena = store.as_arena_ptr();
+        for (record, expected) in records.iter().zip(paths) {
+            assert!(record.equals(arena, expected));
+        }
+        assert_eq!(
+            records[2].filename_str(arena).as_ptr(),
+            records[3].filename_str(arena).as_ptr()
+        );
+    }
+
+    #[test]
+    fn checked_names_reject_invalid_references_and_mismatched_parents() {
+        let mut builder = ChunkedPathStoreBuilder::new(2);
+        let first = builder.add_dir_immediate("a/");
+        let second = builder.add_dir_immediate("b/");
+        builder.add_file_with_parent("a/éfile.rs", &first);
+        let path = builder.add_file_with_parent("b/éfile.rs", &second);
+        let mut words = builder.indices;
+        assert_eq!(path.checked_filename(&words, &second), Some("éfile.rs"));
+        assert_eq!(path.checked_filename(&words, &first), None);
+        let word = path.index_offset() as usize + 1;
+        for distance in [0, 1, 3, word as u32 + 1] {
+            words[word] = ((distance << 8) | 0xff).to_le();
+            assert!(path.checked_filename(&words, &second).is_none());
+        }
+        assert!(path.checked_filename(&words[..word], &second).is_none());
     }
 
     fn make_file_item(path: &str) -> crate::types::FileItem {
@@ -581,7 +698,7 @@ mod tests {
     }
 
     #[test]
-    fn file_paths_reuse_complete_parent_chunks() {
+    fn file_paths_share_the_entire_parent() {
         let mut expected = ChunkedPathStoreBuilder::new(0);
         let mut actual = ChunkedPathStoreBuilder::new(0);
         let mut paths = Vec::new();
@@ -598,25 +715,14 @@ mod tests {
                     let path = format!("{parent}{filename}");
                     let expected_string = expected.add_file_immediate(&path, parent.len() as u16);
                     let actual_string = actual.add_file_with_parent(&path, &directory);
-                    assert_eq!(
-                        (
-                            actual_string.index_offset,
-                            actual_string.byte_len,
-                            actual_string.filename_offset,
-                        ),
-                        (
-                            expected_string.index_offset,
-                            expected_string.byte_len,
-                            expected_string.filename_offset,
-                        ),
-                    );
+                    assert!(expected_string.equals(expected.as_arena_ptr(), &path));
                     paths.push((path, actual_string));
                 }
             }
         }
         let expected = expected.finish();
         let actual = actual.finish();
-        assert_eq!(actual.indices(), expected.indices());
+        assert!(actual.arena_bytes() < expected.arena_bytes());
         assert_eq!(
             actual
                 .chunks()
@@ -685,7 +791,7 @@ mod tests {
         let arena = store.as_arena_ptr();
 
         assert_eq!(strings.len(), 3);
-        assert!(store.unique_chunks() >= 2);
+        assert_eq!(store.unique_chunks(), 1);
 
         let mut buf = [0u8; 512];
         assert_eq!(
@@ -782,8 +888,7 @@ mod tests {
         assert_eq!(cs.filename_offset, 15);
         assert_eq!(cs.byte_len, 25);
 
-        let mut scratch = String::new();
-        let fname = cs.filename_str(arena, &mut scratch);
+        let fname = cs.filename_str(arena);
         assert_eq!(fname, "Button.tsx");
     }
 
@@ -795,8 +900,8 @@ mod tests {
         let cs = &strings[0];
 
         assert_eq!(cs.filename_offset, 17);
-        let mut scratch = String::new();
-        let fname = cs.filename_str(arena, &mut scratch);
+
+        let fname = cs.filename_str(arena);
         assert_eq!(fname, "file.txt");
     }
 
@@ -807,8 +912,8 @@ mod tests {
         let cs = &strings[0];
 
         assert_eq!(cs.filename_offset, 0);
-        let mut scratch = String::new();
-        let fname = cs.filename_str(arena, &mut scratch);
+
+        let fname = cs.filename_str(arena);
         assert_eq!(fname, "Cargo.toml");
     }
 
@@ -818,6 +923,11 @@ mod tests {
             let path = format!("{}é🦀", "x".repeat(len));
             let (store, strings, _) = build_test_store(&[&path, "src/lib.rs"]);
             let arena = store.as_arena_ptr();
+            let mut exact = vec![0; path.len()];
+            assert_eq!(strings[0].read_to_buf(arena, &mut exact), path);
+            let mut out = String::new();
+            strings[0].append_to_string(arena, &mut out);
+            assert_eq!(out, path);
             for other in [&path, "", "src/lib.rs", &format!("y{}é🦀", "x".repeat(len))] {
                 assert_eq!(strings[0].equals(arena, other), path == other);
             }
@@ -848,7 +958,7 @@ mod tests {
     }
 
     #[test]
-    fn filename_str_borrows_at_every_offset_within_a_chunk() {
+    fn filenames_are_borrowed_at_every_alignment() {
         for offset in 0..SIMD_CHUNK_BYTES {
             for name in [
                 "x",
@@ -862,11 +972,15 @@ mod tests {
                 let mut builder = ChunkedPathStoreBuilder::new(1);
                 let string = builder.add_file_immediate(&path, offset as u16);
                 let store = builder.finish();
-                let mut scratch = String::new();
-                let filename = string.filename_str(store.as_arena_ptr(), &mut scratch);
+
+                let filename = string.filename_str(store.as_arena_ptr());
 
                 assert_eq!(filename, name);
-                assert_eq!(scratch.is_empty(), offset + name.len() <= SIMD_CHUNK_BYTES);
+                assert!(
+                    word_bytes(store.indices())
+                        .as_ptr_range()
+                        .contains(&filename.as_ptr())
+                );
             }
         }
     }
@@ -880,7 +994,7 @@ mod tests {
 
         let mut buf = [0u8; 512];
         assert_eq!(cs.read_to_buf(arena, &mut buf), path);
-        assert_eq!(cs.chunk_count(), path.len().div_ceil(SIMD_CHUNK_BYTES));
+        assert_eq!(cs.filename_str(arena), "file.txt");
     }
 
     #[test]

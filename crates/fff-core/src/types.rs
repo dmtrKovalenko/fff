@@ -15,9 +15,7 @@ use crate::query_tracker::QueryMatchEntry;
 use crate::simd_path::ArenaPtr;
 use fff_query_parser::{FFFQuery, FuzzyQuery, Location};
 
-/// Different sources of the string storage used by FFF
-/// implements as a deduplicated 16-bytes alined heap
-/// can be stored in RAM or on disk
+/// Resolves file and directory paths in an in-memory or mapped index.
 pub trait FFFStringStorage {
     /// A picker returns a null arena if a clone no longer resolves in its layer.
     fn arena_for(&self, file: &FileItem) -> ArenaPtr;
@@ -376,11 +374,11 @@ impl FileItem {
         base_path.join(rel)
     }
 
-    pub(crate) fn prepare_for_restore(&mut self, arena: ArenaPtr, scratch: &mut String) {
+    pub(crate) fn prepare_for_restore(&mut self, arena: ArenaPtr) {
         // Content may differ between worktrees. Grep checks the current bytes on demand.
         self.set_size_needs_stat(true);
         if self.is_binary() {
-            let name = self.path.filename_str(arena, scratch);
+            let name = self.path.filename_str(arena);
             self.set_binary(crate::file_picker::restored_binary_hint(name));
         }
         self.git_status = None;
@@ -407,20 +405,15 @@ impl FileItem {
     }
 
     pub fn file_name(&self, arena: impl FFFStringStorage) -> String {
-        let mut s = String::with_capacity(32);
         let arena = arena.arena_for(self);
-        if !arena.as_ptr().is_null() {
-            self.path.write_filename_to(arena, &mut s);
+        if arena.as_ptr().is_null() {
+            return String::new();
         }
-        s
-    }
-
-    pub(crate) fn write_file_name_from_arena(&self, arena: ArenaPtr, out: &mut String) {
-        self.path.write_filename_to(arena, out);
+        self.path.filename_str(arena).to_owned()
     }
 
     pub fn relative_path(&self, arena: impl FFFStringStorage) -> String {
-        let mut s = String::with_capacity(64);
+        let mut s = String::new();
         let arena = arena.arena_for(self);
         if !arena.as_ptr().is_null() {
             self.path.write_to_string(arena, &mut s);
