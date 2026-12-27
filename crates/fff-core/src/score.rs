@@ -549,19 +549,9 @@ fn match_and_score_in_arena_inner<'a, const WITH_CURRENT_FILE: bool>(
         ..Default::default()
     };
 
-    let path_matches = match_fuzzy_parts(
-        fuzzy_parts,
-        &working_files,
-        &options,
-        context.max_threads,
-        arena,
-    );
-
     let main_needle = fuzzy_parts[0].as_bytes(); // safe
     let main_needle_len = main_needle.len() as u16;
 
-    let check_filename =
-        !query_contains_path_separator && path_matches.len() <= FILENAME_FALLBACK_LIMIT;
     let distance = context
         .current_file
         .filter(|_| WITH_CURRENT_FILE)
@@ -571,8 +561,8 @@ fn match_and_score_in_arena_inner<'a, const WITH_CURRENT_FILE: bool>(
         .as_ref()
         .map(|entry| entry.file_path.to_string_lossy());
 
-    let score_match =
-        |bufs: &mut ScoreBuffers, path_match: &neo_frizbee::Match| -> (&'a FileItem, Score) {
+    let score_file =
+        |bufs: &mut ScoreBuffers, path_match: &neo_frizbee::Match, check_filename: bool| {
             let ScoreBuffers {
                 dir_buf,
                 fname_buf,
@@ -741,16 +731,63 @@ fn match_and_score_in_arena_inner<'a, const WITH_CURRENT_FILE: bool>(
             (file, score)
         };
 
-    let total_matched = path_matches.len();
-    let items_needed = if context.pagination.limit == 0 {
-        usize::MAX
+    let items_needed = page_end(context);
+    let mut winners = Vec::new();
+    let mut scored = 0;
+    let path_matches = if fuzzy_parts.iter().all(|part| part.len() >= 2)
+        && working_files.len() >= SCORE_BATCH
+        && items_needed <= SCORING_CHUNK_SIZE / 8
+    {
+        let batches = scan_ranges(
+            fuzzy_parts,
+            working_files.len(),
+            &options,
+            context.max_threads,
+            |matchers, reversed, ranges| {
+                let mut hits = Vec::new();
+                let mut count = 0;
+                let mut best = Vec::new();
+                let mut bufs = ScoreBuffers::new();
+                let resolve = |id| file_path(working_files.index(id as usize), arena);
+                for range in ranges {
+                    match_batch(matchers, reversed, range, &resolve, &mut hits);
+                    // A full batch already rules out filename fallback for the whole layer.
+                    // Keep only its top scores, but count every match.
+                    if hits.len() >= SCORE_BATCH {
+                        count += hits.len();
+                        let scores = hits.drain(..).map(|m| score_file(&mut bufs, &m, false));
+                        best = best_in_chunk(
+                            best.into_iter().chain(scores),
+                            items_needed,
+                            compare_file_scores,
+                        );
+                    }
+                }
+                (count, best, hits)
+            },
+        );
+        let mut pending = Vec::new();
+        for (count, best, hits) in batches {
+            scored += count;
+            winners.extend(best);
+            pending.extend(hits);
+        }
+        pending
     } else {
-        context
-            .pagination
-            .offset
-            .saturating_add(context.pagination.limit)
+        match_fuzzy_parts(
+            fuzzy_parts,
+            &working_files,
+            &options,
+            context.max_threads,
+            arena,
+        )
     };
-    let results = if total_matched >= PARALLEL_SCORING_MIN_MATCHES
+    let unscored_count = path_matches.len();
+    let total_matched = scored + unscored_count;
+    let check_filename = !query_contains_path_separator && total_matched <= FILENAME_FALLBACK_LIMIT;
+    let score_match =
+        |bufs: &mut ScoreBuffers, m: &neo_frizbee::Match| score_file(bufs, m, check_filename);
+    let mut results: Vec<_> = if unscored_count >= PARALLEL_SCORING_MIN_MATCHES
         && items_needed < SCORING_CHUNK_SIZE / 2
     {
         // Every global top-k result must belong to its chunk's top-k.
@@ -772,7 +809,9 @@ fn match_and_score_in_arena_inner<'a, const WITH_CURRENT_FILE: bool>(
             SEARCH_THREAD_POOL.install(|| {
                 path_matches
                     .par_chunks(SCORING_CHUNK_SIZE)
-                    .with_min_len((total_matched / SCORING_CHUNK_SIZE / context.max_threads).max(1))
+                    .with_min_len(
+                        (unscored_count / SCORING_CHUNK_SIZE / context.max_threads).max(1),
+                    )
                     .map_init(ScoreBuffers::new, score_chunk)
                     .flatten_iter()
                     .collect()
@@ -784,11 +823,11 @@ fn match_and_score_in_arena_inner<'a, const WITH_CURRENT_FILE: bool>(
                 .flat_map(|chunk| score_chunk(&mut bufs, chunk))
                 .collect()
         }
-    } else if total_matched >= PARALLEL_SCORING_MIN_MATCHES && context.max_threads > 1 {
+    } else if unscored_count >= PARALLEL_SCORING_MIN_MATCHES && context.max_threads > 1 {
         SEARCH_THREAD_POOL.install(|| {
             path_matches
                 .par_iter()
-                .with_min_len((total_matched / context.max_threads).max(SCORING_CHUNK_SIZE))
+                .with_min_len((unscored_count / context.max_threads).max(SCORING_CHUNK_SIZE))
                 .map_init(ScoreBuffers::new, score_match)
                 .collect()
         })
@@ -799,12 +838,12 @@ fn match_and_score_in_arena_inner<'a, const WITH_CURRENT_FILE: bool>(
             .map(|item| score_match(&mut bufs, item))
             .collect()
     };
+    results.extend(winners);
     (results, total_matched)
 }
 
 const PARALLEL_SCORING_MIN_MATCHES: usize = 8192;
 const SCORING_CHUNK_SIZE: usize = 4096;
-
 const FILENAME_FALLBACK_LIMIT: usize = 15_000;
 const SCORE_BATCH: usize = (FILENAME_FALLBACK_LIMIT + 1).next_power_of_two();
 
