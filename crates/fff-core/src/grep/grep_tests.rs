@@ -961,6 +961,94 @@ fn regex_fallback_keeps_file_path_scope_issue_756() {
         vec!["scope/target.css"],
         "regex fallback must not leak outside the FilePath scope"
     );
+
+    let dir_query = QueryParser::new(AiGrepConfig).parse(r"scope/ ^/\* |^\s*/\* ----------");
+    let dir_result = picker.grep(&dir_query, &options);
+    let mut dir_paths: Vec<String> = dir_result
+        .files
+        .iter()
+        .map(|f| f.relative_path(&picker))
+        .collect();
+    dir_paths.sort();
+    assert_eq!(
+        dir_paths,
+        vec!["scope/target.css"],
+        "regex query must stay within the PathSegment scope"
+    );
+}
+
+#[test]
+fn regex_alternation_with_path_scope_does_not_leak_issue_1036() {
+    use fff_query_parser::{AiGrepConfig, GrepConfig, QueryParser};
+    let dir = tempfile::tempdir().unwrap();
+    let base = crate::path_utils::canonicalize(dir.path()).unwrap();
+    std::fs::create_dir(base.join("src")).unwrap();
+    std::fs::create_dir(base.join("other")).unwrap();
+    std::fs::write(base.join("src").join("a.txt"), "alpha\n").unwrap();
+    std::fs::write(base.join("other").join("b.txt"), "foo\nbar\n").unwrap();
+
+    let mut picker = FilePicker::new(FilePickerOptions {
+        base_path: base.to_str().unwrap().into(),
+        watch: false,
+        ..Default::default()
+    })
+    .unwrap();
+    picker.collect_files().unwrap();
+
+    let options = crate::GrepSearchOptions {
+        mode: super::GrepMode::Regex,
+        smart_case: true,
+        max_matches_per_file: 50,
+        page_limit: 50,
+        ..Default::default()
+    };
+
+    let empty_queries = [
+        "src/ nomatch|foo",
+        "src/ (nomatch|foo)",
+        "src/ foo",
+        "src/ nomatch|bar|foo",
+        "src/*.txt nomatch|foo",
+        "{src,lib} nomatch|foo",
+        "*.rs nomatch|foo",
+        "!*.txt nomatch|foo",
+        "!other/ nomatch|foo",
+        "!other nomatch|foo",
+        "nonexistent/ nomatch|foo",
+    ];
+
+    for raw in empty_queries {
+        for query in [
+            QueryParser::new(AiGrepConfig).parse(raw),
+            QueryParser::new(GrepConfig).parse(raw),
+        ] {
+            let result = picker.grep(&query, &options);
+            assert!(
+                result.matches.is_empty(),
+                "expected no matches for `{raw}`, got {:?}",
+                result
+                    .files
+                    .iter()
+                    .map(|f| f.relative_path(&picker))
+                    .collect::<Vec<_>>()
+            );
+            assert!(!result.literal_fallback, "unexpected fallback for `{raw}`");
+        }
+    }
+
+    let file_scoped = QueryParser::new(AiGrepConfig).parse("src/a.txt nomatch|foo");
+    let file_result = picker.grep(&file_scoped, &options);
+    assert!(file_result.matches.is_empty());
+    assert!(!file_result.literal_fallback);
+
+    let in_scope = QueryParser::new(AiGrepConfig).parse("src/ alpha|foo");
+    let result = picker.grep(&in_scope, &options);
+    let paths: Vec<String> = result
+        .files
+        .iter()
+        .map(|f| f.relative_path(&picker))
+        .collect();
+    assert_eq!(paths, vec!["src/a.txt"]);
 }
 
 #[test]

@@ -265,15 +265,18 @@ pub(crate) fn grep_search<'a>(
         return result;
     }
 
-    // Keep any explicit FilePath scope (AI mode `path/to/file.ext` prefix) so the
-    // fallback can't leak matches outside the file the user pinned. Only the
-    // swallowed operator/glob tokens are dropped. See issue #756.
+    // Keep explicit path scopes and force literal matching for regex fallback so
+    // an ungrouped `|` cannot escape the pinned scope. See #756 and #1036.
     let scoped_constraints: fff_query_parser::ConstraintVec<'_> = query
         .constraints
         .iter()
-        .filter(|c| matches!(c, fff_query_parser::Constraint::FilePath(_)))
+        .filter(|c| is_fallback_scope_constraint(c))
         .cloned()
         .collect();
+
+    if options.mode == GrepMode::Regex && scoped_constraints.len() == query.constraints.len() {
+        return result;
+    }
 
     let literal_query = FFFQuery {
         raw_query: query.raw_query,
@@ -282,11 +285,20 @@ pub(crate) fn grep_search<'a>(
         location: None,
     };
 
+    let fallback_options = if options.mode == GrepMode::Regex {
+        GrepSearchOptions {
+            mode: GrepMode::PlainText,
+            ..options.clone()
+        }
+    } else {
+        options.clone()
+    };
+
     let mut fallback = grep_search_parsed(
         files,
         total_files,
         &literal_query,
-        options,
+        &fallback_options,
         budget,
         bigram_index,
         bigram_overlay,
@@ -747,6 +759,18 @@ where
         next_file_offset,
         regex_fallback_error: None,
         literal_fallback: false,
+    }
+}
+
+fn is_fallback_scope_constraint(constraint: &fff_query_parser::Constraint<'_>) -> bool {
+    use fff_query_parser::Constraint;
+    match constraint {
+        Constraint::FilePath(_) | Constraint::PathSegment(_) => true,
+        Constraint::Not(inner) => matches!(
+            inner.as_ref(),
+            Constraint::FilePath(_) | Constraint::PathSegment(_)
+        ),
+        _ => false,
     }
 }
 
