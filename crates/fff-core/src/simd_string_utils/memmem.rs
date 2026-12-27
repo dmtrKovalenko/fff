@@ -56,23 +56,6 @@ fn select_rare_pair(needle_lower: &[u8]) -> (usize, usize) {
     (i1, i2)
 }
 
-/// Extract a 16-bit bitmask from a NEON comparison result (each byte 0x00 or 0xFF)
-/// Bit *i* of the result corresponds to byte *i* of the input vector
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "neon")]
-#[inline]
-unsafe fn neon_movemask(v: core::arch::aarch64::uint8x16_t) -> u16 {
-    use core::arch::aarch64::*;
-
-    // AND each byte with its bit-position mask, then horizontally sum each half.
-    static BITS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
-    let bit_mask = unsafe { vld1q_u8(BITS.as_ptr()) };
-    let masked = vandq_u8(v, bit_mask);
-    let lo = vaddv_u8(vget_low_u8(masked));
-    let hi = vaddv_u8(vget_high_u8(masked));
-    (lo as u16) | ((hi as u16) << 8)
-}
-
 /// AVX2 packed-pair kernel: scan 32 haystack positions per iteration,
 /// checking two rare bytes (case-insensitive) simultaneously
 #[cfg(target_arch = "x86_64")]
@@ -224,11 +207,16 @@ unsafe fn find_packed_pair_neon(
         let eq1 = vorrq_u8(vceqq_u8(chunk1, v1_lo), vceqq_u8(chunk1, v1_hi));
         let eq2 = vorrq_u8(vceqq_u8(chunk2, v2_lo), vceqq_u8(chunk2, v2_hi));
 
-        let mut mask = unsafe { neon_movemask(vandq_u8(eq1, eq2)) };
+        // Pack each 0x00 or 0xff lane into four bits, then keep one bit per candidate.
+        let pairs = vandq_u8(eq1, eq2);
+        #[cfg(target_endian = "big")]
+        let pairs = vrev16q_u8(pairs);
+        let packed = vshrn_n_u16::<4>(vreinterpretq_u16_u8(pairs));
+        let mut mask =
+            vget_lane_u64::<0>(vreinterpret_u64_u8(packed)).to_le() & 0x1111_1111_1111_1111;
 
         while mask != 0 {
-            let bit = mask.trailing_zeros() as usize;
-            let candidate = offset + bit;
+            let candidate = offset + mask.trailing_zeros() as usize / 4;
             if candidate > last_start {
                 return None;
             }
@@ -408,6 +396,15 @@ mod tests {
         big[100..103].copy_from_slice(b"FoO");
         big[200..203].copy_from_slice(b"foo");
         assert_eq!(find(&big, b"foo"), Some(100));
+    }
+
+    #[test]
+    fn packed_pairs_find_the_first_valid_match_in_each_lane() {
+        for start in 0..=64 {
+            let mut haystack = [b'z'; 70];
+            haystack[start..start + 6].copy_from_slice(b"AzZaZZ");
+            assert_eq!(find(&haystack, b"azz"), Some(start));
+        }
     }
 
     #[test]
