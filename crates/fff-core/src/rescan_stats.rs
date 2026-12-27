@@ -1,8 +1,8 @@
-#[cfg(rescan_stats)]
+#[cfg(any(debug_assertions, feature = "rescan-stats"))]
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Whether rescan accounting is compiled in.
-pub const RESCAN_STATS_ENABLED: bool = cfg!(rescan_stats);
+pub const RESCAN_STATS_ENABLED: bool = cfg!(any(debug_assertions, feature = "rescan-stats"));
 
 /// Cause recorded for a filesystem rescan request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -126,14 +126,14 @@ impl std::fmt::Display for RescanStats {
     }
 }
 
-#[cfg(rescan_stats)]
+#[cfg(any(debug_assertions, feature = "rescan-stats"))]
 #[derive(Default)]
 pub(crate) struct RescanCounters {
     counters: [AtomicUsize; RescanReason::ALL.len()],
     throttled: [AtomicUsize; RescanReason::ALL.len()],
 }
 
-#[cfg(rescan_stats)]
+#[cfg(any(debug_assertions, feature = "rescan-stats"))]
 impl RescanCounters {
     pub(crate) fn record(&self, reason: RescanReason) {
         self.counters[reason.slot()].fetch_add(1, Ordering::Relaxed);
@@ -165,11 +165,11 @@ impl RescanCounters {
 }
 
 // Release builds retain the API without counter storage.
-#[cfg(not(rescan_stats))]
+#[cfg(not(any(debug_assertions, feature = "rescan-stats")))]
 #[derive(Default)]
 pub(crate) struct RescanCounters;
 
-#[cfg(not(rescan_stats))]
+#[cfg(not(any(debug_assertions, feature = "rescan-stats")))]
 impl RescanCounters {
     pub(crate) fn record(&self, _reason: RescanReason) {}
 
@@ -182,7 +182,7 @@ impl RescanCounters {
     pub(crate) fn reset(&self) {}
 }
 
-#[cfg(all(test, rescan_stats))]
+#[cfg(all(test, any(debug_assertions, feature = "rescan-stats")))]
 mod tests {
     use super::*;
 

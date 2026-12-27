@@ -5,5 +5,5 @@ mod watch;
 pub use watch::*;
 
 // The harness reads rescan counters, which release builds compile out.
-#[cfg(all(test, rescan_stats))]
+#[cfg(all(test, any(debug_assertions, feature = "rescan-stats")))]
 mod rescan_tests;
