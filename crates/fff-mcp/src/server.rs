@@ -243,6 +243,8 @@ pub struct FffServer {
     update_notice_sent: Arc<AtomicBool>,
     last_activity: Arc<AtomicU64>,
     scan_ready: Arc<AtomicBool>,
+    // Publishing the content index changes the candidate list behind grep cursors.
+    grep_ready: Arc<AtomicBool>,
 }
 
 fn now_secs() -> u64 {
@@ -260,6 +262,7 @@ impl FffServer {
             update_notice_sent: Arc::new(AtomicBool::new(false)),
             last_activity: Arc::new(AtomicU64::new(now_secs())),
             scan_ready: Arc::new(AtomicBool::new(false)),
+            grep_ready: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -271,8 +274,13 @@ impl FffServer {
         self.last_activity.store(now_secs(), Ordering::Relaxed);
     }
 
-    fn wait_for_scan(&self, timeout: std::time::Duration) -> Result<(), ErrorData> {
-        if self.scan_ready.load(Ordering::Relaxed) {
+    fn wait_for_scan(&self, timeout: std::time::Duration, for_grep: bool) -> Result<(), ErrorData> {
+        let ready = if for_grep {
+            &self.grep_ready
+        } else {
+            &self.scan_ready
+        };
+        if ready.load(Ordering::Relaxed) {
             return Ok(());
         }
 
@@ -285,11 +293,11 @@ impl FffServer {
                 .ok()
                 .as_ref()
                 .and_then(|g| g.as_ref())
-                .map(|p| p.is_scan_active())
+                .map(|p| p.is_scan_active() || (for_grep && p.is_post_scan_active()))
                 .unwrap_or(true);
 
             if !is_scanning {
-                self.scan_ready.store(true, Ordering::Relaxed);
+                ready.store(true, Ordering::Relaxed);
                 return Ok(());
             }
             if std::time::Instant::now() >= deadline {
@@ -785,7 +793,7 @@ impl FffServer {
         Parameters(params): Parameters<FindFilesParams>,
     ) -> Result<CallToolResult, ErrorData> {
         self.bump_activity();
-        self.wait_for_scan(SCAN_READY_TIMEOUT)?;
+        self.wait_for_scan(SCAN_READY_TIMEOUT, false)?;
 
         let max_results = normalize_max_results(params.max_results, 20);
         let query = &params.query;
@@ -935,7 +943,7 @@ impl FffServer {
         Parameters(mut params): Parameters<GrepParams>,
     ) -> Result<CallToolResult, ErrorData> {
         self.bump_activity();
-        self.wait_for_scan(SCAN_READY_TIMEOUT)?;
+        self.wait_for_scan(SCAN_READY_TIMEOUT, true)?;
 
         let mode = match params.mode {
             Some(PatternMode::Regex) => GrepMode::Regex,
@@ -976,7 +984,7 @@ impl FffServer {
         Parameters(params): Parameters<MultiGrepParams>,
     ) -> Result<CallToolResult, ErrorData> {
         self.bump_activity();
-        self.wait_for_scan(SCAN_READY_TIMEOUT)?;
+        self.wait_for_scan(SCAN_READY_TIMEOUT, true)?;
 
         let mut result = self.multi_grep_inner(params)?;
         self.maybe_append_update_notice(&mut result);
@@ -3563,7 +3571,41 @@ mod tests {
         assert!(!text.contains("No indexed file matches"), "{text}");
     }
 
+    #[test]
+    fn initial_grep_waits_for_content_index_after_file_search() {
+        let content = "let x = 1;\n".repeat(4096);
+        let names: Vec<_> = (0..128).map(|i| format!("{i}.ts")).collect();
+        let files: Vec<_> = names
+            .iter()
+            .map(|name| (name.as_str(), content.as_str()))
+            .collect();
+        let (_dir, server) = indexing_server(&files);
+        server.wait_for_scan(SCAN_READY_TIMEOUT, false).unwrap();
+        let params = serde_json::from_value(serde_json::json!({"query": "NEEDLE_TOKEN"})).unwrap();
+        let text = response_text(server.grep(Parameters(params)).unwrap());
+        assert_eq!(text, "0 matches.");
+        let guard = server.picker.read().unwrap();
+        assert!(
+            guard
+                .as_ref()
+                .unwrap()
+                .get_scan_progress()
+                .is_warmup_complete
+        );
+    }
+
     fn indexed_server(files: &[(&str, &str)]) -> (tempfile::TempDir, FffServer) {
+        let (dir, server) = indexing_server(files);
+        assert!(
+            server
+                .picker
+                .wait_for_indexing_complete(std::time::Duration::from_secs(10)),
+            "content indexing did not finish"
+        );
+        (dir, server)
+    }
+
+    fn indexing_server(files: &[(&str, &str)]) -> (tempfile::TempDir, FffServer) {
         let dir = tempfile::tempdir().unwrap();
         for (name, content) in files {
             let path = dir.path().join(name);
@@ -3583,10 +3625,6 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(
-            shared.wait_for_indexing_complete(std::time::Duration::from_secs(10)),
-            "content indexing did not finish"
-        );
         (dir, FffServer::new(shared))
     }
 
