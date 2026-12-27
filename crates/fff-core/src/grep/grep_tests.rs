@@ -1052,6 +1052,114 @@ fn regex_alternation_with_path_scope_does_not_leak_issue_1036() {
 }
 
 #[test]
+fn regex_fallback_preserves_regex_compilation_error() {
+    use fff_query_parser::{GrepConfig, QueryParser};
+    let dir = tempfile::tempdir().unwrap();
+    let base = crate::path_utils::canonicalize(dir.path()).unwrap();
+    std::fs::write(base.join("outside.txt"), "literal *.rs [ text\n").unwrap();
+
+    let mut picker = FilePicker::new(FilePickerOptions {
+        base_path: base.to_str().unwrap().into(),
+        watch: false,
+        ..Default::default()
+    })
+    .unwrap();
+    picker.collect_files().unwrap();
+
+    let options = crate::GrepSearchOptions {
+        mode: super::GrepMode::Regex,
+        smart_case: true,
+        max_matches_per_file: 50,
+        page_limit: 50,
+        ..Default::default()
+    };
+
+    let query = QueryParser::new(GrepConfig).parse("*.rs [");
+    let result = picker.grep(&query, &options);
+    assert!(result.literal_fallback);
+    assert_eq!(result.matches.len(), 1);
+    assert!(
+        result.regex_fallback_error.is_some(),
+        "successful plaintext retry must keep the initial regex compilation error"
+    );
+}
+
+#[test]
+fn regex_filepath_scope_enforced_with_bigram_index_and_fallback() {
+    use fff_query_parser::{AiGrepConfig, QueryParser};
+    let dir = tempfile::tempdir().unwrap();
+    let base = crate::path_utils::canonicalize(dir.path()).unwrap();
+    std::fs::create_dir(base.join("src")).unwrap();
+    std::fs::create_dir(base.join("other")).unwrap();
+    std::fs::write(base.join("src").join("a.txt"), "alpha\n").unwrap();
+    std::fs::write(base.join("other").join("b.txt"), "foo\nbar\n").unwrap();
+    std::fs::write(
+        base.join("other").join("c.txt"),
+        "missing.css *.rs ^nomatch$\n",
+    )
+    .unwrap();
+    std::fs::write(base.join("other").join("d.txt"), "filler one\n").unwrap();
+    std::fs::write(base.join("other").join("e.txt"), "filler two\n").unwrap();
+
+    let mut picker = FilePicker::new(FilePickerOptions {
+        base_path: base.to_str().unwrap().into(),
+        watch: false,
+        ..Default::default()
+    })
+    .unwrap();
+    picker.collect_files().unwrap();
+
+    let builder = BigramIndexBuilder::new(picker.get_files().len());
+    let skip = BigramIndexBuilder::new(picker.get_files().len());
+    for (index, file) in picker.get_files().iter().enumerate() {
+        let content = std::fs::read(base.join(file.relative_path(&picker))).unwrap();
+        builder.add_file_content(&skip, index, &content);
+    }
+    picker.set_bigram_index(builder.compress(None));
+
+    let regex_options = crate::GrepSearchOptions {
+        mode: super::GrepMode::Regex,
+        smart_case: true,
+        max_matches_per_file: 50,
+        page_limit: 50,
+        ..Default::default()
+    };
+
+    // Existing FilePath excluded by bigram candidates must not strip FilePath and leak `other/b.txt`.
+    let existing_scoped = QueryParser::new(AiGrepConfig).parse("src/a.txt nomatch|foo");
+    let res = picker.grep(&existing_scoped, &regex_options);
+    assert!(
+        res.matches.is_empty(),
+        "bigram exclusion must not strip FilePath"
+    );
+
+    // Nonexistent FilePath on initial regex pass must not broaden to `other/b.txt`.
+    let missing_initial = QueryParser::new(AiGrepConfig).parse("nonexistent/a.txt nomatch|foo");
+    let res = picker.grep(&missing_initial, &regex_options);
+    assert!(
+        res.matches.is_empty(),
+        "missing FilePath must not broaden regex pass"
+    );
+
+    // Nonexistent FilePath kept in regex plaintext fallback must not be stripped and leak `other/c.txt`.
+    let missing_fallback = QueryParser::new(AiGrepConfig).parse("missing.css *.rs ^nomatch$");
+    let res = picker.grep(&missing_fallback, &regex_options);
+    assert!(
+        res.matches.is_empty(),
+        "missing FilePath must not be stripped in regex fallback"
+    );
+
+    // Ordinary PlainText mode retains its FilePath retry behavior.
+    let plain_options = crate::GrepSearchOptions {
+        mode: super::GrepMode::PlainText,
+        ..regex_options
+    };
+    let plain_query = QueryParser::new(AiGrepConfig).parse("missing.css foo");
+    let plain_res = picker.grep(&plain_query, &plain_options);
+    assert_eq!(plain_res.matches.len(), 1);
+}
+
+#[test]
 fn multi_grep_keeps_files_for_a_pattern_without_bigrams() {
     let dir = tempfile::tempdir().unwrap();
     let base = crate::path_utils::canonicalize(dir.path()).unwrap();

@@ -250,5 +250,9 @@ mod tests {
         let glob_alt = parser.parse("*foo|bar* baz");
         assert!(glob_alt.constraints.is_empty());
         assert_eq!(glob_alt.grep_text(), "*foo|bar* baz");
+
+        // Literal leading `^` path globs remain valid in constraint-only filters and plain grep.
+        let caret_filter = parser.parse_constraints("^dir/*.rs");
+        assert_eq!(caret_filter.as_slice(), &[Constraint::Glob("^dir/*.rs")]);
     }
 }

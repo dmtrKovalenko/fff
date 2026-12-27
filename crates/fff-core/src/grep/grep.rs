@@ -1,4 +1,4 @@
-use super::prefilter::prefilter_with_filepath_retry;
+use super::prefilter::{prefilter_files, prefilter_with_filepath_retry};
 use super::regex::{RegexMatcher, RegexSink, build_regex};
 use super::sink::{SinkState, debug_assert_newline_terminator, strip_line_terminators};
 use super::types::{GrepMatch, GrepMode, GrepResult, GrepSearchOptions};
@@ -206,11 +206,13 @@ pub(crate) fn grep_search<'a>(
     follow_symlinks: bool,
     arenas: crate::index::layers::LayerArenas,
 ) -> GrepResult<'a> {
+    let retry_filepath = options.mode != GrepMode::Regex;
     let result = grep_search_parsed(
         files,
         total_files,
         query,
         options,
+        retry_filepath,
         budget,
         bigram_index,
         bigram_overlay,
@@ -247,6 +249,7 @@ pub(crate) fn grep_search<'a>(
             total_files,
             query,
             &probe,
+            retry_filepath,
             budget,
             bigram_index,
             bigram_overlay,
@@ -299,6 +302,7 @@ pub(crate) fn grep_search<'a>(
         total_files,
         &literal_query,
         &fallback_options,
+        retry_filepath,
         budget,
         bigram_index,
         bigram_overlay,
@@ -312,6 +316,9 @@ pub(crate) fn grep_search<'a>(
         result
     } else {
         fallback.literal_fallback = true;
+        if fallback.regex_fallback_error.is_none() {
+            fallback.regex_fallback_error = result.regex_fallback_error;
+        }
         fallback
     }
 }
@@ -322,6 +329,7 @@ fn grep_search_parsed<'a>(
     total_files: usize,
     query: &FFFQuery<'_>,
     options: &GrepSearchOptions,
+    retry_filepath: bool,
     budget: &ContentCacheBudget,
     bigram_index: Option<&BigramFilter>,
     bigram_overlay: Option<&BigramOverlay>,
@@ -414,14 +422,25 @@ fn grep_search_parsed<'a>(
         regex_candidates(bigram_index, bigram_overlay, &effective_pattern)
     };
 
-    let (mut files_to_search, filtered_file_count) = prefilter_with_filepath_retry(
-        files,
-        constraints_from_query,
-        bigram_candidates.as_deref(),
-        base_count,
-        options,
-        arenas,
-    );
+    let (mut files_to_search, filtered_file_count) = if retry_filepath {
+        prefilter_with_filepath_retry(
+            files,
+            constraints_from_query,
+            bigram_candidates.as_deref(),
+            base_count,
+            options,
+            arenas,
+        )
+    } else {
+        prefilter_files(
+            files,
+            constraints_from_query,
+            bigram_candidates.as_deref(),
+            base_count,
+            options,
+            arenas,
+        )
+    };
 
     if files_to_search.is_empty() {
         return GrepResult {

@@ -129,11 +129,8 @@ impl ParserConfig for GrepConfig {
 
         let bytes = token.as_bytes();
 
-        // Regex syntax (alternation, start anchor, escaped slash-star) is never a path glob.
-        if bytes.contains(&b'|')
-            || bytes.starts_with(b"^")
-            || bytes.windows(3).any(|w| w == b"/\\*")
-        {
+        // Regex syntax (alternation, escaped slash-star) is never a path glob.
+        if bytes.contains(&b'|') || bytes.windows(3).any(|w| w == b"/\\*") {
             return false;
         }
 
