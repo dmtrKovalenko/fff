@@ -1494,7 +1494,7 @@ mod tests {
         let git_dir = workspace.metadata.clone();
         let repo = Some(workspace);
 
-        let affecting = ["index", "index.lock", "HEAD", "logs/HEAD", "MERGE_HEAD"];
+        let affecting = ["index", "HEAD", "logs/HEAD", "MERGE_HEAD"];
         for p in affecting {
             assert!(
                 is_dotgit_change_affecting_status(&git_dir.join(p), &repo),
@@ -1504,6 +1504,7 @@ mod tests {
 
         // Ref-only updates (fetch/push/tags) and commit scratch files must not.
         let non_affecting = [
+            "index.lock",
             "refs/heads/main",
             "refs/heads/main.lock",
             "logs/refs/remotes/origin/main",
