@@ -54,6 +54,7 @@ default = ["ripgrep", "libgit2"]
 libgit2 = ["dep:git2"]
 # Enable C FFI exports
 ffi = []
+cli = []
 # Count full rescans and their causes. Always on in debug builds; enable this
 # to keep the accounting in a release build (used by the rescan_probe binary).
 rescan-stats = []
@@ -112,6 +113,8 @@ dunce = { workspace = true }
 # signal-hook only compiles on unix; we wrap the SIGSEGV handler behind cfg(unix)
 [target.'cfg(unix)'.dependencies]
 signal-hook-registry = { workspace = true }
+rustix = { version = "1", features = ["event", "fs", "net", "process"] }
+socket2 = "0.6"
 
 [dev-dependencies]
 git2 = { workspace = true }

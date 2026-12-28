@@ -46,7 +46,14 @@ sync-js-api-check:
 	exit $$status
 
 build: build-nvim
-	cargo build --release --workspace --exclude fff-nvim --no-default-features --features zlob
+	PCRE2_SYS_STATIC=1 cargo build --release --workspace --exclude fff-nvim --no-default-features --features zlob,fff-rg/pcre2
+
+.PHONY: build-cli test-cli
+build-cli:
+	PCRE2_SYS_STATIC=1 cargo build --locked --release -p fff-rg
+
+test-cli:
+	cargo test --locked -p fff-rg
 
 build-nvim:
 	cargo build --release -p fff-nvim --no-default-features --features $(NVIM_FEATURES)
@@ -88,7 +95,7 @@ test-setup:
 	fi
 
 test-rust:
-	cargo test --workspace --no-default-features --features zlob --exclude fff-nvim --exclude fff-python
+	cargo test --workspace --no-default-features --features zlob,fff-rg/pcre2 --exclude fff-nvim --exclude fff-python
 
 bench-search:
 	cargo bench -p fff-search --no-default-features --features zlob,libgit2 --bench fuzzy_search_bench -- $(BENCH_ARGS)

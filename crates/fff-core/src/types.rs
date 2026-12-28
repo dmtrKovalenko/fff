@@ -509,18 +509,41 @@ impl FileItem {
     }
 
     // On an incomplete read, return the current size for the unfiltered search path.
-    pub(crate) fn read_for_index(
+    pub(crate) fn read_for_index<'a>(
         &self,
         base_path: &Path,
         arena: ArenaPtr,
         base_dir: Option<&std::fs::File>,
-        buf: &mut [u8],
-    ) -> Result<(), u64> {
+        follow_symlinks: bool,
+        share: bool,
+        buf: &'a mut Vec<u8>,
+    ) -> Result<(&'a [u8], Option<std::fs::Metadata>), u64> {
+        let limit = crate::constants::MAX_INDEXABLE_FILE_SIZE;
+        if self.size_needs_stat() {
+            let metadata = self
+                .read_current_file(
+                    arena,
+                    base_path,
+                    base_dir,
+                    follow_symlinks,
+                    limit as u64,
+                    buf,
+                )
+                .ok_or(self.size)?;
+            return Ok((buf, share.then_some(metadata)));
+        }
+        let want = (self.size as usize).min(limit);
+        if buf.len() < want {
+            buf.resize(want, 0);
+        }
+        let bytes = &mut buf[..want];
         let mut file = self
             .open_for_search(arena, base_path, base_dir)
             .ok_or(self.size)?;
-        if file.read_exact(buf).is_ok() && matches!(file.read(&mut [0]), Ok(0)) {
-            return Ok(());
+        // Capture the open file's version before reading, so concurrent edits invalidate it.
+        let metadata = if share { file.metadata().ok() } else { None };
+        if file.read_exact(bytes).is_ok() && matches!(file.read(&mut [0]), Ok(0)) {
+            return Ok((bytes, metadata));
         }
         Err(file.metadata().map_or(self.size, |m| m.len()))
     }
@@ -827,7 +850,7 @@ impl FileItem {
         Some(buf)
     }
 
-    pub(crate) fn read_current_file(
+    fn read_current_file(
         &self,
         arena: ArenaPtr,
         base_path: &Path,
@@ -835,7 +858,7 @@ impl FileItem {
         follow_symlinks: bool,
         limit: u64,
         buf: &mut Vec<u8>,
-    ) -> Option<()> {
+    ) -> Option<std::fs::Metadata> {
         let file = if follow_symlinks {
             self.open_for_search(arena, base_path, base_dir)?
         } else {
@@ -847,7 +870,7 @@ impl FileItem {
         }
         buf.clear();
         file.take(limit.saturating_add(1)).read_to_end(buf).ok()?;
-        (buf.len() as u64 <= limit).then_some(())
+        (buf.len() as u64 <= limit).then_some(metadata)
     }
 
     fn open_for_search(

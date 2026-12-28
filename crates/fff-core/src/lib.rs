@@ -128,6 +128,9 @@ mod definition;
 pub mod grep;
 pub use grep::*;
 
+#[cfg(unix)]
+pub mod rg;
+
 /// Tracing/logging initialization
 pub mod log;
 

@@ -1,0 +1,168 @@
+diff --git a/crates/core/flags/doc/version.rs b/crates/core/flags/doc/version.rs
+--- crates/core/flags/doc/version.rs
++++ crates/core/flags/doc/version.rs
+@@ -12,5 +12,5 @@
+ /// This includes the git revision hash.
+ pub(crate) fn generate_digits() -> String {
+-    let semver = option_env!("CARGO_PKG_VERSION").unwrap_or("N/A");
++    let semver = env!("RG_VERSION");
+     match option_env!("RIPGREP_BUILD_GIT_HASH") {
+         None => semver.to_string(),
+diff --git a/crates/core/flags/hiargs.rs b/crates/core/flags/hiargs.rs
+--- crates/core/flags/hiargs.rs
++++ crates/core/flags/hiargs.rs
+@@ -38,4 +38,5 @@
+ #[derive(Debug)]
+ pub(crate) struct HiArgs {
++    fff: crate::Options,
+     binary: BinaryDetection,
+     boundary: Option<BoundaryMode>,
+@@ -110,4 +111,6 @@
+ }
+
++include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/plan.rs"));
++
+ impl HiArgs {
+     /// Convert low level arguments into high level arguments.
+@@ -267,4 +270,5 @@
+
+         Ok(HiArgs {
++            fff: low.fff,
+             mode: low.mode,
+             patterns,
+@@ -726,5 +730,7 @@
+             .binary_detection_explicit(self.binary.explicit.clone())
+             .binary_detection_implicit(self.binary.implicit.clone());
+-        Ok(builder.build(matcher, searcher, printer))
++        let mut worker = builder.build(matcher, searcher, printer);
++        worker.plan = self.fff_plan();
++        Ok(worker)
+     }
+
+diff --git a/crates/core/flags/lowargs.rs b/crates/core/flags/lowargs.rs
+--- crates/core/flags/lowargs.rs
++++ crates/core/flags/lowargs.rs
+@@ -32,4 +32,5 @@
+ #[derive(Debug, Default)]
+ pub(crate) struct LowArgs {
++    pub(crate) fff: crate::Options,
+     // Essential arguments.
+     pub(crate) special: Option<SpecialMode>,
+diff --git a/crates/core/flags/parse.rs b/crates/core/flags/parse.rs
+--- crates/core/flags/parse.rs
++++ crates/core/flags/parse.rs
+@@ -259,4 +259,5 @@
+                     continue;
+                 }
++                lexopt::Arg::Long(name) if args.fff.flag(name) => continue,
+                 lexopt::Arg::Long(name) => self.find_long(name),
+             };
+diff --git a/crates/core/haystack.rs b/crates/core/haystack.rs
+--- crates/core/haystack.rs
++++ crates/core/haystack.rs
+@@ -97,5 +97,5 @@
+ #[derive(Clone, Debug)]
+ pub(crate) struct Haystack {
+-    dent: ignore::DirEntry,
++    pub(crate) dent: ignore::DirEntry,
+     strip_dot_prefix: bool,
+ }
+diff --git a/crates/core/main.rs b/crates/core/main.rs
+--- crates/core/main.rs
++++ crates/core/main.rs
+@@ -10,10 +10,10 @@
+
+ #[macro_use]
+-mod messages;
+-
+-mod flags;
+-mod haystack;
+-mod logger;
+-mod search;
++pub(crate) mod messages;
++
++pub(crate) mod flags;
++pub(crate) mod haystack;
++pub(crate) mod logger;
++pub(crate) mod search;
+
+ // Since Rust no longer uses jemalloc by default, ripgrep will, by default,
+@@ -36,10 +36,7 @@
+ // Moreover, we only do this on 64-bit systems since jemalloc doesn't support
+ // i686.
+-#[cfg(all(target_env = "musl", target_pointer_width = "64"))]
+-#[global_allocator]
+-static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+ /// Then, as it was, then again it will be.
+-fn main() -> ExitCode {
++pub(crate) fn main() -> ExitCode {
+     match run(flags::parse()) {
+         Ok(code) => code,
+@@ -78,9 +75,10 @@
+     use crate::flags::{Mode, ParseResult};
+
+-    let args = match result {
++    let mut args = match result {
+         ParseResult::Err(err) => return Err(err),
+         ParseResult::Special(mode) => return special(mode),
+         ParseResult::Ok(args) => args,
+     };
++    args.validate_fff()?;
+     let matched = match args.mode() {
+         Mode::Search(_) if !args.matches_possible() => false,
+@@ -92,4 +90,7 @@
+         Mode::Generate(mode) => return generate(mode),
+     };
++    if !matched && !messages::errored() && args.start_fuzzy_retry() {
++        return run(ParseResult::Ok(args));
++    }
+     Ok(if matched && (args.quiet() || !messages::errored()) {
+         ExitCode::from(0)
+diff --git a/crates/core/search.rs b/crates/core/search.rs
+--- crates/core/search.rs
++++ crates/core/search.rs
+@@ -76,4 +76,5 @@
+         });
+         SearchWorker {
++            plan: crate::Plan::default(),
+             config,
+             command_builder,
+@@ -229,4 +230,5 @@
+ #[derive(Clone, Debug)]
+ pub(crate) struct SearchWorker<W> {
++    pub(crate) plan: crate::Plan,
+     config: Config,
+     command_builder: grep::cli::CommandReaderBuilder,
+@@ -256,4 +258,10 @@
+
+         self.searcher.set_binary_detection(bin);
++        if self.plan.excludes(haystack) {
++            return Ok(SearchResult::default());
++        }
++        if let Some(matcher) = self.plan.matcher(&self.matcher, path) {
++            return search_path(matcher, &mut self.searcher, &mut self.printer, path);
++        }
+         if haystack.is_stdin() {
+             self.search_reader(path, &mut io::stdin().lock())
+diff --git a/tests/util.rs b/tests/util.rs
+--- tests/util.rs
++++ tests/util.rs
+@@ -12,5 +12,5 @@
+ use bstr::ByteSlice;
+
+-static TEST_DIR: &'static str = "ripgrep-tests";
++static TEST_DIR: &'static str = "fff-rg-tests";
+ static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+
+@@ -172,8 +172,8 @@
+     /// Returns the path to the ripgrep executable.
+     pub fn bin(&self) -> process::Command {
+-        let rg = std::env::var_os("CARGO_BIN_EXE_rg")
++        let rg = std::env::var_os("CARGO_BIN_EXE_fff-rg")
+             .map(PathBuf::from)
+             .unwrap_or_else(|| {
+-                self.root.join(format!("../rg{}", env::consts::EXE_SUFFIX))
++                self.root.join(format!("../fff-rg{}", env::consts::EXE_SUFFIX))
+             });
+         match cross_runner() {

@@ -48,6 +48,7 @@ pub struct SharedFilePicker(pub(crate) Arc<SharedPickerInner>);
 
 pub struct SharedPickerInner {
     picker: parking_lot::RwLock<Option<FilePicker>>,
+    pub(crate) share_rg: bool,
     /// Watch subscriptions live outside the picker lock so delivery and
     /// (un)subscribing never contend with searches.
     watchers: Arc<WatchRegistry>,
@@ -60,6 +61,7 @@ impl Default for SharedPickerInner {
     fn default() -> Self {
         Self {
             picker: parking_lot::RwLock::new(None),
+            share_rg: cfg!(unix) && std::env::var_os("FFF_RG_SHARE").is_some_and(|v| v == "1"),
             watchers: Arc::new(WatchRegistry::default()),
             rescans: RescanCounters::default(),
             rescan_throttle: RescanThrottle::default(),
@@ -90,6 +92,15 @@ impl std::fmt::Debug for SharedFilePicker {
 }
 
 impl SharedFilePicker {
+    /// Share this picker's content index with local fff-rg clients when indexing finishes.
+    #[cfg(unix)]
+    pub fn with_rg_index() -> Self {
+        Self(Arc::new(SharedPickerInner {
+            share_rg: true,
+            ..Default::default()
+        }))
+    }
+
     pub fn read(&self) -> Result<parking_lot::RwLockReadGuard<'_, Option<FilePicker>>, Error> {
         Ok(self.0.picker.read())
     }

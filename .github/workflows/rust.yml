@@ -64,7 +64,7 @@ jobs:
         env:
           RUSTC_WRAPPER: sccache
         # fff-python requires full python o3 machinery which is very slow
-        run: cargo test --locked --no-default-features --features zlob --workspace --exclude fff-nvim --exclude fff-python
+        run: cargo test --locked --no-default-features --features zlob,fff-rg/pcre2 --workspace --exclude fff-nvim --exclude fff-python
 
       - name: Check Neovim's gitoxide-only build
         if: matrix.os == 'ubuntu-latest'

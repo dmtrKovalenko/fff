@@ -398,6 +398,7 @@ impl ScanJob {
                 arena,
                 pool,
                 config.follow_symlinks,
+                shared_picker.0.share_rg,
             );
 
             // A root change may have replaced the picker while this index was building.

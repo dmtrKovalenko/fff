@@ -33,6 +33,52 @@ fff is MIT and open source forever. Development is supported by:
 
 Pick what you are interested in:
 
+<details id="command-line">
+<summary>
+<h2>Command line</h2>
+</summary>
+
+`fff-rg` is a standalone build of [ripgrep 16.0.0](https://github.com/BurntSushi/ripgrep/tree/16.0.0) with optional FFF search features. Run `make build-cli` and put `target/release/fff-rg` on your `PATH`. You don't need an installed copy of `rg`.
+
+```sh
+fff-rg -n -g '*.rs' 'fn .*search' src
+fff-rg --files --hidden
+cat README.md | fff-rg -i search
+fff-rg --help          # ripgrep options
+fff-rg --fff-help      # FFF options
+```
+
+By default, a search walks the requested paths on demand. It never builds an index or starts a background process. Ripgrep handles arguments, configuration, ignore rules, stdin, printing and exit codes.
+
+### Share a live index on Unix
+
+Start a host built from this version of FFF with content indexing enabled. Choose one of these commands.
+
+```sh
+FFF_RG_SHARE=1 nvim                    # open the FFF picker
+FFF_RG_SHARE=1 fff-mcp --content-indexing
+fff-rg --fff-serve .                   # dedicated foreground host, Ctrl-C to stop
+```
+
+Rust hosts can create a `SharedFilePicker::with_rg_index()` and set `FilePickerOptions::enable_content_indexing`. Clients discover ready pickers at the search root or a parent directory. Use `--debug` to see whether a picker helped or `--fff-no-index` to bypass discovery. Windows searches on demand.
+
+For eligible searches, the CLI sends a required part of the pattern to the picker. The picker returns a bitmap of possible matches and passes a read-only file descriptor over a private Unix socket. Ripgrep still walks the directory. A file is skipped only if its device, inode, size and timestamps match the indexed version. New or changed files, unavailable hosts, and queries that need a full scan fall back to ordinary reads. Use `--fff-no-index` on filesystems that don't reliably update change times.
+
+Both processes must run as the same user. Set `FFF_RG_DIR` on both to use a private absolute socket directory instead of `/tmp/fff-rg-<uid>`. Set `FFF_RG_NO_INDEX=1` to disable discovery for all searches.
+
+### Search declarations or retry a typo
+
+```sh
+fff-rg --fff-definitions -n FilePicker .
+fff-rg --fff-fuzzy-fallback --fff-definitions FilePikcer .
+```
+
+These options work with or without an index. `--fff-definitions` uses FFF's language rules to select matches on declared names in lines up to 256 bytes. `--fff-fuzzy-fallback` retries one ASCII identifier of 3–64 bytes only if the entire exact search returned no matches and no errors. Both options require a line-based search of files with the default regex engine. Fuzzy search reports at most one span in the first 512 bytes of each line and cannot retry stdin or modes that print on a miss, such as JSON.
+
+The [CLI source](./crates/fff-rg/) includes the published ripgrep crate and its [MIT license](./crates/fff-rg/vendor/LICENSE-MIT). The build checks the archive checksum and applies a [small patch](./crates/fff-rg/vendor/fff.patch) to the upstream driver and tests. `make test-cli` runs the bundled ripgrep suite and FFF integration tests.
+
+</details>
+
 <details id="mcp-server">
 <summary>
 <h2>MCP server</h2>
@@ -1118,6 +1164,7 @@ If you are running one grep from a terminal, `rg` is still the right tool. If yo
 - `crates/fff-c` - C FFI used by every language binding.
 - `crates/fff-nvim` - Lua/mlua bindings for the Neovim plugin.
 - `crates/fff-mcp` - MCP server binary.
+- `crates/fff-rg` - Standalone ripgrep CLI with optional live index sharing.
 - `packages/fff-node` - Node.js SDK (`@ff-labs/fff-node`).
 - `packages/fff-bun` - Bun SDK (`@ff-labs/fff-bun`).
 - `packages/pi-fff` - pi extension (`@ff-labs/pi-fff`).
