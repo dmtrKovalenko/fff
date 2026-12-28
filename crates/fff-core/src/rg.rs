@@ -223,14 +223,7 @@ impl Filter {
         let Some(current) = fs::metadata(path).ok().and_then(|m| version(&m)) else {
             return false;
         };
-        current == entries[i][..VERSION_LEN]
-            && rustix::fs::accessat(
-                rustix::fs::CWD,
-                path,
-                rustix::fs::Access::READ_OK,
-                rustix::fs::AtFlags::EACCESS,
-            )
-            .is_ok()
+        current == entries[i][..VERSION_LEN] && can_read(path)
     }
 }
 
@@ -273,6 +266,18 @@ fn key(root: &Path) -> String {
 
 fn uid() -> u32 {
     rustix::process::geteuid().as_raw()
+}
+
+#[cfg(not(target_os = "android"))]
+fn can_read(path: &Path) -> bool {
+    use rustix::fs::{Access, AtFlags, CWD, accessat};
+    accessat(CWD, path, Access::READ_OK, AtFlags::EACCESS).is_ok()
+}
+
+#[cfg(target_os = "android")]
+fn can_read(path: &Path) -> bool {
+    // Android lacks AT_EACCESS. Check the caller's effective permissions by opening the file.
+    File::open(path).is_ok()
 }
 
 fn directory(create: bool) -> io::Result<PathBuf> {

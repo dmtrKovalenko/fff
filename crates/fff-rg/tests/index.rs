@@ -273,6 +273,23 @@ fn private_sockets_are_required() {
 }
 
 #[test]
+fn an_unreadable_file_prevents_a_fuzzy_retry() {
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let repo = Repo::new();
+    let _host = repo.start();
+    let miss = repo.root.join("src/miss.rs");
+    fs::set_permissions(&miss, fs::Permissions::from_mode(0o000)).unwrap();
+    let exact = repo.compare(&["--sort=path", "needle", "."]);
+    let fuzzy = repo.compare(&["--fff-fuzzy-fallback", "needel", "."]);
+    assert_eq!(exact.status.code(), Some(2));
+    assert_eq!(fuzzy.status.code(), Some(2));
+    assert!(fuzzy.stdout.is_empty());
+    assert!(!fuzzy.stderr.is_empty());
+}
+
+#[test]
 fn only_a_required_literal_can_prune_the_exact_pass() {
     let repo = Repo::new();
     let _host = repo.start();
