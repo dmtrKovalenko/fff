@@ -107,13 +107,14 @@ make bench-cli         # compare warm searches on cached Rust sources
 
 make test-cli-parity CLI_ARGS='--seed 12345 --seeds 10 --steps 100'
 make bench-cli CLI_ARGS='--corpus . --pattern FilePicker --pattern fn'
+make bench-cli CLI_ARGS='--sample 100 --trials 6'
 ```
 
 The parity check compares indexed and on-demand searches with stock ripgrep after each edit. It checks NUL-delimited paths as bytes, including duplicates, plus ordered output, JSON records, diagnostics and exit codes. Only JSON timing fields are discarded. A failure reports the seed, edit, command and examples of missing or extra paths. The check requires evidence of pruning before and after the edits. Fuzzy fallback and declaration filtering are off because they change which matches to return.
 
 The mutation check builds one defective version at a time. A defect counts as detected only when the CLI returns different files. Crashes, build failures and undetected defects fail the check. Linux CI runs both checks.
 
-The benchmark reads the supplied corpus without editing it. It varies execution order, compares file lists on every run and reports index startup separately. The gain depends on how many reads the index avoids. `--files` uses ripgrep's own directory walk.
+The benchmark reads the supplied corpus without editing it. It varies execution order, compares file lists on every run and reports index startup separately. `--sample N` draws one distinct ASCII identifier from each of N files listed by ripgrep. Each search must find the file it came from. The gain depends on how many reads the index avoids. `--files` uses ripgrep's own directory walk.
 
 </details>
 

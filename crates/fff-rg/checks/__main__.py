@@ -30,6 +30,9 @@ def main():
                 "--corpus", type=Path, help="read-only tree, defaults to cached crates"
             )
             command.add_argument("--pattern", action="append", help="repeat to select more queries")
+            command.add_argument(
+                "--sample", type=int, default=0, help="sample distinct identifiers"
+            )
         else:
             command.add_argument("--steps", type=int, default=64)
             command.add_argument("--seeds", type=int, default=1, help="number of consecutive seeds")
@@ -37,8 +40,8 @@ def main():
     if os.name != "posix":
         parser.error("live index checks require Unix")
     if args.action == "bench":
-        if args.trials < 1:
-            parser.error("--trials must be positive")
+        if args.trials < 1 or args.sample < 0:
+            parser.error("--trials must be positive and --sample must be nonnegative")
     elif args.steps < 0 or args.seeds < 1:
         parser.error("--steps must be nonnegative and --seeds must be positive")
 
