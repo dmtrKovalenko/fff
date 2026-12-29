@@ -197,8 +197,8 @@ pub(crate) struct ConstraintsBuffers {
 impl ConstraintsBuffers {
     pub(crate) fn new() -> Self {
         Self {
-            fname: String::new(),
-            path: String::new(),
+            fname: String::with_capacity(64),
+            path: String::with_capacity(64),
         }
     }
 }
@@ -246,7 +246,7 @@ impl<'q, 'c> ConstraintPlan<'q, 'c> {
                 .map_init(ConstraintsBuffers::new, |scratch, (i, item)| {
                     self.matches(item, i, arenas, scratch).then_some(item)
                 })
-                .flatten_iter()
+                .flatten()
                 .collect()
         } else {
             let mut scratch = ConstraintsBuffers::new();
