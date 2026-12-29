@@ -70,7 +70,7 @@ jobs:
         if: runner.os == 'Linux'
         env:
           RUSTC_WRAPPER: sccache
-        run: python3 -B crates/fff-rg/checks mutants --fff target/debug/fff-rg --steps 16
+        run: python3 -B crates/fff-rg/checks mutants --fff target/debug/fff-rg --steps 16 --corpus crates/fff-core/src
 
       - name: Check Neovim's gitoxide-only build
         if: matrix.os == 'ubuntu-latest'

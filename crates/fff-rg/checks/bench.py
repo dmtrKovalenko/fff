@@ -7,15 +7,13 @@ import tomllib
 from pathlib import Path
 from statistics import median
 
-from parity import Run, paths
+from parity import paths
 
 
-def benchmark(rg, fff, work, repo, args):
-    root = args.corpus.resolve(strict=True) if args.corpus else collect_sources(repo, work)
+def benchmark(run, args):
     patterns = args.pattern or []
     if not patterns and not args.sample:
         patterns = ["RegexMatcherBuilder", r"\bOnceLock\b", "RescanThrottle", "fn"]
-    run = Run(rg, fff, root, work)
     rng = random.Random(args.seed)
     sampled = sample_terms(run, args.sample, rng) if args.sample else {}
     ratios = []
@@ -27,7 +25,7 @@ def benchmark(rg, fff, work, repo, args):
             expected, _ = run.invoke("rg", cmd)
             if expected.returncode == 2:
                 raise RuntimeError(expected.stderr[:300])
-            skipped = run.skipped(cmd)
+            skipped = run.skipped(cmd, expected=expected)
             files = paths(expected.stdout)
             if pattern in sampled and sampled[pattern] not in files:
                 raise RuntimeError(f"stock rg did not return {sampled[pattern]!r} for {pattern}")

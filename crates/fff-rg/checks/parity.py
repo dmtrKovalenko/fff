@@ -2,6 +2,7 @@ import contextlib
 import json
 import os
 import random
+import re
 import select
 import shlex
 import subprocess
@@ -75,10 +76,11 @@ class Run:
             actual, _ = self.invoke(mode, args)
             self.compare(args, mode, expected, actual)
             self.checked += 1
+        return expected
 
-    def compare(self, args, mode, expected, actual):
+    def compare(self, args, mode, expected, actual, *, trace=False):
         context = f"{self.stage}, {mode}, rg {shlex.join(args)}"
-        if expected.stderr != actual.stderr:
+        if not trace and expected.stderr != actual.stderr:
             raise RuntimeError(
                 f"{context}\nstderr: rg={expected.stderr[:300]!r} fff={actual.stderr[:300]!r}"
             )
@@ -100,9 +102,20 @@ class Run:
         if expected.returncode != actual.returncode:
             raise RuntimeError(f"{context}\nexit: rg={expected.returncode} fff={actual.returncode}")
 
-    def skipped(self, args, mode="indexed"):
-        out, _ = self.invoke(mode, ["--trace", *args])
+    def skipped(self, args, mode="indexed", expected=None):
+        traced = ["--trace", *args]
+        out, _ = self.invoke(mode, traced)
+        if expected is not None:
+            self.compare(traced, mode, expected, out, trace=True)
         return out.stderr.count(b"FFF index skipped ")
+
+    def check_files(self, args, *, only_if_pruning=False):
+        expected = self.check(args)
+        if expected.returncode == 2:
+            raise RuntimeError(f"rg {shlex.join(args)}: {expected.stderr[:300]!r}")
+        if only_if_pruning and not self.skipped(args, expected=expected):
+            return set()
+        return set(paths(expected.stdout))
 
     def require_pruning(self, args):
         deadline = time.monotonic() + 3
@@ -158,6 +171,47 @@ def parity(rg, fff, seed, steps):
 
             run.require_pruning(hits)
         return run.checked, skipped
+
+
+def check_corpus(run):
+    run.stage = "read-only corpus"
+    with run.host():
+        listed = run.check_files(["--files", "-0", "."])
+        if not listed:
+            raise RuntimeError("no files listed in corpus")
+        nonempty = {p for p in listed if (run.root / os.fsdecode(p)).stat().st_size}
+        found = run.check_files(["-l", "-0", "-a", "-U", "--encoding=none", "(?s-u:.)", "."])
+        if found != nonempty:
+            raise RuntimeError(
+                f"all-byte scan disagrees with file sizes: {sorted(found ^ nonempty)[:4]!r}"
+            )
+
+        covered = set()
+        tried = set()
+        for name in sorted(nonempty):
+            if name in covered:
+                continue
+            with (run.root / os.fsdecode(name)).open("rb") as file:
+                prefix = file.read(512)
+            if b"\0" in prefix:
+                continue
+            pairs = re.findall(rb"[\x20-\x7e]{2}", prefix)
+            pair = next((p for p in pairs if p not in tried), None)
+            if pair is None:
+                continue
+            tried.add(pair)
+            args = ["-l", "-0", "-F", "-e", pair.decode("ascii"), "."]
+            covered.update(run.check_files(args, only_if_pruning=True))
+            if len(tried) == 64:
+                break
+        if not covered <= nonempty:
+            raise RuntimeError(f"unexpected content matches: {sorted(covered - nonempty)[:4]!r}")
+        print(
+            f"Corpus: {len(listed)} listed, {len(listed - nonempty)} empty, "
+            f"{len(found)} found by content. {len(covered)} found while skipping other files "
+            f"({len(tried)} literal queries).",
+            flush=True,
+        )
 
 
 def populate(root, rng):

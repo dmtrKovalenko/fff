@@ -6,9 +6,9 @@ import tarfile
 import tempfile
 from pathlib import Path
 
-from bench import benchmark
+from bench import benchmark, collect_sources
 from mutants import check_mutants
-from parity import parity
+from parity import Run, check_corpus, parity
 
 CRATE = Path(__file__).resolve().parents[1]
 ROOT = CRATE.parents[1]
@@ -24,11 +24,15 @@ def main():
         command.add_argument("--rg", help="stock rg (default: build the unmodified pinned crate)")
         command.add_argument("--fff", type=Path, default=ROOT / "target/rg-shim/rg")
         command.add_argument("--seed", type=int, default=12345)
+        command.add_argument(
+            "--corpus",
+            nargs="?",
+            const="",
+            metavar="DIR",
+            help="search DIR read-only, or locally cached Rust sources if DIR is omitted",
+        )
         if action == "bench":
             command.add_argument("--trials", type=int, default=30)
-            command.add_argument(
-                "--corpus", type=Path, help="read-only tree, defaults to cached crates"
-            )
             command.add_argument("--pattern", action="append", help="repeat to select more queries")
             command.add_argument(
                 "--sample", type=int, default=0, help="sample distinct identifiers"
@@ -51,10 +55,19 @@ def main():
         rg = reference(work, args.rg, args.action == "bench")
         validate(rg, fff)
         print(f"Reference: ripgrep {VERSION} ({args.rg or 'unmodified crate'})", flush=True)
-        if args.action == "bench":
-            benchmark(rg, fff, work, ROOT, args)
-            return
         total = 0
+        if args.action == "bench" or args.corpus is not None:
+            root = (
+                Path(args.corpus).resolve(strict=True)
+                if args.corpus
+                else collect_sources(ROOT, work)
+            )
+            run = Run(rg, fff, root, work)
+            if args.action == "bench":
+                benchmark(run, args)
+                return
+            check_corpus(run)
+            total += run.checked
         for seed in range(args.seed, args.seed + args.seeds):
             print(f"seed={seed} steps={args.steps}", flush=True)
             checked, skipped = parity(rg, fff, seed, args.steps)
