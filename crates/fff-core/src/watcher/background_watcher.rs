@@ -531,6 +531,24 @@ pub(crate) fn handle_debounced_events(
                 EventKind::Remove(notify::event::RemoveKind::Folder)
             );
 
+            // `exists` and `is_dir` follow links. Scans skip symlinks unless
+            // follow_symlinks is set, so a link must not be indexed or walked.
+            // A link that replaced an indexed file drops that stale entry.
+            if !options.follow_symlinks
+                && !is_removal
+                && std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+            {
+                if let Ok(guard) = shared_picker.read()
+                    && let Some(picker) = guard.as_ref()
+                    && picker
+                        .get_file_by_path(path)
+                        .is_some_and(|file| !file.is_deleted())
+                {
+                    paths_to_remove.push((path.as_path(), false));
+                }
+                continue;
+            }
+
             let is_removed = is_folder_removal || is_removal || !path.exists();
 
             let (is_dir, is_ignored) = if is_removed {
