@@ -178,7 +178,7 @@ def populate(root, rng):
         "src/--dash": b"needle\xff\n",
         "src/binary": b"\0needle\n",
         "src/utf16": "needle\n".encode("utf-16"),
-        "src/latin1": b"caf\xe9\n",
+        "src/latin1": "café\n".encode("latin1"),
         "src/late-null": b"x" * 8192 + b"\x00needle\n",
         "src/large": b"x" * (2 * 1024 * 1024) + b"\nneedle\n",
         "src/empty": b"",
