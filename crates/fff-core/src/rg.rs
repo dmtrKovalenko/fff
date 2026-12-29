@@ -140,20 +140,28 @@ pub struct Filter {
 }
 
 impl Filter {
-    /// Find the nearest picker covering the search root. A miss leaves the caller's walk unchanged.
+    /// Use the selected picker, or discover the nearest one covering the search root.
     pub fn connect(root: &Path, literal: &[u8]) -> Option<Self> {
         if literal.len() < 2 || std::env::var_os("FFF_RG_NO_INDEX").is_some() {
             return None;
         }
-        let dir = directory(false).ok()?;
+        let (dir, sockets) = if let Some(socket) = std::env::var_os("FFF_RG_SOCKET") {
+            let path = Path::new(&socket);
+            let dir = path.parent()?;
+            check_directory(dir, false).ok()?;
+            (dir.to_owned(), vec![path.file_name()?.to_owned()])
+        } else {
+            let dir = directory(false).ok()?;
+            let sockets = fs::read_dir(&dir)
+                .ok()?
+                .take(4096)
+                .flatten()
+                .map(|socket| socket.file_name())
+                .collect();
+            (dir, sockets)
+        };
         let root = root.canonicalize().ok()?;
         let deadline = Instant::now() + TIMEOUT;
-        let sockets: Vec<_> = fs::read_dir(&dir)
-            .ok()?
-            .take(4096)
-            .flatten()
-            .map(|socket| socket.file_name())
-            .collect();
         let literal = &literal[..literal.len().min(MAX_LITERAL)];
         for ancestor in root.ancestors() {
             let prefix = key(ancestor);
@@ -284,18 +292,23 @@ fn directory(create: bool) -> io::Result<PathBuf> {
     let dir = std::env::var_os("FFF_RG_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(format!("/tmp/fff-rg-{}", uid())));
+    check_directory(&dir, create)?;
+    Ok(dir)
+}
+
+fn check_directory(dir: &Path, create: bool) -> io::Result<()> {
     if !dir.is_absolute() {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     if create
-        && let Err(err) = fs::DirBuilder::new().mode(0o700).create(&dir)
+        && let Err(err) = fs::DirBuilder::new().mode(0o700).create(dir)
         && err.kind() != io::ErrorKind::AlreadyExists
     {
         return Err(err);
     }
-    let meta = fs::symlink_metadata(&dir)?;
+    let meta = fs::symlink_metadata(dir)?;
     if !meta.is_dir() || meta.uid() != uid() || meta.mode() & 0o077 != 0 {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    Ok(dir)
+    Ok(())
 }

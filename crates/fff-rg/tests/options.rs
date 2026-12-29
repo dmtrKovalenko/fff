@@ -1,6 +1,64 @@
 use std::fs;
+use std::io::Write;
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
+
+#[test]
+fn a_native_rg_shim_switches_per_invocation_without_another_rg() {
+    let dir = tempfile::tempdir().unwrap();
+    let binary = dir
+        .path()
+        .join(format!("rg{}", std::env::consts::EXE_SUFFIX));
+    fs::copy(env!("CARGO_BIN_EXE_fff-rg"), &binary).unwrap();
+    let picker = fff_search::SharedFilePicker::with_rg_index();
+    assert!(picker.rg_socket().is_none());
+    let mut cmd = picker.rg_command(&binary);
+    cmd.env("PATH", dir.path())
+        .env_remove("RIPGREP_CONFIG_PATH")
+        .arg("--fff-help");
+    assert!(cmd.env_remove("FFF_RG").output().unwrap().status.success());
+    assert_eq!(
+        cmd.env("FFF_RG", "0").output().unwrap().status.code(),
+        Some(2)
+    );
+    assert!(cmd.env("FFF_RG", "1").output().unwrap().status.success());
+
+    for mode in ["0", "1"] {
+        let mut child = picker
+            .rg_command(&binary)
+            .env("FFF_RG", mode)
+            .env("PATH", dir.path())
+            .args(["--no-config", "-nF", "--", "--fff-definitions a b", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"miss\n--fff-definitions a b\n")
+            .unwrap();
+        let result = child.wait_with_output().unwrap();
+        assert!(result.status.success());
+        assert_eq!(result.stdout, b"2:--fff-definitions a b\n");
+    }
+}
+
+#[test]
+fn plain_mode_rejects_extensions_even_from_a_ripgrep_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config");
+    fs::write(&config, "--fff-definitions\n").unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_fff-rg"))
+        .env("FFF_RG", "0")
+        .env("RIPGREP_CONFIG_PATH", &config)
+        .args(["name", "."])
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("--fff-definitions"));
+}
 
 #[test]
 fn a_single_exact_hit_suppresses_fuzzy_matches_across_all_files() {
@@ -92,6 +150,7 @@ fn run(root: &Path, args: &[&str]) -> Output {
         .current_dir(root)
         .args(args)
         .env_remove("RIPGREP_CONFIG_PATH")
+        .env_remove("FFF_RG")
         .env("FFF_RG_NO_INDEX", "1")
         .output()
         .unwrap()

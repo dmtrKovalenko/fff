@@ -60,7 +60,7 @@ impl HiArgs {
             )));
             return plan;
         }
-        if self.fff.no_index {
+        if self.fff.no_index || !*crate::FFF_ENABLED {
             return plan;
         }
         #[cfg(unix)]

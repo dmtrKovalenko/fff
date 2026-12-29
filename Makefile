@@ -48,9 +48,19 @@ sync-js-api-check:
 build: build-nvim
 	PCRE2_SYS_STATIC=1 cargo build --release --workspace --exclude fff-nvim --no-default-features --features zlob,fff-rg/pcre2
 
-.PHONY: build-cli test-cli
+.PHONY: build-cli build-rg test-cli
 build-cli:
 	PCRE2_SYS_STATIC=1 cargo build --locked --release -p fff-rg
+
+build-rg: build-cli
+	@dir="$${CARGO_TARGET_DIR:-target}$${CARGO_BUILD_TARGET:+/$$CARGO_BUILD_TARGET}"; \
+	ext=""; if [[ -f "$$dir/release/fff-rg.exe" ]]; then ext=".exe"; fi; \
+	mkdir -p "$$dir/rg-shim"; \
+	tmp=$$(mktemp "$$dir/rg-shim/.rg.XXXXXX"); \
+	trap 'rm -f "$$tmp"' EXIT; \
+	install -m 755 "$$dir/release/fff-rg$$ext" "$$tmp"; \
+	mv -f "$$tmp" "$$dir/rg-shim/rg$$ext"; \
+	echo "$$dir/rg-shim/rg$$ext"
 
 test-cli:
 	cargo test --locked -p fff-rg

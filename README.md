@@ -50,6 +50,25 @@ fff-rg --fff-help      # FFF options
 
 By default, a search walks the requested paths on demand. It never builds an index or starts a background process. Ripgrep handles arguments, configuration, ignore rules, stdin, printing and exit codes.
 
+### Use as `rg` in Codex or another harness
+
+`make build-rg` puts the same executable in `target/rg-shim/rg` (`rg.exe` on Windows). Pick the binary at each launch. The arguments, working directory and stdio stay the same.
+
+```rust
+let mut cmd = if use_fff {
+    picker.rg_command(&fff_rg)
+} else {
+    std::process::Command::new(&bundled_rg)
+};
+let status = cmd.args(args).status()?;
+```
+
+Use absolute binary paths and a `SharedFilePicker::with_rg_index()` with content indexing enabled. `rg_command` selects that picker's current socket without waiting for a lock or an index build. If the index is unavailable, the CLI reads the files on demand.
+
+For Codex `command/exec`, set `command[0]` to the replacement and `env.FFF_RG_SOCKET` to the path from `picker.rg_socket()`. For shell commands, put the replacement's directory first on the **child's** `PATH`. Pass an empty socket path when the picker isn't ready. An empty, stale or inaccessible socket forces an on-demand search. Leave the variable unset for automatic discovery.
+
+If the harness uses a fixed executable, set `FFF_RG=0` for a call to run the embedded ripgrep with all FFF options and index access disabled. No second executable or restart is needed.
+
 ### Share a live index on Unix
 
 Start a host built from this version of FFF with content indexing enabled. Choose one of these commands.

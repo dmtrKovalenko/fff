@@ -92,13 +92,30 @@ impl std::fmt::Debug for SharedFilePicker {
 }
 
 impl SharedFilePicker {
-    /// Share this picker's content index with local fff-rg clients when indexing finishes.
-    #[cfg(unix)]
+    /// Share this picker's content index with local fff-rg clients on Unix.
     pub fn with_rg_index() -> Self {
         Self(Arc::new(SharedPickerInner {
-            share_rg: true,
+            share_rg: cfg!(unix),
             ..Default::default()
         }))
+    }
+
+    /// Current `FFF_RG_SOCKET` for a child process. Never waits for the picker or an index build.
+    pub fn rg_socket(&self) -> Option<PathBuf> {
+        #[cfg(unix)]
+        {
+            let guard = self.0.picker.try_read()?;
+            crate::rg::socket_path(guard.as_ref()?.bigram_index()?).map(Path::to_owned)
+        }
+        #[cfg(not(unix))]
+        None
+    }
+
+    /// Prepare a command that uses only this picker, or searches on demand if it is unavailable.
+    pub fn rg_command(&self, binary: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+        let mut cmd = std::process::Command::new(binary);
+        cmd.env("FFF_RG_SOCKET", self.rg_socket().unwrap_or_default());
+        cmd
     }
 
     pub fn read(&self) -> Result<parking_lot::RwLockReadGuard<'_, Option<FilePicker>>, Error> {

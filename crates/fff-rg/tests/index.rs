@@ -44,6 +44,8 @@ impl Repo {
         cmd.current_dir(&self.root)
             .env("FFF_RG_DIR", &self.sockets)
             .env_remove("RIPGREP_CONFIG_PATH")
+            .env_remove("FFF_RG")
+            .env_remove("FFF_RG_SOCKET")
             .env_remove("FFF_RG_NO_INDEX");
         cmd
     }
@@ -255,6 +257,59 @@ fn hosts_coexist_and_a_dead_or_incompatible_host_falls_back() {
 }
 
 #[test]
+fn a_harness_can_pin_one_picker_and_bypass_it_per_command() {
+    let repo = Repo::new();
+    let selected = repo.start();
+    let socket = fs::read_dir(&repo.sockets)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let _other = repo.start();
+    let mut cmd = repo.command();
+    cmd.args(["--trace", "-l", "needle", "src"])
+        .env("FFF_RG_SOCKET", &socket)
+        .env("FFF_RG_DIR", repo.dir.path().join("missing"));
+
+    let live = cmd.output().unwrap();
+    assert_eq!(live.stdout, b"src/hit.rs\n");
+    assert!(String::from_utf8_lossy(&live.stderr).contains("FFF index skipped src/miss.rs"));
+
+    let outside = repo
+        .command()
+        .env("FFF_RG_SOCKET", &socket)
+        .args(["--trace", "-l", "needle", ".."])
+        .output()
+        .unwrap();
+    assert!(outside.status.success());
+    assert!(!String::from_utf8_lossy(&outside.stderr).contains("using a live FFF index"));
+
+    fs::set_permissions(&repo.sockets, fs::Permissions::from_mode(0o755)).unwrap();
+    let insecure = cmd.output().unwrap();
+    assert_eq!(insecure.stdout, live.stdout);
+    assert!(!String::from_utf8_lossy(&insecure.stderr).contains("using a live FFF index"));
+    fs::set_permissions(&repo.sockets, fs::Permissions::from_mode(0o700)).unwrap();
+
+    cmd.env("FFF_RG_DIR", &repo.sockets);
+    for (key, value) in [("FFF_RG", "0"), ("FFF_RG_NO_INDEX", "1")] {
+        let plain = cmd.env(key, value).output().unwrap();
+        assert_eq!(plain.stdout, live.stdout);
+        assert!(!String::from_utf8_lossy(&plain.stderr).contains("using a live FFF index"));
+        cmd.env_remove(key);
+    }
+
+    drop(selected);
+    assert!(repo.trace(&repo.root).contains("using a live FFF index"));
+    for path in [socket.as_path(), Path::new(""), Path::new("relative.sock")] {
+        let stale = cmd.env("FFF_RG_SOCKET", path).output().unwrap();
+        assert_eq!(stale.status, live.status);
+        assert_eq!(stale.stdout, live.stdout);
+        assert!(!String::from_utf8_lossy(&stale.stderr).contains("using a live FFF index"));
+    }
+}
+
+#[test]
 fn private_sockets_are_required() {
     let repo = Repo::new();
     fs::create_dir(&repo.sockets).unwrap();
@@ -321,7 +376,7 @@ fn only_a_required_literal_can_prune_the_exact_pass() {
 
 #[test]
 fn replacing_a_pickers_base_from_a_snapshot_replaces_the_shared_index() {
-    use fff_search::{FilePicker, FilePickerOptions, SharedFilePicker, SharedFrecency, rg};
+    use fff_search::{FilePicker, FilePickerOptions, SharedFilePicker, SharedFrecency};
     let mut repo = Repo::new();
     let shared = SharedFilePicker::with_rg_index();
     let frecency = SharedFrecency::default();
@@ -337,12 +392,23 @@ fn replacing_a_pickers_base_from_a_snapshot_replaces_the_shared_index() {
     )
     .unwrap();
     assert!(shared.wait_for_indexing_complete(Duration::from_secs(5)));
-    let (snapshot, old) = {
+    let snapshot = {
         let guard = shared.read().unwrap();
-        let picker = guard.as_ref().unwrap();
-        let socket = rg::socket_path(picker.bigram_index().unwrap()).unwrap();
-        (picker.export_layer(0).unwrap(), socket.to_owned())
+        guard.as_ref().unwrap().export_layer(0).unwrap()
     };
+    let old = shared.rg_socket().unwrap();
+    {
+        let _guard = shared.write().unwrap();
+        assert!(shared.rg_socket().is_none());
+    }
+    let mut pinned = shared.rg_command(BIN);
+    pinned
+        .current_dir(&repo.root)
+        .env_remove("FFF_RG")
+        .env_remove("FFF_RG_NO_INDEX")
+        .args(["--no-config", "--trace", "-l", "needle", "src"]);
+    let before = pinned.output().unwrap();
+    assert!(String::from_utf8_lossy(&before.stderr).contains("FFF index skipped src/miss.rs"));
     repo.sockets = old.parent().unwrap().to_owned();
     assert!(
         repo.trace(&repo.root)
@@ -353,6 +419,10 @@ fn replacing_a_pickers_base_from_a_snapshot_replaces_the_shared_index() {
     shared.import_base(snapshot, &frecency).unwrap();
     assert!(shared.wait_for_indexing_complete(Duration::from_secs(5)));
     assert!(!old.exists());
+    let after = pinned.output().unwrap();
+    assert_eq!(after.stdout, b"src/miss.rs\n");
+    assert!(!String::from_utf8_lossy(&after.stderr).contains("using a live FFF index"));
+    assert_ne!(shared.rg_socket().unwrap(), old);
     assert!(
         repo.trace(&repo.root)
             .contains("FFF index skipped ./src/hit.rs")
