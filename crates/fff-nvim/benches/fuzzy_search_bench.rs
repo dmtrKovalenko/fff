@@ -1,149 +1,42 @@
 use criterion::{BenchmarkId, Criterion, black_box, criterion_group, criterion_main};
 use fff::file_picker::{FFFMode, FilePicker};
 use fff::types::PaginationArgs;
-use fff::{
-    FilePickerOptions, FuzzySearchOptions, GrepMode, GrepSearchOptions, QueryParser,
-    SharedFilePicker, SharedFrecency,
-};
+use fff::{FilePickerOptions, FuzzySearchOptions, GrepMode, GrepSearchOptions, QueryParser};
 use std::path::PathBuf;
-use std::time::Duration;
 
-fn init_tracing() {
-    // use tracing_subscriber::EnvFilter;
-    // use tracing_subscriber::fmt;
-    // let _ = fmt()
-    //     .with_env_filter(
-    //         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-    //     )
-    //     .with_target(false)
-    //     .with_thread_ids(true)
-    //     .with_line_number(true)
-    //     .try_init();
-}
-
-fn init_file_picker_internal(
-    path: &str,
-    shared_picker: &SharedFilePicker,
-    shared_frecency: &SharedFrecency,
-) -> Result<(), String> {
-    FilePicker::new_with_shared_state(
-        shared_picker.clone(),
-        shared_frecency.clone(),
-        FilePickerOptions {
-            base_path: path.to_string(),
-            enable_mmap_cache: false,
-            mode: FFFMode::Neovim,
-            ..Default::default()
-        },
-    )
-    .map_err(|e| format!("Failed to create FilePicker: {:?}", e))
-}
-
-fn wait_for_scan_completion(
-    shared_picker: &SharedFilePicker,
-    timeout_secs: u64,
-) -> Result<usize, String> {
-    let start = std::time::Instant::now();
-    let timeout = Duration::from_secs(timeout_secs);
-    let mut last_log = std::time::Instant::now();
-    let mut iteration = 0;
-
-    loop {
-        iteration += 1;
-
-        {
-            let picker_guard = shared_picker
-                .read()
-                .map_err(|_| "Failed to acquire read lock")?;
-            if let Some(ref picker) = *picker_guard {
-                let is_scanning = picker.is_scan_active();
-                let file_count = picker.get_files().len();
-
-                // Log progress every 2 seconds
-                if last_log.elapsed() >= Duration::from_secs(2) {
-                    eprintln!(
-                        "  [{:.1}s] Scanning: {}, Files: {}, Iterations: {}",
-                        start.elapsed().as_secs_f32(),
-                        is_scanning,
-                        file_count,
-                        iteration
-                    );
-                    last_log = std::time::Instant::now();
-                }
-
-                if !is_scanning && file_count > 0 {
-                    eprintln!(
-                        "  ✓ Scan complete after {:.2}s: {} files found",
-                        start.elapsed().as_secs_f32(),
-                        file_count
-                    );
-                    return Ok(file_count);
-                }
-            } else {
-                if iteration % 100 == 0 {
-                    eprintln!(
-                        "  [{:.1}s] FilePicker is None (iteration {})",
-                        start.elapsed().as_secs_f32(),
-                        iteration
-                    );
-                }
-            }
-        }
-
-        if start.elapsed() > timeout {
-            return Err(format!(
-                "Scan timed out after {} seconds (iteration {})",
-                timeout_secs, iteration
-            ));
-        }
-
-        std::thread::sleep(Duration::from_millis(50));
-    }
-}
-
-fn setup_once() -> Result<(SharedFilePicker, SharedFrecency), String> {
-    init_tracing();
-
-    let big_repo_path = PathBuf::from("./big-repo");
-    if !big_repo_path.exists() {
-        return Err("./big-repo directory does not exist. Run git clone https://github.com/torvalds/linux.git big-repo".to_string());
-    }
-
-    let canonical_path = fff::path_utils::canonicalize(&big_repo_path)
-        .map_err(|e| format!("Failed to canonicalize path: {}", e))?;
-    eprintln!("  Path: {:?}", canonical_path);
-
-    let shared_picker = SharedFilePicker::default();
-    let shared_frecency = SharedFrecency::default();
-
-    init_file_picker_internal(
-        &canonical_path.to_string_lossy(),
-        &shared_picker,
-        &shared_frecency,
-    )?;
-
-    eprintln!("  Waiting for background scan to complete...");
-    let file_count = wait_for_scan_completion(&shared_picker, 120)?;
-    eprintln!(
-        "  ✓ Indexed {} files (will be reused for all benchmarks)\n",
-        file_count
-    );
-
-    Ok((shared_picker, shared_frecency))
-}
-
-fn bench_search_queries(c: &mut Criterion) {
-    let (sp, _sf) = match setup_once() {
-        Ok(result) => result,
-        Err(e) => {
-            eprint!("Failed to setup picker {e:?}");
+fn bench_picker(c: &mut Criterion) {
+    let path = match std::env::var_os("FFF_BENCH_PATH") {
+        Some(path) => PathBuf::from(path),
+        None if std::path::Path::new("big-repo").is_dir() => PathBuf::from("big-repo"),
+        None => {
+            eprintln!("Set FFF_BENCH_PATH or provide ./big-repo to run the Neovim benchmarks");
             return;
         }
     };
+    let root = fff::path_utils::canonicalize(&path).expect("benchmark repository must exist");
+    assert!(root.is_dir(), "benchmark repository must be a directory");
+    let mut picker = FilePicker::new(FilePickerOptions {
+        base_path: root.to_str().expect("UTF-8 repository path").to_owned(),
+        mode: FFFMode::Neovim,
+        watch: false,
+        ..Default::default()
+    })
+    .unwrap();
+    picker.collect_files().unwrap();
+    let count = picker.live_file_count();
+    assert!(count > 0, "benchmark repository must contain files");
+    eprintln!("Indexed {count} files");
 
-    let guard = sp.read().unwrap();
-    let picker = guard.as_ref().unwrap();
+    bench_search_queries(c, &picker);
+    bench_search_thread_scaling(c, &picker);
+    bench_search_result_limits(c, &picker);
+    bench_search_scalability(c, &picker);
+    bench_search_ordering(c, &picker);
+    bench_pagination_performance(c, &picker);
+    bench_grep_search(c, &picker);
+}
 
+fn bench_search_queries(c: &mut Criterion, picker: &FilePicker) {
     let mut group = c.benchmark_group("search");
     group.sample_size(100);
 
@@ -185,19 +78,7 @@ fn bench_search_queries(c: &mut Criterion) {
     group.finish();
 }
 
-/// Benchmark search with different thread counts
-fn bench_search_thread_scaling(c: &mut Criterion) {
-    let (sp, _sf) = match setup_once() {
-        Ok(result) => result,
-        Err(e) => {
-            eprintln!("Skipping thread scaling benchmarks: {}", e);
-            return;
-        }
-    };
-
-    let guard = sp.read().unwrap();
-    let picker = guard.as_ref().unwrap();
-
+fn bench_search_thread_scaling(c: &mut Criterion, picker: &FilePicker) {
     let mut group = c.benchmark_group("thread_scaling");
     group.sample_size(100);
 
@@ -237,19 +118,7 @@ fn bench_search_thread_scaling(c: &mut Criterion) {
     group.finish();
 }
 
-/// Benchmark search with different result limits
-fn bench_search_result_limits(c: &mut Criterion) {
-    let (sp, _sf) = match setup_once() {
-        Ok(result) => result,
-        Err(e) => {
-            eprintln!("Skipping result limit benchmarks: {}", e);
-            return;
-        }
-    };
-
-    let guard = sp.read().unwrap();
-    let picker = guard.as_ref().unwrap();
-
+fn bench_search_result_limits(c: &mut Criterion, picker: &FilePicker) {
     let mut group = c.benchmark_group("result_limits");
     group.sample_size(100);
 
@@ -282,19 +151,7 @@ fn bench_search_result_limits(c: &mut Criterion) {
     group.finish();
 }
 
-/// Benchmark search algorithm performance with queries of varying selectivity
-fn bench_search_scalability(c: &mut Criterion) {
-    let (sp, _sf) = match setup_once() {
-        Ok(result) => result,
-        Err(e) => {
-            eprintln!("Skipping scalability benchmarks: {}", e);
-            return;
-        }
-    };
-
-    let guard = sp.read().unwrap();
-    let picker = guard.as_ref().unwrap();
-
+fn bench_search_scalability(c: &mut Criterion, picker: &FilePicker) {
     if picker.get_files().len() < 1000 {
         eprintln!(
             "Skipping scalability benchmark: need at least 1000 files, got {}",
@@ -342,19 +199,7 @@ fn bench_search_scalability(c: &mut Criterion) {
     group.finish();
 }
 
-/// Benchmark search performance with different ordering modes
-fn bench_search_ordering(c: &mut Criterion) {
-    let (sp, _sf) = match setup_once() {
-        Ok(result) => result,
-        Err(e) => {
-            eprintln!("Skipping ordering benchmarks: {}", e);
-            return;
-        }
-    };
-
-    let guard = sp.read().unwrap();
-    let picker = guard.as_ref().unwrap();
-
+fn bench_search_ordering(c: &mut Criterion, picker: &FilePicker) {
     let mut group = c.benchmark_group("ordering");
     group.sample_size(100);
 
@@ -501,19 +346,7 @@ fn bench_search_ordering(c: &mut Criterion) {
     group.finish();
 }
 
-/// Benchmark pagination: first page vs deep page
-fn bench_pagination_performance(c: &mut Criterion) {
-    let (sp, _sf) = match setup_once() {
-        Ok(result) => result,
-        Err(e) => {
-            eprintln!("Skipping pagination benchmarks: {}", e);
-            return;
-        }
-    };
-
-    let guard = sp.read().unwrap();
-    let picker = guard.as_ref().unwrap();
-
+fn bench_pagination_performance(c: &mut Criterion, picker: &FilePicker) {
     let mut group = c.benchmark_group("pagination");
     group.sample_size(100);
 
@@ -594,19 +427,7 @@ fn bench_pagination_performance(c: &mut Criterion) {
     group.finish();
 }
 
-/// Benchmark grep search via the FilePicker public API
-fn bench_grep_search(c: &mut Criterion) {
-    let (sp, _sf) = match setup_once() {
-        Ok(result) => result,
-        Err(e) => {
-            eprintln!("Skipping grep benchmarks: {}", e);
-            return;
-        }
-    };
-
-    let guard = sp.read().unwrap();
-    let picker = guard.as_ref().unwrap();
-
+fn bench_grep_search(c: &mut Criterion, picker: &FilePicker) {
     let mut group = c.benchmark_group("grep");
     group.sample_size(50);
 
@@ -649,15 +470,5 @@ fn bench_grep_search(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(
-    benches,
-    bench_search_queries,
-    bench_search_thread_scaling,
-    bench_search_result_limits,
-    bench_search_scalability,
-    bench_search_ordering,
-    bench_pagination_performance,
-    bench_grep_search,
-);
-
+criterion_group!(benches, bench_picker);
 criterion_main!(benches);

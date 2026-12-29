@@ -199,7 +199,7 @@ prepare-node: build-e2e sync-js-api
 
 test-bun: prepare-bun
 	cd packages/fff-bun && bun test test/
-	cd packages/pi-fff && bun test --isolate test/
+	cd packages/pi-fff && bun run test
 
 # Same as prepare-bun but puts the compiled binary into the actual npm package location
 prepare-bun-packaged: prepare-bun
@@ -242,7 +242,7 @@ test-bun-compile: prepare-bun-packaged
 	rm -f packages/fff-bun/glob-bench-bin packages/fff-bun/glob-bench-bin.exe
 
 test-node: prepare-node
-	cd packages/fff-node && npm run build && node test/e2e.mjs && node test/watch.mjs
+	cd packages/fff-node && npm run build && npm test
 
 test-js: test-bun test-node
 
