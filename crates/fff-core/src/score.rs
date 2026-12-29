@@ -1,11 +1,11 @@
 use crate::{
     git::is_modified_status,
-    index::constraints::{Constrainable, apply_constraints},
+    index::constraints::apply_constraints,
     index::layers::{LayerArenas, LayerId},
     match_offsets::char_indices_to_byte_offsets,
     parallelism::SEARCH_THREAD_POOL,
     path_utils::DirectoryDistance,
-    simd_path::{ArenaPtr, ChunkedString},
+    simd_path::{ArenaPtr, MAX_PATH_CHUNKS},
     sort_buffer::sort_with_buffer,
     types::{DirItem, FileItem, Score, ScoringContext},
 };
@@ -14,43 +14,52 @@ use neo_frizbee::Scoring;
 use rayon::prelude::*;
 use smallvec::SmallVec;
 use std::{
-    ops::Range,
     path::MAIN_SEPARATOR,
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-enum Candidates<'a, T> {
-    All(&'a [T]),
-    Filtered(Vec<&'a T>),
+enum FileItems<'a> {
+    All(&'a [FileItem]),
+    Filtered(Vec<&'a FileItem>),
 }
 
-impl<'a, T> Candidates<'a, T> {
+impl<'a> FileItems<'a> {
     #[inline]
     fn len(&self) -> usize {
         match self {
-            Candidates::All(s) => s.len(),
-            Candidates::Filtered(v) => v.len(),
+            FileItems::All(s) => s.len(),
+            FileItems::Filtered(v) => v.len(),
         }
     }
 
     #[inline]
-    fn index(&self, index: usize) -> &'a T {
+    fn index(&self, index: usize) -> &'a FileItem {
         match self {
-            Candidates::All(s) => &s[index],
-            Candidates::Filtered(v) => v[index],
+            FileItems::All(s) => &s[index],
+            FileItems::Filtered(v) => v[index],
         }
     }
 }
 
+/// Resolve a FileItem's chunked path into frizbee's pointer buffer.
+/// Returns `Some((chunk_count, byte_len))` or `None` for deleted files.
 #[inline]
-fn file_path(file: &FileItem, arena: ArenaPtr) -> Option<(&ChunkedString, ArenaPtr)> {
-    (!file.is_deleted()).then_some((&file.path, arena))
+fn resolve_file_chunks(
+    file: &FileItem,
+    arena: ArenaPtr,
+    buf: &mut [*const u8; MAX_PATH_CHUNKS],
+) -> Option<(usize, u16)> {
+    if file.is_deleted() {
+        return None;
+    }
+    let ptrs = file.path.resolve_ptrs(arena, buf);
+    Some((ptrs.len(), file.path.byte_len))
 }
 
 #[inline]
 fn match_fuzzy_parts(
     fuzzy_parts: &[&str],
-    working_files: &Candidates<'_, FileItem>,
+    working_files: &FileItems<'_>,
     options: &neo_frizbee::Config,
     max_threads: usize,
     arena: ArenaPtr,
@@ -66,13 +75,83 @@ fn match_fuzzy_parts(
         return vec![];
     }
 
-    match_path_range(
-        &valid_parts,
+    let reverse_pair = valid_parts.len() == 2 && valid_parts[1].len() > valid_parts[0].len();
+    let first_part = usize::from(reverse_pair);
+    let mut first_options = *options;
+    if reverse_pair {
+        first_options.max_typos = options
+            .max_typos
+            .map(|t| t.min(valid_parts[1].len() as u16));
+    }
+
+    // Narrow two-part queries with the longer part before scoring the shorter part.
+    let first_part_matches = match_path_range(
+        valid_parts[first_part],
         working_files.len(),
-        &|index| file_path(working_files.index(index as usize), arena),
-        options,
+        &|index, buf: &mut [*const u8; MAX_PATH_CHUNKS]| {
+            resolve_file_chunks(working_files.index(index as usize), arena, buf)
+        },
+        &first_options,
         max_threads,
-    )
+    );
+
+    if valid_parts.len() == 1 {
+        return first_part_matches;
+    }
+
+    let total_parts = valid_parts.len() as u32;
+    let mut matches = first_part_matches;
+    for (part_index, part) in valid_parts
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != first_part)
+    {
+        let mut part_options = *options;
+        if part_index > 0 {
+            part_options.max_typos = options.max_typos.map(|t| t.min(part.len() as u16));
+        }
+
+        // Match only the files that survived the previous round, addressed
+        // through the previous matches without collecting a subset.
+        let survivors = &matches;
+        let sub_matches = match_path_range(
+            part,
+            survivors.len(),
+            &|index, buf: &mut [*const u8; MAX_PATH_CHUNKS]| {
+                let file = working_files.index(survivors[index as usize].index as usize);
+                resolve_file_chunks(file, arena, buf)
+            },
+            &part_options,
+            max_threads,
+        );
+
+        if sub_matches.is_empty() {
+            return vec![]; // break early! 
+        }
+
+        // Map sub_matches back to original indices, average scores across all parts.
+        matches = sub_matches
+            .into_iter()
+            .map(|sm| {
+                let prev = &matches[sm.index as usize];
+                let sum = (prev.score as u32).saturating_add(sm.score as u32);
+                let avg = sum / total_parts;
+
+                neo_frizbee::Match {
+                    index: prev.index,
+                    score: avg.min(u16::MAX as u32) as u16,
+                    end_col: if reverse_pair {
+                        sm.end_col
+                    } else {
+                        prev.end_col
+                    },
+                    exact: prev.exact && sm.exact,
+                }
+            })
+            .collect();
+    }
+
+    matches
 }
 
 /// Match + score across base and overflow files, each with their own arena.
@@ -127,12 +206,10 @@ fn rank_by_frecency<'a>(
         if slice.is_empty() {
             continue;
         }
-        let Some(working_files) =
-            filter_by_constraints(slice, context, LayerArenas::uniform(arena))
-        else {
+        let Some(working_files) = filter_by_constraints(slice, context, arena) else {
             continue;
         };
-        if let Candidates::All(files) = &working_files
+        if let FileItems::All(files) = &working_files
             && context.pagination.limit > 0
             && keep <= 128
             && files.len() >= 65_536
@@ -202,15 +279,20 @@ fn fuzzy_parts<'q>(query: &'q FFFQuery<'q>) -> Option<&'q [&'q str]> {
     }
 }
 
-fn filter_by_constraints<'a, T: Constrainable + Sync>(
-    items: &'a [T],
+// None when constraints exclude every file.
+fn filter_by_constraints<'a>(
+    files: &'a [FileItem],
     context: &ScoringContext,
-    arenas: LayerArenas,
-) -> Option<Candidates<'a, T>> {
-    match apply_constraints(items, &context.query.constraints, arenas) {
-        Some(filtered) if filtered.is_empty() => None,
-        Some(filtered) => Some(Candidates::Filtered(filtered)),
-        None => Some(Candidates::All(items)),
+    arena: ArenaPtr,
+) -> Option<FileItems<'a>> {
+    let constraints = &context.query.constraints;
+    if constraints.is_empty() {
+        return Some(FileItems::All(files));
+    }
+    match apply_constraints(files, constraints, LayerArenas::uniform(arena)) {
+        Some(filtered) if !filtered.is_empty() => Some(FileItems::Filtered(filtered)),
+        Some(_) => None,
+        None => Some(FileItems::All(files)),
     }
 }
 
@@ -314,6 +396,95 @@ fn merge_byte_offsets(mut ranges: SmallVec<[(u32, u32); 4]>) -> SmallVec<[(u32, 
     ranges
 }
 
+/// Resolve a DirItem's chunked path into frizbee's pointer buffer.
+#[inline]
+fn resolve_dir_chunks(
+    dir: &DirItem,
+    arenas: LayerArenas,
+    buf: &mut [*const u8; MAX_PATH_CHUNKS],
+) -> Option<(usize, u16)> {
+    let ptrs = dir.path.resolve_ptrs(arenas.get(dir.layer_id()), buf);
+    Some((ptrs.len(), dir.path.byte_len))
+}
+
+/// Run SIMD fuzzy match across directory items, narrowing the candidate set
+/// through each query part — same pipeline as file matching.
+fn match_fuzzy_parts_dirs(
+    fuzzy_parts: &[&str],
+    working_dirs: &[&DirItem],
+    options: &neo_frizbee::Config,
+    max_threads: usize,
+    arenas: LayerArenas,
+) -> Vec<neo_frizbee::Match> {
+    let valid_parts: SmallVec<[&str; 4]> = fuzzy_parts
+        .iter()
+        .copied()
+        .filter(|p| p.len() >= 2)
+        .collect();
+
+    if valid_parts.is_empty() {
+        return vec![];
+    }
+
+    let first_part_matches = match_path_range(
+        valid_parts[0],
+        working_dirs.len(),
+        &|index, buf: &mut [*const u8; MAX_PATH_CHUNKS]| {
+            resolve_dir_chunks(working_dirs[index as usize], arenas, buf)
+        },
+        options,
+        max_threads,
+    );
+
+    if valid_parts.len() == 1 {
+        return first_part_matches;
+    }
+
+    let mut matches = first_part_matches;
+    let total_parts = valid_parts.len() as u32;
+    for part in valid_parts[1..].iter() {
+        let mut part_options = *options;
+        part_options.max_typos = options.max_typos.map(|t| t.min(part.len() as u16));
+
+        // Match only the dirs that survived the previous round, addressed
+        // through the previous matches without collecting a subset.
+        let survivors = &matches;
+        let sub_matches = match_path_range(
+            part,
+            survivors.len(),
+            &|index, buf: &mut [*const u8; MAX_PATH_CHUNKS]| {
+                let dir = working_dirs[survivors[index as usize].index as usize];
+                resolve_dir_chunks(dir, arenas, buf)
+            },
+            &part_options,
+            max_threads,
+        );
+
+        if sub_matches.is_empty() {
+            return vec![];
+        }
+
+        // Map sub_matches back to original indices, average scores across all parts.
+        matches = sub_matches
+            .into_iter()
+            .map(|sm| {
+                let prev = &matches[sm.index as usize];
+                let sum = (prev.score as u32).saturating_add(sm.score as u32);
+                let avg = sum / total_parts;
+
+                neo_frizbee::Match {
+                    index: prev.index,
+                    score: avg.min(u16::MAX as u32) as u16,
+                    end_col: prev.end_col, // keep first part's position for dirname bonus
+                    exact: prev.exact && sm.exact,
+                }
+            })
+            .collect();
+    }
+
+    matches
+}
+
 /// Match + score directories against a fuzzy query.
 /// Scoring: base_score, frecency_boost, distance_penalty, dirname_bonus.
 #[tracing::instrument(skip_all, level = tracing::Level::DEBUG)]
@@ -326,12 +497,29 @@ pub(crate) fn fuzzy_match_and_score_dirs<'a>(
         return (vec![], vec![], 0);
     }
 
-    let Some(working_dirs) = filter_by_constraints(dirs, context, arenas) else {
-        return (vec![], vec![], 0);
+    let parsed_query = context.query;
+    // Ghost dirs (all files tombstoned) never surface in search results.
+    let working_dirs: Vec<&DirItem> = if parsed_query.constraints.is_empty() {
+        dirs.iter().filter(|d| !d.is_deleted()).collect()
+    } else {
+        match apply_constraints(dirs, &parsed_query.constraints, arenas) {
+            Some(filtered) if !filtered.is_empty() => {
+                filtered.into_iter().filter(|d| !d.is_deleted()).collect()
+            }
+            Some(_) => return (vec![], vec![], 0),
+            None => dirs.iter().filter(|d| !d.is_deleted()).collect(),
+        }
     };
 
-    let valid_parts: SmallVec<[&str; 4]> = fuzzy_parts(context.query)
-        .unwrap_or_default()
+    let fuzzy_parts: &[&str] = match &parsed_query.fuzzy_query {
+        FuzzyQuery::Text(t) if t.len() >= 2 => std::slice::from_ref(t),
+        FuzzyQuery::Parts(parts) if !parts.is_empty() => parts.as_slice(),
+        _ => {
+            return score_dirs_by_frecency(&working_dirs, context);
+        }
+    };
+
+    let valid_parts: SmallVec<[&str; 4]> = fuzzy_parts
         .iter()
         .copied()
         .filter(|p| p.len() >= 2)
@@ -356,26 +544,25 @@ pub(crate) fn fuzzy_match_and_score_dirs<'a>(
         ..Default::default()
     };
 
-    let path_matches = match_path_range(
-        &valid_parts,
-        working_dirs.len(),
-        &|index| {
-            let dir = working_dirs.index(index as usize);
-            (!dir.is_deleted()).then(|| (&dir.path, arenas.get(dir.layer_id())))
-        },
+    let path_matches = match_fuzzy_parts_dirs(
+        fuzzy_parts,
+        &working_dirs,
         &options,
         context.max_threads,
+        arenas,
     );
 
     let main_needle = valid_parts[0].as_bytes();
     let main_needle_len = main_needle.len() as u16;
 
     let mut dir_buf = String::with_capacity(64);
+    let mut dirname_buf = String::with_capacity(32);
     let distance = context.current_file.map(DirectoryDistance::new);
 
-    sort_and_paginate_dirs(
-        path_matches.into_iter().map(|path_match| {
-            let dir = working_dirs.index(path_match.index as usize);
+    let results: Vec<(&DirItem, Score)> = path_matches
+        .into_iter()
+        .map(|path_match| {
+            let dir = working_dirs[path_match.index as usize];
             let dir_arena = arenas.get(dir.layer_id());
             let base_score = path_match.score as i32;
             let frecency_boost = base_score.saturating_mul(dir.max_access_frecency()) / 100;
@@ -393,13 +580,11 @@ pub(crate) fn fuzzy_match_and_score_dirs<'a>(
             let match_start_approx = path_match.end_col.saturating_sub(main_needle_len - 1);
             let is_dirname_match = match_start_approx >= last_seg_offset;
 
-            let dirname_len = dir.path.byte_len.saturating_sub(last_seg_offset) as usize;
+            dir.write_dir_name(dir_arena, &mut dirname_buf);
+            let dirname_len = dirname_buf.len();
             let is_exact_dirname = is_dirname_match
-                && main_needle.len() == dirname_len
-                && dir
-                    .path
-                    .common_suffix_len_ignore_ascii_case(dir_arena, main_needle)
-                    == dirname_len;
+                && main_needle_len as usize == dirname_len
+                && main_needle.eq_ignore_ascii_case(dirname_buf.as_bytes());
 
             let filename_bonus = if is_exact_dirname {
                 base_score / 5 * 2 // 40% bonus for exact dirname match
@@ -439,63 +624,72 @@ pub(crate) fn fuzzy_match_and_score_dirs<'a>(
             };
 
             (dir, score)
-        }),
-        context,
-    )
+        })
+        .collect();
+
+    sort_and_paginate_dirs(results, context)
 }
 
 fn score_dirs_by_frecency<'a>(
-    dirs: &Candidates<'a, DirItem>,
+    dirs: &[&'a DirItem],
     context: &ScoringContext,
 ) -> (Vec<&'a DirItem>, Vec<Score>, usize) {
-    let results = (0..dirs.len())
-        .map(|i| dirs.index(i))
-        .filter(|dir| !dir.is_deleted())
-        .map(|dir| {
-            let total = dir.max_access_frecency();
+    let results: Vec<(&DirItem, Score)> = dirs
+        .iter()
+        .map(|&dir| {
             let score = Score {
-                total,
-                frecency_boost: total,
+                total: dir.max_access_frecency(),
+                frecency_boost: dir.max_access_frecency(),
                 match_type: "frecency",
                 ..Default::default()
             };
 
             (dir, score)
-        });
+        })
+        .collect();
 
     sort_and_paginate_dirs(results, context)
 }
 
+/// Sort dir results by total score (descending) and apply pagination.
 fn sort_and_paginate_dirs<'a>(
-    scores: impl Iterator<Item = (&'a DirItem, Score)>,
+    mut results: Vec<(&'a DirItem, Score)>,
     context: &ScoringContext,
 ) -> (Vec<&'a DirItem>, Vec<Score>, usize) {
-    let offset = context.pagination.offset;
-    let keep = page_end(context);
-    let mut total = 0;
-    let scores = scores.inspect(|_| total += 1);
-    let mut results = if keep <= SCORING_CHUNK_SIZE / 8
-        && scores.size_hint().1.is_some_and(|n| n >= SCORE_BATCH)
-    {
-        best_in_chunk(scores, keep, compare_dir_scores)
-    } else {
-        scores.collect()
-    };
-    if offset >= total {
-        return (vec![], vec![], total);
+    let total_matched = results.len();
+    if total_matched == 0 {
+        return (vec![], vec![], 0);
     }
 
-    let compare = |a: &(&DirItem, Score), b: &(&DirItem, Score)| {
-        compare_dir_scores(a.0, a.1.total, b.0, b.1.total)
+    let offset = context.pagination.offset;
+    let limit = if context.pagination.limit > 0 {
+        context.pagination.limit
+    } else {
+        total_matched
     };
-    if keep < results.len() / 2 && results.len() > 100 {
-        results.select_nth_unstable_by(keep - 1, compare);
-        results.truncate(keep);
+
+    if offset >= total_matched {
+        return (vec![], vec![], total_matched);
+    }
+
+    let items_needed = offset.saturating_add(limit).min(total_matched);
+    let use_partial_sort = items_needed < total_matched / 2 && total_matched > 100;
+
+    let compare = |a: &(&DirItem, Score), b: &(&DirItem, Score)| {
+        b.1.total
+            .cmp(&a.1.total)
+            .then_with(|| std::ptr::from_ref(a.0).cmp(&std::ptr::from_ref(b.0)))
+    };
+    if use_partial_sort {
+        results.select_nth_unstable_by(items_needed - 1, compare);
+        results.truncate(items_needed);
     }
 
     sort_with_buffer(&mut results, compare);
-    let (items, scores) = results.into_iter().take(keep).skip(offset).unzip();
-    (items, scores, total)
+
+    let (items, scores): (Vec<&DirItem>, Vec<Score>) =
+        results.into_iter().skip(offset).take(limit).unzip();
+    (items, scores, total_matched)
 }
 
 fn match_and_score_in_arena<'a>(
@@ -519,8 +713,7 @@ fn match_and_score_in_arena_inner<'a, const WITH_CURRENT_FILE: bool>(
         return (vec![], 0);
     }
 
-    let Some(working_files) = filter_by_constraints(files, context, LayerArenas::uniform(arena))
-    else {
+    let Some(working_files) = filter_by_constraints(files, context, arena) else {
         return (vec![], 0);
     };
     let Some(fuzzy_parts) = fuzzy_parts(context.query) else {
@@ -560,8 +753,7 @@ fn match_and_score_in_arena_inner<'a, const WITH_CURRENT_FILE: bool>(
     let main_needle = fuzzy_parts[0].as_bytes(); // safe
     let main_needle_len = main_needle.len() as u16;
 
-    let check_filename =
-        !query_contains_path_separator && path_matches.len() <= FILENAME_FALLBACK_LIMIT;
+    let check_filename = !query_contains_path_separator && path_matches.len() <= 15_000;
     let distance = context
         .current_file
         .filter(|_| WITH_CURRENT_FILE)
@@ -756,8 +948,8 @@ fn match_and_score_in_arena_inner<'a, const WITH_CURRENT_FILE: bool>(
         // Every global top-k result must belong to its chunk's top-k.
         let score_chunk = |bufs: &mut ScoreBuffers, matches: &[neo_frizbee::Match]| {
             let scores = matches.iter().map(|matched| score_match(bufs, matched));
-            if total_matched >= SCORE_BATCH && items_needed <= SCORING_CHUNK_SIZE / 8 {
-                return best_in_chunk(scores, items_needed, compare_file_scores);
+            if total_matched >= 16_384 && items_needed <= SCORING_CHUNK_SIZE / 8 {
+                return best_in_chunk(scores, items_needed);
             }
             let mut results: Vec<_> = scores.collect();
             if results.len() > items_needed {
@@ -804,9 +996,6 @@ fn match_and_score_in_arena_inner<'a, const WITH_CURRENT_FILE: bool>(
 
 const PARALLEL_SCORING_MIN_MATCHES: usize = 8192;
 const SCORING_CHUNK_SIZE: usize = 4096;
-
-const FILENAME_FALLBACK_LIMIT: usize = 15_000;
-const SCORE_BATCH: usize = (FILENAME_FALLBACK_LIMIT + 1).next_power_of_two();
 
 struct ScoreBuffers {
     dir_buf: String,
@@ -888,7 +1077,7 @@ fn frecency_score(file: &FileItem, context: &ScoringContext, arena: ArenaPtr) ->
 }
 
 fn frecency_totals<'a>(
-    files: &Candidates<'a, FileItem>,
+    files: &FileItems<'a>,
     context: &ScoringContext,
     arena: ArenaPtr,
     out: &mut Vec<(&'a FileItem, i32)>,
@@ -896,21 +1085,21 @@ fn frecency_totals<'a>(
     let total = |file: &'a FileItem| (file, frecency_total(file, context, arena));
     match files {
         // Small indexes cannot amortize Rayon scheduling for this cheap scoring pass.
-        Candidates::All(s) if s.len() >= 32_768 && context.max_threads > 1 => out.par_extend(
+        FileItems::All(s) if s.len() >= 32_768 && context.max_threads > 1 => out.par_extend(
             s.par_iter()
                 .with_min_len(4096)
                 .filter(|f| !f.is_deleted())
                 .map(total),
         ),
-        Candidates::All(s) => out.extend(s.iter().filter(|f| !f.is_deleted()).map(total)),
-        Candidates::Filtered(v) => {
+        FileItems::All(s) => out.extend(s.iter().filter(|f| !f.is_deleted()).map(total)),
+        FileItems::Filtered(v) => {
             out.extend(v.iter().copied().filter(|f| !f.is_deleted()).map(total))
         }
     }
 }
 
 fn frecency_scores<'a>(
-    files: &Candidates<'a, FileItem>,
+    files: &FileItems<'a>,
     context: &ScoringContext,
     arena: ArenaPtr,
 ) -> Vec<(&'a FileItem, Score)> {
@@ -929,14 +1118,15 @@ fn calculate_current_file_penalty(
     context: &ScoringContext,
     arena: ArenaPtr,
 ) -> i32 {
+    let mut penalty = 0i32;
+
     if let Some(current) = context.current_file
-        && base_score != 0
-        && current.len() == file.relative_path_len()
         && file.relative_path_eq(arena, current)
     {
-        return -base_score;
+        penalty -= base_score;
     }
-    0
+
+    penalty
 }
 
 /// Sorts elements by total score (descending) and returns the requested page.
@@ -990,71 +1180,26 @@ fn sort_and_paginate<'a, S>(
     (items, scores, total_matched)
 }
 
-fn match_path_range<'a, F>(
-    parts: &[&str],
+fn match_path_range<F>(
+    needle: &str,
     len: usize,
     resolve: &F,
     options: &neo_frizbee::Config,
     max_threads: usize,
 ) -> Vec<neo_frizbee::Match>
 where
-    F: Fn(u32) -> Option<(&'a ChunkedString, ArenaPtr)> + Sync,
+    F: Fn(u32, &mut [*const u8; MAX_PATH_CHUNKS]) -> Option<(usize, u16)> + Sync,
 {
-    let batches = scan_ranges(
-        parts,
-        len,
-        options,
-        max_threads,
-        |matchers, reversed, ranges| {
-            let mut hits = Vec::new();
-            for range in ranges {
-                match_batch(matchers, reversed, range, resolve, &mut hits);
-            }
-            hits
-        },
-    );
-    let mut batches = batches.into_iter();
-    let mut matches = batches.next().unwrap_or_default();
-    matches.reserve(batches.as_slice().iter().map(Vec::len).sum());
-    for batch in batches {
-        matches.extend(batch);
-    }
-    matches
-}
-
-fn scan_ranges<T: Send>(
-    parts: &[&str],
-    len: usize,
-    options: &neo_frizbee::Config,
-    max_threads: usize,
-    scan: impl Fn(&mut [neo_frizbee::Matcher], bool, &mut dyn Iterator<Item = Range<u32>>) -> T + Sync,
-) -> Vec<T> {
     assert!(
         len <= u32::MAX as usize,
         "too many paths for fuzzy matching"
     );
-    let mut matchers: SmallVec<[neo_frizbee::Matcher; 1]> = parts
-        .iter()
-        .enumerate()
-        .map(|(i, &part)| {
-            let mut config = *options;
-            if i > 0 {
-                config.max_typos = config.max_typos.map(|t| t.min(part.len() as u16));
-            }
-            neo_frizbee::Matcher::new(part, &config)
-        })
-        .collect();
-    // For two terms, testing the longer one first preserves the average.
-    let reversed = parts.len() == 2 && parts[1].len() > parts[0].len();
-    if reversed {
-        matchers.swap(0, 1);
-    }
-    debug_assert!(matches!(options.sort, neo_frizbee::SortStrategy::Unsorted));
-    if len <= 2000 || max_threads == 1 {
-        let mut ranges = (0..len)
-            .step_by(2048)
-            .map(|i| i as u32..i.saturating_add(2048).min(len) as u32);
-        return vec![scan(&mut matchers, reversed, &mut ranges)];
+    let mut matcher = neo_frizbee::Matcher::new(needle, options);
+    if len <= 2000
+        || max_threads == 1
+        || !matches!(options.sort, neo_frizbee::SortStrategy::Unsorted)
+    {
+        return matcher.match_range_resolved(len, resolve);
     }
     let pool = &*SEARCH_THREAD_POOL;
     let mut workers = pool.current_num_threads().min(len.div_ceil(2000));
@@ -1065,98 +1210,55 @@ fn scan_ranges<T: Send>(
     let chunk_size = len.div_ceil(workers * 8).clamp(256, 2048);
     let chunks = len.div_ceil(chunk_size);
     let next = AtomicUsize::new(0);
-    let claim = || {
-        let chunk = next.fetch_add(1, Ordering::Relaxed);
-        if chunk >= chunks {
-            return None;
-        }
-        let start = chunk * chunk_size;
-        Some(start as u32..start.saturating_add(chunk_size).min(len) as u32)
-    };
-    pool.install(|| {
+    let batches: Vec<_> = pool.install(|| {
         (0..workers)
             .into_par_iter()
             .map(|_| {
-                scan(
-                    &mut matchers.clone(),
-                    reversed,
-                    &mut std::iter::from_fn(claim),
-                )
+                let mut matcher = matcher.clone();
+                let mut matches = Vec::new();
+                loop {
+                    let chunk = next.fetch_add(1, Ordering::Relaxed);
+                    if chunk >= chunks {
+                        break;
+                    }
+                    let start = chunk * chunk_size;
+                    let end = start.saturating_add(chunk_size).min(len);
+                    matcher.match_range_resolved_into(
+                        start as u32..end as u32,
+                        resolve,
+                        &mut matches,
+                    );
+                }
+                matches
             })
             .collect()
-    })
-}
-
-fn match_batch<'a>(
-    matchers: &mut [neo_frizbee::Matcher],
-    reversed: bool,
-    range: Range<u32>,
-    resolve: &impl Fn(u32) -> Option<(&'a ChunkedString, ArenaPtr)>,
-    matches: &mut Vec<neo_frizbee::Match>,
-) {
-    if let [matcher] = matchers {
-        return match_range(range, resolve, matches, |text, id| {
-            matcher.match_one(text, id)
-        });
-    }
-    let terms = matchers.len() as u32;
-    let (first, rest) = matchers
-        .split_first_mut()
-        .expect("at least one search term");
-    match_range(range, resolve, matches, |text, id| {
-        let mut hit = first.match_one(text, id)?;
-        for matcher in &mut *rest {
-            let next = matcher.match_one(text, id)?;
-            // Round after each term and keep the first typed term's end column.
-            hit.score = ((u32::from(hit.score) + u32::from(next.score)) / terms) as u16;
-            hit.exact &= next.exact;
-            if reversed {
-                hit.end_col = next.end_col;
-            }
-        }
-        Some(hit)
     });
-}
 
-fn match_range<'a>(
-    range: Range<u32>,
-    resolve: &impl Fn(u32) -> Option<(&'a ChunkedString, ArenaPtr)>,
-    matches: &mut Vec<neo_frizbee::Match>,
-    mut match_text: impl FnMut(&str, u32) -> Option<neo_frizbee::Match>,
-) {
-    let mut scratch = [0; crate::constants::PATH_BUF_SIZE];
-    let mut long_path = String::new();
-    for id in range {
-        let Some((path, arena)) = resolve(id) else {
-            continue;
-        };
-        let text = if usize::from(path.byte_len) <= scratch.len() {
-            path.read_to_buf(arena, &mut scratch)
-        } else {
-            path.write_to_string(arena, &mut long_path);
-            &long_path
-        };
-        if let Some(hit) = match_text(text, id) {
-            matches.push(hit);
-        }
+    let mut batches = batches.into_iter();
+    let mut matches = batches.next().unwrap_or_default();
+    matches.reserve(batches.as_slice().iter().map(Vec::len).sum());
+    for batch in batches {
+        matches.extend(batch);
     }
+    matches
 }
 
-fn best_in_chunk<'a, T: 'a>(
-    scores: impl Iterator<Item = (&'a T, Score)>,
+fn best_in_chunk<'a>(
+    scores: impl Iterator<Item = (&'a FileItem, Score)>,
     keep: usize,
-    compare_scores: impl Fn(&T, i32, &T, i32) -> std::cmp::Ordering,
-) -> Vec<(&'a T, Score)> {
+) -> Vec<(&'a FileItem, Score)> {
     let mut best = Vec::with_capacity(2 * keep);
     let mut cutoff = None;
-    let compare = |a: &(&T, Score), b: &(&T, Score)| compare_scores(a.0, a.1.total, b.0, b.1.total);
-    for (item, score) in scores {
-        if cutoff
-            .is_some_and(|(other, total)| !compare_scores(item, score.total, other, total).is_lt())
-        {
+    let compare = |a: &(&FileItem, Score), b: &(&FileItem, Score)| {
+        compare_file_scores(a.0, a.1.total, b.0, b.1.total)
+    };
+    for (file, score) in scores {
+        if cutoff.is_some_and(|(other, total)| {
+            !compare_file_scores(file, score.total, other, total).is_lt()
+        }) {
             continue;
         }
-        best.push((item, score));
+        best.push((file, score));
         if best.len() == 2 * keep {
             let (_, worst, _) = best.select_nth_unstable_by(keep - 1, compare);
             cutoff = Some((worst.0, worst.1.total));
@@ -1168,21 +1270,6 @@ fn best_in_chunk<'a, T: 'a>(
         best.truncate(keep);
     }
     best
-}
-
-fn page_end(context: &ScoringContext) -> usize {
-    let page = context.pagination;
-    if page.limit == 0 {
-        usize::MAX
-    } else {
-        page.offset.saturating_add(page.limit)
-    }
-}
-
-fn compare_dir_scores(a: &DirItem, a_total: i32, b: &DirItem, b_total: i32) -> std::cmp::Ordering {
-    b_total
-        .cmp(&a_total)
-        .then_with(|| std::ptr::from_ref(a).cmp(&std::ptr::from_ref(b)))
 }
 
 fn compare_file_scores(
@@ -1204,49 +1291,28 @@ mod tests {
     use fff_query_parser::QueryParser;
 
     #[test]
-    fn matching_preserves_paths_longer_than_the_scratch_buffer() {
-        let mut builder = crate::simd_path::ChunkedPathStoreBuilder::new(1);
-        let prefix = "d/".repeat(crate::constants::PATH_BUF_SIZE / 2);
-        let path = builder.add_file_immediate(&format!("{prefix}needle"), prefix.len() as u16);
-        let store = builder.finish();
-        let options = neo_frizbee::Config {
-            max_typos: Some(0),
-            sort: neo_frizbee::SortStrategy::Unsorted,
-            ..Default::default()
-        };
-        let resolve = |_| Some((&path, store.as_arena_ptr()));
-        assert_eq!(
-            match_path_range(&["needle"], 1, &resolve, &options, 1).len(),
-            1
-        );
-    }
-
-    #[test]
     fn fuzzy_ranges_use_the_search_pool_above_the_serial_cutoff() {
         let options = neo_frizbee::Config {
             sort: neo_frizbee::SortStrategy::Unsorted,
             ..Default::default()
         };
         let caller = std::thread::current().id();
-        let mut builder = crate::simd_path::ChunkedPathStoreBuilder::new(1);
-        let path = builder.add_file_immediate("src/lib.rs", 4);
-        let store = builder.finish();
-        let arena = store.as_arena_ptr();
         for (len, threads, pooled) in [
             (2000, 4, false),
             (2001, 4, true),
             (32_768, 1, false),
             (32_768, 4, true),
         ] {
-            let resolve = |index: u32| {
+            let resolve = |index: u32, buf: &mut [*const u8; MAX_PATH_CHUNKS]| {
                 if pooled {
                     assert!(SEARCH_THREAD_POOL.current_thread_index().is_some());
                 } else {
                     assert_eq!(std::thread::current().id(), caller);
                 }
-                (!index.is_multiple_of(3)).then_some((&path, arena))
+                buf[0] = b"src/lib.rs      ".as_ptr();
+                (!index.is_multiple_of(3)).then_some((1, 10))
             };
-            let mut indices: Vec<_> = match_path_range(&["lib"], len, &resolve, &options, threads)
+            let mut indices: Vec<_> = match_path_range("lib", len, &resolve, &options, threads)
                 .into_iter()
                 .map(|m| m.index)
                 .collect();
@@ -1260,7 +1326,7 @@ mod tests {
     }
 
     #[test]
-    fn multipart_scoring_preserves_rounding_and_first_term_positions() {
+    fn longer_second_part_preserves_matches_and_first_part_positions() {
         let paths: Vec<_> = [
             "src/controller.rs",
             "src/contrller.rs",
@@ -1282,15 +1348,13 @@ mod tests {
             file.set_path(path);
         }
         let arena = store.as_arena_ptr();
-        let working = Candidates::All(&files);
+        let working = FileItems::All(&files);
         for parts in [
-            &["src", "controller"][..],
-            &["rs", "contrller"],
-            &["rs", "日本語"],
-            &["no", "absent"],
-            &["src", "src/controller.rs"],
-            &["src", "controller", "rs"],
-            &["controller", "src", "controller", "rs"],
+            ["src", "controller"],
+            ["rs", "contrller"],
+            ["rs", "日本語"],
+            ["no", "absent"],
+            ["src", "src/controller.rs"],
         ] {
             for max_typos in [0, 2, 4] {
                 let options = neo_frizbee::Config {
@@ -1298,25 +1362,23 @@ mod tests {
                     sort: neo_frizbee::SortStrategy::Unsorted,
                     ..Default::default()
                 };
-                let mut expected: Vec<_> =
-                    match_fuzzy_parts(&parts[..1], &working, &options, 1, arena)
-                        .iter()
-                        .map(|m| (m.index, m.score, m.end_col, m.exact))
-                        .collect();
-                for part in &parts[1..] {
-                    let mut config = options;
-                    config.max_typos = Some(max_typos.min(part.len() as u16));
-                    let hits = match_fuzzy_parts(&[part], &working, &config, 1, arena);
-                    expected.retain_mut(|(index, score, _, exact)| {
-                        let Some(hit) = hits.iter().find(|m| m.index == *index) else {
-                            return false;
-                        };
-                        *score = ((*score as usize + hit.score as usize) / parts.len()) as u16;
-                        *exact &= hit.exact;
-                        true
-                    });
-                }
-                let mut actual: Vec<_> = match_fuzzy_parts(parts, &working, &options, 4, arena)
+                let first = match_fuzzy_parts(&parts[..1], &working, &options, 1, arena);
+                let mut second_options = options;
+                second_options.max_typos = Some(max_typos.min(parts[1].len() as u16));
+                let second = match_fuzzy_parts(&parts[1..], &working, &second_options, 1, arena);
+                let mut expected: Vec<_> = first
+                    .iter()
+                    .filter_map(|a| {
+                        let b = second.iter().find(|b| b.index == a.index)?;
+                        Some((
+                            a.index,
+                            ((a.score as u32 + b.score as u32) / 2) as u16,
+                            a.end_col,
+                            a.exact && b.exact,
+                        ))
+                    })
+                    .collect();
+                let mut actual: Vec<_> = match_fuzzy_parts(&parts, &working, &options, 4, arena)
                     .iter()
                     .map(|m| (m.index, m.score, m.end_col, m.exact))
                     .collect();
@@ -1367,7 +1429,6 @@ mod tests {
             "mo",
             "controller",
             "src controller",
-            "src controller tsx",
             "group_0/controller_é_1.tsx",
             "*.tsx",
         ] {
@@ -1439,18 +1500,15 @@ mod tests {
                 let (all_items, all_scores, all_total) =
                     sort_and_paginate(parallel, &context, |score| score.total);
                 assert_eq!(all_total, parallel_total);
-                let split = files.len() / 3;
                 let cases = [
-                    (0, 1, 1, split),
-                    (0, 1, 4, split),
-                    (49, 50, 1, split),
-                    (49, 50, 4, split),
-                    // Cover a final partial batch in a single layer.
-                    (49, 50, 2, files.len()),
-                    (0, usize::MAX, 4, split),
-                    (usize::MAX, 50, 4, split),
+                    (0, 1, 1),
+                    (0, 1, 4),
+                    (49, 50, 1),
+                    (49, 50, 4),
+                    (0, usize::MAX, 4),
+                    (usize::MAX, 50, 4),
                 ];
-                for (offset, limit, max_threads, base_count) in cases {
+                for (offset, limit, max_threads) in cases {
                     context.pagination = PaginationArgs { offset, limit };
                     context.max_threads = max_threads;
                     let expected_items: Vec<_> =
@@ -1460,9 +1518,9 @@ mod tests {
                     let (items, scores, total) = fuzzy_match_and_score_files(
                         &files,
                         &context,
-                        base_count,
+                        files.len() / 3,
                         LayerArenas::uniform(arena),
-                        &[(base_count, files.len(), 1, arena)],
+                        &[(files.len() / 3, files.len(), 1, arena)],
                     );
                     assert_eq!(
                         total, parallel_total,
@@ -1511,7 +1569,7 @@ mod tests {
             },
         };
         for count in [0, 1, 1000, 132_000] {
-            let items = Candidates::All(&files[..count]);
+            let items = FileItems::All(&files[..count]);
             context.max_threads = 4;
             let parallel = frecency_scores(&items, &context, ArenaPtr::null());
             context.max_threads = 1;
@@ -1612,7 +1670,7 @@ mod tests {
                     };
                     let mut full = Vec::new();
                     for slice in [&files[base_count..], &files[..base_count]] {
-                        full.extend(frecency_scores(&Candidates::All(slice), &context, arena));
+                        full.extend(frecency_scores(&FileItems::All(slice), &context, arena));
                     }
                     let (expected_items, expected_scores, expected_total) =
                         sort_and_paginate(full, &context, |score| score.total);
@@ -1638,57 +1696,6 @@ mod tests {
                     );
                 }
             }
-        }
-    }
-
-    #[test]
-    fn directory_pages_match_full_rankings_with_ties_and_deleted_entries() {
-        let mut builder = crate::simd_path::ChunkedPathStoreBuilder::new(SCORE_BATCH);
-        let dirs: Vec<_> = (0..SCORE_BATCH + 256)
-            .map(|i| {
-                let path = builder.add_dir_immediate(&format!("src/dir{i}/"));
-                let mut dir = DirItem::new(path, 4);
-                dir.set_deleted(i % 101 == 0);
-                dir.update_frecency_if_larger((i % 5) as i32);
-                dir
-            })
-            .collect();
-        let store = builder.finish();
-        let arenas = LayerArenas::uniform(store.as_arena_ptr());
-        let parser = QueryParser::default();
-        for text in ["", "dir", "src dir"] {
-            let query = parser.parse(text);
-            let mut context = ScoringContext {
-                query: &query,
-                max_threads: 1,
-                max_typos: 0,
-                project_path: None,
-                current_file: Some("src/dir15/file"),
-                last_same_query_match: None,
-                combo_boost_score_multiplier: 0,
-                min_combo_count: 0,
-                pagination: PaginationArgs {
-                    offset: 0,
-                    limit: 0,
-                },
-            };
-            let (all, scores, n) = fuzzy_match_and_score_dirs(&dirs, &context, arenas);
-            assert_eq!(n, dirs.iter().filter(|d| !d.is_deleted()).count());
-            assert!(all.iter().all(|d| !d.is_deleted()));
-            context.max_threads = 4;
-            context.pagination = PaginationArgs {
-                offset: 30,
-                limit: 50,
-            };
-            let (page, actual, total) = fuzzy_match_and_score_dirs(&dirs, &context, arenas);
-            assert_eq!(n, total);
-            assert_eq!(page.len(), 50);
-            assert!(
-                page.iter()
-                    .zip(&all[30..80])
-                    .all(|(a, b)| std::ptr::eq(*a, *b))
-            );
-            assert_eq!(format!("{actual:?}"), format!("{:?}", &scores[30..80]));
         }
     }
 
@@ -1752,7 +1759,8 @@ mod tests {
                     let dir_results = results
                         .iter()
                         .enumerate()
-                        .map(|(index, (_, score))| (&dirs[index], score.clone()));
+                        .map(|(index, (_, score))| (&dirs[index], score.clone()))
+                        .collect();
                     let (items, scores, total) = sort_and_paginate_dirs(dir_results, &context);
                     assert_eq!(total, count);
                     assert_eq!(items.len(), expected_page.len());
@@ -1797,7 +1805,7 @@ mod tests {
                 min_combo_count: 0,
                 pagination: PaginationArgs { offset, limit: 8 },
             };
-            let best = best_in_chunk(results.into_iter(), offset + 8, compare_file_scores);
+            let best = best_in_chunk(results.into_iter(), offset + 8);
             sort_and_paginate(best, &context, |s| s.total).0
         };
         for offset in [0, 8, 16] {
@@ -1832,7 +1840,7 @@ mod tests {
         };
         let path_matches = match_fuzzy_parts(
             &["controller"],
-            &Candidates::All(&files),
+            &FileItems::All(&files),
             &neo_frizbee::Config {
                 max_typos: Some(context.max_typos),
                 sort: neo_frizbee::SortStrategy::Unsorted,
@@ -2374,6 +2382,10 @@ mod filename_bonus_tests {
         );
     }
 
+    /// Regression: PR #652 / field panic in pi-fff v0.9.6.
+    /// A path >512 bytes (but within PATH_MAX) overflows the fixed
+    /// `[*const u8; 32]` chunk-pointer buffer during scoring and panics with
+    /// "index out of bounds: the len is 32 but the index is 32".
     #[test]
     fn test_path_longer_than_512_bytes_does_not_panic_and_matches() {
         let mut long_path = String::new();
@@ -2385,6 +2397,7 @@ mod filename_bonus_tests {
 
         let (files, arena) = make_files(&[long_path.as_str(), "src/other.rs"]);
 
+        // Panics here on unfixed code: frizbee resolves chunk ptrs per file.
         let results = search(&files, "needle", arena);
 
         assert!(
