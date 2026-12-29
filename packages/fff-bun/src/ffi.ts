@@ -38,6 +38,7 @@ import type {
   WatchEventKind,
 } from "./fff-api";
 import { createGrepCursor, definitionModeToInt, err } from "./fff-api";
+import { createLibraryPathResolver, shouldUseEmbeddedLibrary } from "./library-path";
 
 /** Grep mode constants matching the C API (u8). */
 const GREP_MODE_PLAIN = 0;
@@ -374,7 +375,21 @@ type FFFLibrary = ReturnType<typeof dlopen<typeof ffiDefinition>>;
 
 let lib: FFFLibrary | null = null;
 let mappedLib: ReturnType<typeof dlopen<typeof mappedDefinition>> | null = null;
-let resolvedLibraryPath: string | null = null;
+
+// Resolve once so both FFI tables dlopen the same native library.
+const libraryPath = createLibraryPathResolver(() => {
+  const isEmbedded = shouldUseEmbeddedLibrary(
+    embeddedLibPath,
+    process.platform,
+    process.env.FFF_C_LIB,
+  );
+  const binaryPath = isEmbedded ? embeddedLibPath : (findBinary() ?? embeddedLibPath);
+  if (!binaryPath) {
+    throw new Error(libNotFoundMessage());
+  }
+
+  return binaryPath;
+});
 
 /**
  * Load the native library
@@ -385,21 +400,6 @@ function loadLibrary(): FFFLibrary {
 
 function mappedLibrary() {
   return (mappedLib ??= dlopen(libraryPath(), mappedDefinition));
-}
-
-function libraryPath(): string {
-  if (resolvedLibraryPath) return resolvedLibraryPath;
-  const isEmbedded =
-    (embeddedLibPath?.includes("$bunfs") ?? false) &&
-    // FFF_C_LIB overrides the embedded copy on FreeBSD, even when set after import.
-    !(process.platform === "freebsd" && process.env.FFF_C_LIB);
-  const binaryPath = isEmbedded ? embeddedLibPath : (findBinary() ?? embeddedLibPath);
-  if (!binaryPath) {
-    throw new Error(libNotFoundMessage());
-  }
-
-  resolvedLibraryPath = binaryPath;
-  return binaryPath;
 }
 
 function libNotFoundMessage(): string {
