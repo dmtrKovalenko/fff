@@ -814,6 +814,44 @@ fn ambiguous_batch_falls_back_to_remove_and_create() {
     assert_eq!(received.len(), 4, "{received:?}");
 }
 
+// #980: exists/is_dir follow links, so a directory symlink was queued as a new
+// dir (and later walked) and a file symlink was indexed. Scans skip both when
+// follow_symlinks is off. A real directory in the same tree must still be queued.
+#[cfg(unix)]
+#[test]
+fn symlink_created_while_watching_is_not_indexed() {
+    let f = Fixture::new();
+    f.write("outside/marker.txt", "hidden");
+    f.write("known/src/main.rs", "fn main() {}");
+    f.write(".ignore", "/outside/\n");
+    f.index();
+
+    std::os::unix::fs::symlink(f.path("outside"), f.path("known/link")).unwrap();
+    let (_, new_dirs) = f.feed_with_new_dirs([create(f.path("known/link"))]);
+    assert!(
+        new_dirs.is_empty(),
+        "directory symlink must not be walked: {new_dirs:?}"
+    );
+
+    std::os::unix::fs::symlink(f.path("known/src/main.rs"), f.path("known/file_link.rs")).unwrap();
+    f.feed([create(f.path("known/file_link.rs"))]);
+    assert!(
+        !f.is_indexed("known/file_link.rs"),
+        "file symlink must not be indexed"
+    );
+
+    std::fs::create_dir(f.path("known/real")).unwrap();
+    let (_, new_dirs) = f.feed_with_new_dirs([event(
+        EventKind::Create(CreateKind::Folder),
+        f.path("known/real"),
+    )]);
+    assert_eq!(
+        new_dirs,
+        vec![f.path("known/real")],
+        "a real directory must still be queued"
+    );
+}
+
 struct Fixture {
     base: PathBuf,
     picker: SharedFilePicker,
