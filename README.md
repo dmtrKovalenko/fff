@@ -113,7 +113,7 @@ make bench-cli CLI_ARGS='--sample 100 --trials 6'
 
 The parity check compares indexed and on-demand searches with stock ripgrep after each edit. It checks NUL-delimited paths as bytes, including duplicates, plus ordered output, JSON records, diagnostics and exit codes. Only JSON timing fields are discarded. A failure reports the seed, edit, command and examples of missing or extra paths. The check requires evidence of pruning before and after the edits. Fuzzy fallback and declaration filtering are off because they change which matches to return.
 
-Add `--corpus DIR` to check a directory without editing it. The check compares `--files`, then verifies that a search for any byte finds every nonempty listed file, including binaries. It also tries up to 64 printable byte pairs from the files and reports how many distinct paths turn up while the index skips other files. Keep the directory unchanged during the check. Use `--corpus` alone for the cached Rust sources. All edits still happen in a separate temporary tree.
+Add `--corpus DIR` to check a directory without editing it. The check compares `--files`, then matches the first byte of every nonempty listed file, including binaries. It also tries up to 64 printable byte pairs from the files and reports how many distinct paths turn up while the index skips other files. Keep the directory unchanged during the check. Use `--corpus` alone for the cached Rust sources. All edits still happen in a separate temporary tree.
 
 The mutation check builds one defective version at a time. A defect counts as detected only when the CLI returns different files. Crashes, build failures and undetected defects fail the check. Linux CI runs both checks.
 

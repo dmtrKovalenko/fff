@@ -180,10 +180,10 @@ def check_corpus(run):
         if not listed:
             raise RuntimeError("no files listed in corpus")
         nonempty = {p for p in listed if (run.root / os.fsdecode(p)).stat().st_size}
-        found = run.check_files(["-l", "-0", "-a", "-U", "--encoding=none", "(?s-u:.)", "."])
+        found = run.check_files(["-l", "-0", "-a", "-U", "--encoding=none", r"\A(?s-u:.)", "."])
         if found != nonempty:
             raise RuntimeError(
-                f"all-byte scan disagrees with file sizes: {sorted(found ^ nonempty)[:4]!r}"
+                f"first-byte matches disagree with file sizes: {sorted(found ^ nonempty)[:4]!r}"
             )
 
         covered = set()
