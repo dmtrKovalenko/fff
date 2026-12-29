@@ -96,8 +96,9 @@ impl ScmBackend {
         ".git"
     }
 
+    // No index.lock: a plain `git status` takes and drops it; real writes rename it onto index.
     pub(crate) fn status_metadata_changed(self, path: &Path) -> bool {
-        matches!(path.to_str(), Some("index" | "index.lock" | "HEAD"))
+        matches!(path.to_str(), Some("index" | "HEAD"))
             || path == Path::new("logs/HEAD")
             || matches!(
                 path.file_name().and_then(|n| n.to_str()),
