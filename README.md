@@ -96,6 +96,25 @@ These options work with or without an index. `--fff-definitions` uses FFF's lang
 
 The [CLI source](./crates/fff-rg/) includes the published ripgrep crate and its [MIT license](./crates/fff-rg/vendor/LICENSE-MIT). The build checks the archive checksum and applies a [small patch](./crates/fff-rg/vendor/fff.patch) to the upstream driver and tests. `make test-cli` runs the bundled ripgrep suite and FFF integration tests.
 
+### Compare with stock ripgrep
+
+The [comparison tools](./crates/fff-rg/checks/) use Unix and Python 3.12+. They build a separate, unmodified ripgrep from the pinned crate and its lockfile. To use an installed ripgrep of the same version with PCRE2, pass `CLI_ARGS='--rg /path/to/rg'`.
+
+```sh
+make test-cli-parity    # edit a temporary tree while its picker stays live
+make test-cli-mutants   # also introduce deliberate bugs in temporary source copies
+make bench-cli         # compare warm searches on cached Rust sources
+
+make test-cli-parity CLI_ARGS='--seed 12345 --seeds 10 --steps 100'
+make bench-cli CLI_ARGS='--corpus . --pattern FilePicker --pattern fn'
+```
+
+The parity check compares indexed and on-demand searches with stock ripgrep after each edit. It checks NUL-delimited paths as bytes, including duplicates, plus ordered output, JSON records, diagnostics and exit codes. Only JSON timing fields are discarded. A failure reports the seed, edit, command and examples of missing or extra paths. The check requires evidence of pruning before and after the edits. Fuzzy fallback and declaration filtering are off because they change which matches to return.
+
+The mutation check builds one defective version at a time. A defect counts as detected only when the CLI returns different files. Crashes, build failures and undetected defects fail the check. Linux CI runs both checks.
+
+The benchmark reads the supplied corpus without editing it. It varies execution order, compares file lists on every run and reports index startup separately. The gain depends on how many reads the index avoids. `--files` uses ripgrep's own directory walk.
+
 </details>
 
 <details id="mcp-server">

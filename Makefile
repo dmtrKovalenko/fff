@@ -48,7 +48,7 @@ sync-js-api-check:
 build: build-nvim
 	PCRE2_SYS_STATIC=1 cargo build --release --workspace --exclude fff-nvim --no-default-features --features zlob,fff-rg/pcre2
 
-.PHONY: build-cli build-rg test-cli
+.PHONY: build-cli build-rg test-cli test-cli-parity test-cli-mutants bench-cli
 build-cli:
 	PCRE2_SYS_STATIC=1 cargo build --locked --release -p fff-rg
 
@@ -64,6 +64,13 @@ build-rg: build-cli
 
 test-cli:
 	cargo test --locked -p fff-rg
+
+test-cli-parity: CLI_CHECK = parity
+test-cli-mutants: CLI_CHECK = mutants
+bench-cli: CLI_CHECK = bench
+test-cli-parity test-cli-mutants bench-cli: build-rg
+	python3 -B crates/fff-rg/checks $(CLI_CHECK) \
+		--fff "$${CARGO_TARGET_DIR:-target}$${CARGO_BUILD_TARGET:+/$$CARGO_BUILD_TARGET}/rg-shim/rg" $(CLI_ARGS)
 
 build-nvim:
 	cargo build --release -p fff-nvim --no-default-features --features $(NVIM_FEATURES)
