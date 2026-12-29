@@ -72,9 +72,6 @@ impl std::fmt::Debug for SimdChunk {
 
 pub use crate::constants::PATH_BUF_SIZE;
 
-/// Chunk pointer capacity needed for the longest path the platform allows.
-pub(crate) const MAX_PATH_CHUNKS: usize = PATH_BUF_SIZE.div_ceil(SIMD_CHUNK_BYTES);
-
 /// A path stored as a run of chunk indices in the owning store's flat index
 /// table. 8 bytes; every read needs the store's `ArenaPtr`.
 #[derive(Clone, PartialEq, Eq)]
@@ -194,16 +191,6 @@ impl ChunkedString {
     #[inline]
     pub fn index_offset(&self) -> u32 {
         self.index_offset
-    }
-
-    #[inline]
-    pub fn resolve_ptrs<'a>(&self, arena: ArenaPtr, buf: &'a mut [*const u8]) -> &'a [*const u8] {
-        let indices = self.indices(arena);
-        let count = indices.len().min(buf.len());
-        for (slot, &idx) in buf.iter_mut().zip(&indices[..count]) {
-            *slot = arena.chunk_ptr(idx);
-        }
-        &buf[..count]
     }
 
     #[inline]
@@ -761,67 +748,6 @@ mod tests {
         assert_eq!(s, "Cargo.toml");
         let mut buf = [0u8; 512];
         assert_eq!(cs.read_to_buf(arena, &mut buf), "Cargo.toml");
-    }
-
-    #[test]
-    fn test_chunked_string_resolve_ptrs() {
-        let (store, strings, _files) = build_test_store(&["src/components/Button.tsx"]);
-        let arena = store.as_arena_ptr();
-        let cs = &strings[0];
-
-        let mut ptrs = [std::ptr::null::<u8>(); MAX_PATH_CHUNKS];
-        let resolved = cs.resolve_ptrs(arena, &mut ptrs);
-        assert_eq!(resolved.len(), 2); // 25 bytes = 2 chunks
-
-        // Verify we can read back the bytes
-        let mut reconstructed = Vec::new();
-        for (i, &ptr) in resolved.iter().enumerate() {
-            let chunk = unsafe { std::slice::from_raw_parts(ptr, SIMD_CHUNK_BYTES) };
-            let start = i * SIMD_CHUNK_BYTES;
-            let take = SIMD_CHUNK_BYTES.min(25 - start);
-            reconstructed.extend_from_slice(&chunk[..take]);
-        }
-        assert_eq!(
-            std::str::from_utf8(&reconstructed).unwrap(),
-            "src/components/Button.tsx"
-        );
-    }
-
-    #[test]
-    fn test_resolve_ptrs_path_exceeding_512_bytes() {
-        // Regression: a fixed 32-ptr buffer covered only 512 bytes while
-        // PATH_BUF_SIZE (libc::PATH_MAX) allows longer paths, panicking with
-        // "index out of bounds: the len is 32 but the index is 32"
-        let mut path = String::new();
-        while path.len() < 600 {
-            path.push_str("deeply_nested_directory_segment/");
-        }
-        path.push_str("needle_file.rs");
-        assert!(path.len() > 512 && path.len() < PATH_BUF_SIZE);
-
-        let (store, strings, _files) = build_test_store(&[path.as_str()]);
-        let arena = store.as_arena_ptr();
-        let cs = &strings[0];
-        assert!(cs.chunk_count() > 32, "path must span more than 32 chunks");
-
-        let mut ptrs = [std::ptr::null::<u8>(); MAX_PATH_CHUNKS];
-        let resolved = cs.resolve_ptrs(arena, &mut ptrs);
-
-        // Truncation is not acceptable either: it silently drops the tail of
-        // the path (including the filename here) from fuzzy matching.
-        assert_eq!(
-            resolved.len(),
-            cs.chunk_count(),
-            "resolve_ptrs must resolve every chunk of a PATH_MAX-legal path"
-        );
-
-        let total = cs.byte_len as usize;
-        let mut reconstructed = Vec::with_capacity(total);
-        for (i, &ptr) in resolved.iter().enumerate() {
-            let take = SIMD_CHUNK_BYTES.min(total - i * SIMD_CHUNK_BYTES);
-            reconstructed.extend_from_slice(unsafe { std::slice::from_raw_parts(ptr, take) });
-        }
-        assert_eq!(std::str::from_utf8(&reconstructed).unwrap(), path);
     }
 
     #[test]
