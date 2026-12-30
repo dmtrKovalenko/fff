@@ -1052,7 +1052,7 @@ fn regex_alternation_with_path_scope_does_not_leak_issue_1036() {
 }
 
 #[test]
-fn regex_fallback_preserves_regex_compilation_error() {
+fn invalid_regex_in_scoped_query_keeps_scope_and_reports_error() {
     use fff_query_parser::{GrepConfig, QueryParser};
     let dir = tempfile::tempdir().unwrap();
     let base = crate::path_utils::canonicalize(dir.path()).unwrap();
@@ -1076,16 +1076,16 @@ fn regex_fallback_preserves_regex_compilation_error() {
 
     let query = QueryParser::new(GrepConfig).parse("*.rs [");
     let result = picker.grep(&query, &options);
-    assert!(result.literal_fallback);
-    assert_eq!(result.matches.len(), 1);
+    assert!(!result.literal_fallback);
+    assert!(result.matches.is_empty());
     assert!(
         result.regex_fallback_error.is_some(),
-        "successful plaintext retry must keep the initial regex compilation error"
+        "invalid regex in a scoped query must still report the regex compilation error"
     );
 }
 
 #[test]
-fn regex_filepath_scope_enforced_with_bigram_index_and_fallback() {
+fn regex_filepath_scope_enforced_with_bigram_index() {
     use fff_query_parser::{AiGrepConfig, QueryParser};
     let dir = tempfile::tempdir().unwrap();
     let base = crate::path_utils::canonicalize(dir.path()).unwrap();

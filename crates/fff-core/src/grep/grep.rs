@@ -1,4 +1,4 @@
-use super::prefilter::{prefilter_files, prefilter_with_filepath_retry};
+use super::prefilter::prefilter_with_filepath_retry;
 use super::regex::{RegexMatcher, RegexSink, build_regex};
 use super::sink::{SinkState, debug_assert_newline_terminator, strip_line_terminators};
 use super::types::{GrepMatch, GrepMode, GrepResult, GrepSearchOptions};
@@ -206,13 +206,11 @@ pub(crate) fn grep_search<'a>(
     follow_symlinks: bool,
     arenas: crate::index::layers::LayerArenas,
 ) -> GrepResult<'a> {
-    let retry_filepath = options.mode != GrepMode::Regex;
     let result = grep_search_parsed(
         files,
         total_files,
         query,
         options,
-        retry_filepath,
         budget,
         bigram_index,
         bigram_overlay,
@@ -230,6 +228,7 @@ pub(crate) fn grep_search<'a>(
     let full_scan_empty = result.matches.is_empty() && result.next_file_offset == 0;
     if !full_scan_empty
         || query.constraints.is_empty()
+        || options.mode == GrepMode::Regex
         || options.classify_definitions == super::DefinitionMode::DefinitionOnly
         || abort_signal.load(Ordering::Relaxed)
     {
@@ -249,7 +248,6 @@ pub(crate) fn grep_search<'a>(
             total_files,
             query,
             &probe,
-            retry_filepath,
             budget,
             bigram_index,
             bigram_overlay,
@@ -268,18 +266,15 @@ pub(crate) fn grep_search<'a>(
         return result;
     }
 
-    // Keep explicit path scopes and force literal matching for regex fallback so
-    // an ungrouped `|` cannot escape the pinned scope. See #756 and #1036.
+    // Keep any explicit FilePath scope (AI mode `path/to/file.ext` prefix) so the
+    // fallback can't leak matches outside the file the user pinned. Only the
+    // swallowed operator/glob tokens are dropped. See issue #756.
     let scoped_constraints: fff_query_parser::ConstraintVec<'_> = query
         .constraints
         .iter()
-        .filter(|c| is_fallback_scope_constraint(c))
+        .filter(|c| matches!(c, fff_query_parser::Constraint::FilePath(_)))
         .cloned()
         .collect();
-
-    if options.mode == GrepMode::Regex && scoped_constraints.len() == query.constraints.len() {
-        return result;
-    }
 
     let literal_query = FFFQuery {
         raw_query: query.raw_query,
@@ -288,21 +283,11 @@ pub(crate) fn grep_search<'a>(
         location: None,
     };
 
-    let fallback_options = if options.mode == GrepMode::Regex {
-        GrepSearchOptions {
-            mode: GrepMode::PlainText,
-            ..options.clone()
-        }
-    } else {
-        options.clone()
-    };
-
     let mut fallback = grep_search_parsed(
         files,
         total_files,
         &literal_query,
-        &fallback_options,
-        retry_filepath,
+        options,
         budget,
         bigram_index,
         bigram_overlay,
@@ -316,9 +301,6 @@ pub(crate) fn grep_search<'a>(
         result
     } else {
         fallback.literal_fallback = true;
-        if fallback.regex_fallback_error.is_none() {
-            fallback.regex_fallback_error = result.regex_fallback_error;
-        }
         fallback
     }
 }
@@ -329,7 +311,6 @@ fn grep_search_parsed<'a>(
     total_files: usize,
     query: &FFFQuery<'_>,
     options: &GrepSearchOptions,
-    retry_filepath: bool,
     budget: &ContentCacheBudget,
     bigram_index: Option<&BigramFilter>,
     bigram_overlay: Option<&BigramOverlay>,
@@ -422,25 +403,14 @@ fn grep_search_parsed<'a>(
         regex_candidates(bigram_index, bigram_overlay, &effective_pattern)
     };
 
-    let (mut files_to_search, filtered_file_count) = if retry_filepath {
-        prefilter_with_filepath_retry(
-            files,
-            constraints_from_query,
-            bigram_candidates.as_deref(),
-            base_count,
-            options,
-            arenas,
-        )
-    } else {
-        prefilter_files(
-            files,
-            constraints_from_query,
-            bigram_candidates.as_deref(),
-            base_count,
-            options,
-            arenas,
-        )
-    };
+    let (mut files_to_search, filtered_file_count) = prefilter_with_filepath_retry(
+        files,
+        constraints_from_query,
+        bigram_candidates.as_deref(),
+        base_count,
+        options,
+        arenas,
+    );
 
     if files_to_search.is_empty() {
         return GrepResult {
@@ -778,18 +748,6 @@ where
         next_file_offset,
         regex_fallback_error: None,
         literal_fallback: false,
-    }
-}
-
-fn is_fallback_scope_constraint(constraint: &fff_query_parser::Constraint<'_>) -> bool {
-    use fff_query_parser::Constraint;
-    match constraint {
-        Constraint::FilePath(_) | Constraint::PathSegment(_) => true,
-        Constraint::Not(inner) => matches!(
-            inner.as_ref(),
-            Constraint::FilePath(_) | Constraint::PathSegment(_)
-        ),
-        _ => false,
     }
 }
 
