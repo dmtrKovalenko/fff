@@ -324,6 +324,12 @@ function M.update_status(progress)
   local config = M.state.config
   if config == nil then return end
 
+  if require('fff.core').get_scan_refusal() then
+    vim.api.nvim_buf_clear_namespace(M.state.input_buf, M.state.ns_id, 0, -1)
+    M.state.last_status_info = nil
+    return
+  end
+
   if M.state.mode == 'grep' then
     -- Determine available modes to decide if we should show the mode indicator
     -- Use grep_config.modes if provided, otherwise fall back to global config
@@ -746,6 +752,10 @@ end
 --- @param iteration integer
 function M.monitor_scan_progress(iteration)
   if not M.state.active then return end
+  if require('fff.core').get_scan_refusal() then
+    M.update_results()
+    return
+  end
 
   local progress = file_picker.get_scan_progress()
 

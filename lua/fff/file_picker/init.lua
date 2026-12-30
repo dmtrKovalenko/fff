@@ -20,7 +20,7 @@ end
 
 --- Trigger scan of files in the current directory (asynchronous)
 function M.scan_files()
-  if not M.state.initialized then return end
+  if not M.state.initialized or require('fff.core').get_scan_refusal() then return end
 
   local ok, result = pcall(fuzzy.scan_files)
   if not ok then
@@ -55,7 +55,10 @@ end
 --- @return table List of matching files
 function M.search_files_paginated(query, current_file, max_threads, min_combo_count_override, page_index, page_size)
   local config = require('fff.conf').get()
-  if not M.state.initialized then return {} end
+  if not M.state.initialized or require('fff.core').get_scan_refusal() then
+    M.state.last_search_result = nil
+    return {}
+  end
 
   max_threads = max_threads or config.max_threads or 4
   page_index = page_index or 0
@@ -118,7 +121,7 @@ end
 --- Record file access for frecency tracking
 --- @param file_path string Path to the file that was accessed
 function M.track_access(file_path)
-  if not M.state.initialized then return end
+  if not M.state.initialized or require('fff.core').get_scan_refusal() then return end
 
   local ok, result = pcall(fuzzy.track_access, file_path)
   if not ok then vim.notify('Failed to record file access: ' .. tostring(result), vim.log.levels.WARN) end
@@ -152,7 +155,7 @@ function M.is_initialized() return M.state.initialized end
 --- Get scan progress information
 --- @return table Progress information with scanned_files_count, is_scanning, is_warmup_complete, is_index_ready
 function M.get_scan_progress()
-  if not M.state.initialized then
+  if not M.state.initialized or require('fff.core').get_scan_refusal() then
     return {
       total_files = 0,
       scanned_files_count = 0,
@@ -174,7 +177,7 @@ end
 --- Refresh git status on cached files (call after git status loading completes)
 --- @return table List of files with updated git status
 function M.refresh_git_status()
-  if not M.state.initialized then return {} end
+  if not M.state.initialized or require('fff.core').get_scan_refusal() then return {} end
 
   local ok, result = pcall(fuzzy.refresh_git_status)
   if not ok then
@@ -190,19 +193,23 @@ local function updates_git_status_while_open() return require('fff.core').git_st
 
 --- Resume background git status updates and queue a full refresh (git.status_updates = 'while_open')
 function M.resume_git_status()
-  if not M.state.initialized or not updates_git_status_while_open() then return end
+  if not M.state.initialized or require('fff.core').get_scan_refusal() or not updates_git_status_while_open() then
+    return
+  end
   pcall(fuzzy.resume_git_status)
 end
 
 --- Pause background git status updates while the picker is closed (git.status_updates = 'while_open')
 function M.pause_git_status()
-  if not M.state.initialized or not updates_git_status_while_open() then return end
+  if not M.state.initialized or require('fff.core').get_scan_refusal() or not updates_git_status_while_open() then
+    return
+  end
   pcall(fuzzy.pause_git_status)
 end
 
 --- @return boolean true while queued git status work has not been applied yet
 function M.is_git_status_refreshing()
-  if not M.state.initialized then return false end
+  if not M.state.initialized or require('fff.core').get_scan_refusal() then return false end
   local ok, refreshing = pcall(fuzzy.is_git_status_refreshing)
   return ok and refreshing == true
 end
@@ -210,7 +217,7 @@ end
 --- Stop background git status monitoring
 --- @return boolean Success status
 function M.stop_background_monitor()
-  if not M.state.initialized then return false end
+  if not M.state.initialized or require('fff.core').get_scan_refusal() then return false end
 
   local ok, result = pcall(fuzzy.stop_background_monitor)
   if not ok then
@@ -224,7 +231,7 @@ end
 --- @param timeout_ms number Optional timeout in milliseconds (default 5000)
 --- @return boolean True if scan completed, false if timed out
 function M.wait_for_initial_scan(timeout_ms)
-  if not M.state.initialized then return false end
+  if not M.state.initialized or require('fff.core').get_scan_refusal() then return false end
 
   local ok, result = pcall(fuzzy.wait_for_initial_scan, timeout_ms)
   if not ok then

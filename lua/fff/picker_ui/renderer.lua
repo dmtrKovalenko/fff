@@ -280,8 +280,52 @@ local function finalize_render(separator_line, ctx)
   end
 end
 
+local function render_scan_refusal_state(refusal)
+  list_separator.hide()
+  scrollbar.cleanup()
+
+  local win_height = vim.api.nvim_win_get_height(S.list_win)
+  local win_width = vim.api.nvim_win_get_width(S.list_win)
+  local prompt_position = get_prompt_position()
+  local content = { '', '  ' .. refusal, '' }
+  local msg_row = 1
+
+  if prompt_position == 'bottom' then
+    local empty_needed = math.max(0, win_height - #content)
+    for _ = 1, empty_needed do
+      table.insert(content, 1, string.rep(' ', win_width + 5))
+    end
+    msg_row = msg_row + empty_needed
+  end
+
+  vim.api.nvim_set_option_value('modifiable', true, { buf = S.list_buf })
+  vim.api.nvim_buf_set_lines(S.list_buf, 0, -1, false, content)
+  vim.api.nvim_set_option_value('modifiable', false, { buf = S.list_buf })
+  vim.api.nvim_buf_clear_namespace(S.list_buf, S.ns_id, 0, -1)
+
+  if prompt_position == 'bottom' then M.scroll_to_bottom() end
+
+  pcall(
+    vim.api.nvim_buf_set_extmark,
+    S.list_buf,
+    S.ns_id,
+    msg_row,
+    0,
+    { end_row = msg_row + 1, end_col = 0, hl_group = 'WarningMsg' }
+  )
+end
+
 function M.render_list()
   if not P.state.active then return end
+
+  local refusal = require('fff.core').get_scan_refusal()
+  if refusal then
+    S.line_to_item = {}
+    S.item_to_lines = {}
+    S.last_render_ctx = nil
+    render_scan_refusal_state(refusal)
+    return
+  end
 
   local ctx = build_render_context()
   if S.mode == 'grep' and #ctx.items == 0 then

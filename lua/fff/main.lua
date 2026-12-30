@@ -129,7 +129,9 @@ end
 
 --- Trigger rescan of files in the current directory
 function M.scan_files()
-  local fuzzy = require('fff.core').ensure_initialized()
+  local core = require('fff.core')
+  local fuzzy = core.ensure_initialized()
+  if core.get_scan_refusal() then return end
   local ok = pcall(fuzzy.scan_files)
   if not ok then vim.notify('Failed to scan files', vim.log.levels.ERROR) end
 end
@@ -150,7 +152,9 @@ end
 --- @param max_results number Maximum number of results
 --- @return table List of matching files
 function M.search(query, max_results)
-  local fuzzy = require('fff.core').ensure_initialized()
+  local core = require('fff.core')
+  local fuzzy = core.ensure_initialized()
+  if core.get_scan_refusal() then return {} end
   local config = require('fff.conf').get()
   max_results = max_results or config.max_results
   local max_threads = config.max_threads or 4
@@ -223,17 +227,21 @@ local function ensure_indexed(cwd, wait_for_index_ms)
 
   local cwd_triggered_reindex = false
 
+  local core = require('fff.core')
   if cwd and cwd ~= '' then
     local expanded = vim.fn.expand(cwd)
     if vim.fn.isdirectory(expanded) ~= 1 then return false, 'cwd does not exist: ' .. expanded end
 
     if canon(config.base_path) ~= canon(expanded) then
-      if not require('fff.core').change_indexing_directory(expanded) then
-        return false, 'failed to change indexing directory to ' .. expanded
+      if not core.change_indexing_directory(expanded) then
+        return false, core.get_scan_refusal() or ('failed to change indexing directory to ' .. expanded)
       end
       cwd_triggered_reindex = true
     end
   end
+
+  local refusal = core.get_scan_refusal()
+  if refusal then return false, refusal end
 
   -- Default: only wait when cwd actually swapped the picker. Callers can
   -- pass wait_for_index_ms explicitly to force a wait on first-time init too.

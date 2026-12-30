@@ -19,6 +19,22 @@ function M.update_results() M.update_results_sync() end
 function M.update_results_sync()
   if not P.state.active then return end
 
+  if require('fff.core').get_scan_refusal() then
+    S.items = {}
+    S.filtered_items = {}
+    S.location = nil
+    S.suggestion_items = nil
+    S.suggestion_source = nil
+    S.grep_regex_fallback_error = nil
+    S.pagination.total_matched = 0
+    S.pagination.grep_file_offsets = {}
+    S.pagination.grep_next_file_offset = 0
+    S.cursor = 1
+    S.pending_restore_cursor = nil
+    P.render_debounced()
+    return
+  end
+
   if not S.current_file_cache then
     local current_buf = vim.api.nvim_get_current_buf()
     if current_buf and vim.api.nvim_buf_is_valid(current_buf) then
@@ -153,6 +169,7 @@ function M.suggestion_grep(page_size)
 end
 
 function M.load_page_at_index(new_page_index, adjust_cursor_fn)
+  if require('fff.core').get_scan_refusal() then return false end
   local ok, err, results
   local page_size = S.pagination.page_size
 
@@ -329,7 +346,7 @@ function M.cycle_grep_modes()
 end
 
 function M.recall_query_from_history()
-  if not P.state.active then return end
+  if not P.state.active or require('fff.core').get_scan_refusal() then return end
 
   if S.history_offset == nil then
     S.history_offset = 0
@@ -377,7 +394,7 @@ function M.clear_query()
 end
 
 function M.cycle_forward_query()
-  if not P.state.active then return end
+  if not P.state.active or require('fff.core').get_scan_refusal() then return end
 
   if S.history_offset == nil then
     -- At top of stack (fresh open or resume with pre-filled input).

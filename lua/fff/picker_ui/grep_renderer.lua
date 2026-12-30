@@ -31,6 +31,17 @@ local last_result = nil
 ---@param grep_mode? FffGrepMode Search mode (default: "plain")
 ---@return fff.grep.SearchResult
 function M.search(query, file_offset, page_size, config, grep_mode)
+  if require('fff.core').get_scan_refusal() then
+    last_result = nil
+    return {
+      items = {},
+      total_matched = 0,
+      total_files_searched = 0,
+      total_files = 0,
+      filtered_file_count = 0,
+      next_file_offset = 0,
+    }
+  end
   file_offset = file_offset or 0
   page_size = page_size or 50
   config = config or require('fff.conf').get().grep

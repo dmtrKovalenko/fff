@@ -11,6 +11,8 @@ local state = {
   initialized = false,
   ---@type boolean
   file_picker_initialized = false,
+  ---@type string|nil
+  scan_refusal = nil,
 }
 
 ---@param config table
@@ -78,7 +80,7 @@ local function setup_global_autocmds(config)
 
       local new_canonical = canonicalize(new_cwd)
       local base_canonical = canonicalize(config.base_path)
-      if new_canonical == base_canonical then return end
+      if new_canonical == base_canonical and not state.scan_refusal then return end
 
       vim.schedule(function()
         local change_ok, err = pcall(M.change_indexing_directory, new_canonical)
@@ -93,6 +95,9 @@ end
 
 --- @return boolean
 M.is_file_picker_initialized = function() return state.file_picker_initialized end
+
+--- @return string|nil
+M.get_scan_refusal = function() return state.scan_refusal end
 
 --- @return FffGitStatusUpdates
 M.git_status_updates = function()
@@ -117,16 +122,23 @@ M.change_indexing_directory = function(new_path)
     return false
   end
 
-  local fff_rust = M.ensure_initialized()
   local config = require('fff.conf').get()
 
   local refusal = fs_scanning_refusal(vim.tbl_extend('force', config, { base_path = expanded_path }))
   if refusal then
-    vim.notify('FFF: ' .. refusal, vim.log.levels.WARN)
+    state.scan_refusal = refusal
     return false
   end
 
-  local ok, err = pcall(fff_rust.restart_index_in_path, expanded_path, {
+  state.scan_refusal = nil
+  if not state.initialized or not state.file_picker_initialized then
+    if expanded_path ~= config.base_path then config.mapped_index = nil end
+    config.base_path = expanded_path
+    M.ensure_initialized()
+    return state.file_picker_initialized
+  end
+
+  local ok, err = pcall(fuzzy.restart_index_in_path, expanded_path, {
     follow_symlinks = config.follow_symlinks,
     enable_fs_root_scanning = config.enable_fs_root_scanning,
     enable_home_dir_scanning = config.enable_home_dir_scanning,
@@ -147,21 +159,20 @@ end
 --- Rust picker. Call after `cleanup_file_picker` drops it (`FFFClearCache`);
 --- otherwise the flag stays set and every later call operates on a dropped
 --- picker (see #772).
-M.mark_file_picker_uninitialized = function() state.file_picker_initialized = false end
+M.mark_file_picker_uninitialized = function()
+  state.file_picker_initialized = false
+  state.scan_refusal = nil
+end
 
 M.ensure_initialized = function()
   local config = require('fff.conf').get()
 
-  -- Refusal gates both one-time setup and (re)creating the picker so we never
-  -- index fs-root / home, even after a cache clear.
-  -- Some folks are complaining that neovim instance is closing if ffi returns error on startup (via lazy=false)
-  -- I can't repro so just precheck on lua side to prevent crashing neovim instance
   local refusal = fs_scanning_refusal(config)
   if refusal then
-    state.initialized = true
-    vim.notify('FFF: ' .. refusal, vim.log.levels.WARN)
+    state.scan_refusal = refusal
     return fuzzy
   end
+  state.scan_refusal = nil
 
   if not state.initialized then
     state.initialized = true
@@ -225,15 +236,23 @@ M.ensure_initialized = function()
   return fuzzy
 end
 
+local function normalize_scan_path(path)
+  if not path or path == '' then return '' end
+  return (vim.fs.normalize(path):gsub('/+$', ''))
+end
+
 function fs_scanning_refusal(config)
-  local path = vim.fn.fnamemodify(vim.fn.expand(config.base_path), ':p'):gsub('/+$', '')
+  local path = normalize_scan_path(vim.fn.fnamemodify(vim.fn.expand(config.base_path), ':p'))
 
   if not config.enable_fs_root_scanning and (path == '' or path:match('^%a:$')) then
     return 'Refusing to index filesystem root. Set enable_fs_root_scanning = true to override.'
   end
 
   if not config.enable_home_dir_scanning then
-    local home = (vim.fn.expand('$HOME') or ''):gsub('/+$', '')
+    local raw_home = vim.fn.expand('$HOME')
+    local home = (raw_home and raw_home ~= '' and raw_home ~= '$HOME')
+        and normalize_scan_path(vim.fn.fnamemodify(raw_home, ':p'))
+      or ''
     if home ~= '' and path == home then
       return 'Refusing to index home directory. Set enable_home_dir_scanning = true to override.'
     end
