@@ -1,5 +1,6 @@
 use crate::file_picker::FilePickerIgnoreOptions;
 use crate::ignore::non_git_repo_overrides;
+use crate::path_utils::fits_path_buffer;
 use crate::scm::is_metadata_path;
 use crate::types::FileItem;
 use crate::walk::{WalkIgnoreRules, WalkOutput};
@@ -66,8 +67,10 @@ pub(crate) fn walk_collect_files(
                 let (file_item, rel_path) =
                     FileItem::new_from_walk(path, &base_path, None, metadata.as_ref());
 
-                collected.lock().0.push((file_item, rel_path));
-                counter.fetch_add(1, Ordering::Relaxed);
+                if fits_path_buffer(&rel_path) {
+                    collected.lock().0.push((file_item, rel_path));
+                    counter.fetch_add(1, Ordering::Relaxed);
+                }
             } else if entry.depth() > 0 && entry.file_type().is_some_and(|ft| ft.is_dir()) {
                 let path = entry.path();
                 if !is_metadata_path(path, backend)
@@ -76,6 +79,9 @@ pub(crate) fn walk_collect_files(
                     let mut rel = crate::path_utils::to_canonical_slashes(&rel.to_string_lossy())
                         .into_owned();
                     rel.push('/');
+                    if !fits_path_buffer(&rel) {
+                        return ignore::WalkState::Skip;
+                    }
                     collected.lock().1.push(rel);
                 }
             }

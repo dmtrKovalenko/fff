@@ -3,6 +3,7 @@ use crate::file_picker::{
     starts_with_binary_content,
 };
 use crate::ignore::IGNORED_DIRS;
+use crate::path_utils::fits_path_buffer;
 use crate::types::FileItem;
 use crate::walk::{WalkIgnoreRules, WalkOutput};
 use parking_lot::Mutex;
@@ -129,6 +130,9 @@ pub(crate) fn walk_collect_files(
                         Cow::Owned(path) => path,
                     };
                     relative_path.push('/');
+                    if !fits_path_buffer(&relative_path) {
+                        return WalkState::SkipDir;
+                    }
                     collected.lock().dirs.push(relative_path);
                 }
             }
@@ -142,6 +146,9 @@ pub(crate) fn walk_collect_files(
         // zlob emits '/'-separated relative paths, which is fff's canonical
         // internal form on every platform — store them verbatim.
         let relative_path = entry.relative_path_lossy().into_owned();
+        if !fits_path_buffer(&relative_path) {
+            return WalkState::Continue;
+        }
 
         // `basename()` returns `&str` for files only.
         let basename = match target {

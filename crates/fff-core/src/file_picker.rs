@@ -1047,8 +1047,11 @@ impl FilePicker {
         paused: Arc<AtomicBool>,
     ) -> Result<Self, Error> {
         let path = PathBuf::from(&options.base_path);
-        if !path.exists() {
-            error!("Base path does not exist: {}", options.base_path);
+        if !path.is_dir() {
+            error!(
+                "Base path is not an accessible directory: {}",
+                options.base_path
+            );
             return Err(Error::InvalidPath(path));
         }
         // Relative bases (".", "sub/dir") are resolved against the cwd so
@@ -1792,6 +1795,9 @@ impl FilePicker {
         mut file_item: FileItem,
         rel_path: &str,
     ) -> Option<&FileItem> {
+        if !crate::path_utils::fits_path_buffer(rel_path) {
+            return None;
+        }
         let dir_rel = &rel_path[..file_item.path.filename_offset as usize];
         let parent_dir = self.sync_data.find_or_add_dir(dir_rel);
 
@@ -2592,6 +2598,48 @@ mod tests {
         assert_eq!(dirs.total_dirs, full.total_dirs);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rescan_bounds_paths_after_lossy_decoding() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let mut dir = root.path().to_owned();
+        // Each invalid byte becomes three bytes. The decoded parent takes 4086 including '/'.
+        for n in [240, 240, 240, 240, 240, 160] {
+            dir.push(std::ffi::OsStr::from_bytes(&vec![0xff; n]));
+        }
+        let fits = dir.join("valid.txt");
+        let full = dir.join("longer.txt");
+        let child = dir.join("subdirectory");
+        std::fs::create_dir_all(&child).unwrap();
+        for path in [&fits, &full, &child.join("file.txt")] {
+            std::fs::write(path, "text").unwrap();
+        }
+        let mut picker = FilePicker::new(FilePickerOptions {
+            base_path: root.path().to_string_lossy().into_owned(),
+            watch: false,
+            ..Default::default()
+        })
+        .unwrap();
+        picker.collect_files().unwrap();
+        picker
+            .sync_data
+            .skip_unchanged_text(&mut picker.scan_files(), picker.arena_base_ptr());
+        assert_eq!(picker.get_files().len(), 1);
+        assert_eq!(
+            picker.get_files()[0].path.byte_len as usize,
+            PATH_BUF_SIZE - 1
+        );
+        assert!(
+            picker
+                .get_dirs()
+                .iter()
+                .all(|d| usize::from(d.path.byte_len) < PATH_BUF_SIZE)
+        );
+        assert!(picker.add_new_file(&full).is_none());
+    }
+
     #[test]
     fn rescan_skips_only_unchanged_text_in_the_same_directory() {
         let root = tempfile::tempdir().unwrap();
@@ -2620,6 +2668,18 @@ mod tests {
             .sync_data
             .skip_unchanged_text(&mut files, picker.arena_base_ptr());
         assert!(files[0].needs_binary_check());
+    }
+
+    #[test]
+    fn file_cannot_be_an_index_root() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let picker = FilePicker::new(FilePickerOptions {
+            base_path: file.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        });
+        assert!(
+            matches!(picker, Err(crate::error::Error::InvalidPath(path)) if path == file.path())
+        );
     }
 
     #[test]
@@ -2941,22 +3001,34 @@ mod tests {
     }
 
     #[test]
+    fn partitioned_lookup_returns_the_original_file_index() {
+        let files = [2, 4, 1, 3, 5].map(|size| FileItem::new_raw(0, size, 0, None, false));
+        for key in 0..=6 {
+            assert_eq!(
+                find_partitioned_file(&files, 2, |file| file.size.cmp(&key)),
+                files.iter().position(|file| file.size == key)
+            );
+        }
+    }
+
+    #[test]
     fn dir_table_merges_walked_dirs_with_file_parents() {
-        let mut pairs: Vec<(FileItem, String)> = ["src/main.rs", "src/deep/lib.rs", "root.txt"]
-            .iter()
-            .map(|p| {
-                let (item, rel) = FileItem::new(PathBuf::from(p), Path::new(""), None);
-                (item, rel)
-            })
-            .collect();
+        let mut pairs: Vec<_> = [
+            "src/main.rs",
+            "src/deep/lib.rs",
+            "root.txt",
+            "linked/only.rs",
+        ]
+        .into_iter()
+        .map(|p| FileItem::new(PathBuf::from(p), Path::new(""), None))
+        .collect();
         pairs.sort_by(|(a, pa), (b, pb)| {
             pa[..a.path.filename_offset as usize]
                 .cmp(&pb[..b.path.filename_offset as usize])
                 .then_with(|| pa.cmp(pb))
         });
 
-        // Sorted '/'-terminated walker output: file parents + an empty dir +
-        // a sibling sharing a prefix with a file parent.
+        // A followed link can have files without a directory entry from the walker.
         let walked: Vec<String> = ["empty/", "src/", "src/deep/", "src/deeper/"]
             .iter()
             .map(|s| s.to_string())
@@ -2968,16 +3040,17 @@ mod tests {
         let arena = store.as_arena_ptr();
 
         let table: Vec<String> = dirs.iter().map(|d| d.relative_path_in(arena)).collect();
-        // Sorted: "" (root files) first, all walked dirs present exactly once.
-        assert_eq!(table, ["", "empty/", "src/", "src/deep/", "src/deeper/"]);
+        assert_eq!(
+            table,
+            ["", "empty/", "linked/", "src/", "src/deep/", "src/deeper/"]
+        );
 
-        // Every file's parent_dir_index points at its own dir entry.
-        for (file, _) in &pairs {
+        for (file, original) in &pairs {
             let dir = &dirs[file.parent_dir_index as usize];
-            let rel = file.relative_path_in(arena);
-            assert!(
-                rel.starts_with(&dir.relative_path_in(arena)),
-                "file {rel} must live under its parent dir",
+            assert_eq!(file.relative_path_in(arena), *original);
+            assert_eq!(
+                dir.relative_path_in(arena),
+                &original[..file.path.filename_offset as usize]
             );
         }
     }
