@@ -5,7 +5,6 @@ use std::sync::Arc;
 use zerocopy::{FromBytes, Immutable, KnownLayout};
 
 /// SIMD chunk size in bytes (matches NEON/SSE2 register width).
-/// This must stay in sync with neo_frizbee's internal chunk size.
 pub(crate) const SIMD_CHUNK_BYTES: usize = 16;
 
 #[derive(Clone, Copy)]
@@ -71,9 +70,6 @@ impl std::fmt::Debug for SimdChunk {
 
 pub use crate::constants::PATH_BUF_SIZE;
 
-/// Chunk pointer capacity needed for the longest path the platform allows.
-pub(crate) const MAX_PATH_CHUNKS: usize = PATH_BUF_SIZE.div_ceil(SIMD_CHUNK_BYTES);
-
 /// A path stored as a run of chunk indices in the owning store's flat index
 /// table. 8 bytes; every read needs the store's `ArenaView`.
 #[derive(Clone, PartialEq, Eq)]
@@ -112,10 +108,12 @@ impl ChunkedString {
         if other.len() != self.byte_len as usize {
             return false;
         }
-        self.indices(arena)
-            .iter()
-            .zip(other.as_bytes().chunks(SIMD_CHUNK_BYTES))
-            .all(|(&index, expected)| &arena.chunk(index)[..expected.len()] == expected)
+        let indices = self.indices(arena);
+        let (full, tail) = other.as_bytes().as_chunks::<SIMD_CHUNK_BYTES>();
+        full.iter()
+            .zip(indices)
+            .all(|(expected, &index)| arena.chunk(index) == expected)
+            && (tail.is_empty() || arena.chunk(indices[full.len()]).starts_with(tail))
     }
 
     #[inline]
@@ -124,24 +122,20 @@ impl ChunkedString {
         arena: ArenaView,
         other: &[u8],
     ) -> usize {
-        let indices = self.indices(arena);
-        let mut end = self.byte_len as usize;
+        let mut len = match usize::from(self.byte_len) % SIMD_CHUNK_BYTES {
+            0 => SIMD_CHUNK_BYTES,
+            n => n,
+        };
+        let mut remaining = other.iter().rev();
         let mut matched = 0;
-        while end > 0 && matched < other.len() {
-            let chunk = (end - 1) / SIMD_CHUNK_BYTES;
-            let len = end - chunk * SIMD_CHUNK_BYTES;
-            let bytes = &arena.chunk(indices[chunk])[..len];
-            for (&a, &b) in bytes
-                .iter()
-                .rev()
-                .zip(other[..other.len() - matched].iter().rev())
-            {
-                if !a.eq_ignore_ascii_case(&b) {
+        for &index in self.indices(arena).iter().rev() {
+            for a in arena.chunk(index)[..len].iter().rev() {
+                if remaining.next().is_none_or(|b| !a.eq_ignore_ascii_case(b)) {
                     return matched;
                 }
                 matched += 1;
             }
-            end -= len;
+            len = SIMD_CHUNK_BYTES;
         }
         matched
     }
@@ -189,21 +183,6 @@ impl ChunkedString {
     #[inline]
     pub fn index_offset(&self) -> u32 {
         self.index_offset
-    }
-
-    #[inline]
-    pub fn resolve_ptrs<'a>(
-        &self,
-        arena: ArenaView,
-        buf: &'a mut [*const u8],
-    ) -> Option<&'a [*const u8]> {
-        let indices = self.indices(arena);
-        // The matcher also receives the full byte length, so never pass a truncated list.
-        let slots = buf.get_mut(..indices.len())?;
-        for (slot, &idx) in slots.iter_mut().zip(indices) {
-            *slot = arena.chunk(idx).as_ptr();
-        }
-        Some(slots)
     }
 
     #[inline]
@@ -775,61 +754,6 @@ mod tests {
         assert_eq!(s, "Cargo.toml");
         let mut buf = [0u8; 512];
         assert_eq!(cs.read_to_buf(arena, &mut buf), "Cargo.toml");
-    }
-
-    #[test]
-    fn test_chunked_string_resolve_ptrs() {
-        let (store, strings, _files) = build_test_store(&["src/components/Button.tsx"]);
-        let arena = store.as_arena_ptr();
-        let cs = &strings[0];
-
-        let mut ptrs = [std::ptr::null::<u8>(); MAX_PATH_CHUNKS];
-        assert!(cs.resolve_ptrs(arena, &mut ptrs[..1]).is_none());
-        let resolved = cs.resolve_ptrs(arena, &mut ptrs).unwrap();
-        assert_eq!(resolved.len(), 2); // 25 bytes = 2 chunks
-
-        for (&ptr, &index) in resolved.iter().zip(cs.indices(arena)) {
-            assert_eq!(ptr, store.chunks()[index as usize].0.as_ptr());
-        }
-    }
-
-    #[test]
-    fn test_resolve_ptrs_path_exceeding_512_bytes() {
-        // Regression: a fixed 32-ptr buffer covered only 512 bytes while
-        // PATH_BUF_SIZE (libc::PATH_MAX) allows longer paths, panicking with
-        // "index out of bounds: the len is 32 but the index is 32"
-        let mut path = String::new();
-        while path.len() < 600 {
-            path.push_str("deeply_nested_directory_segment/");
-        }
-        path.push_str("needle_file.rs");
-        assert!(path.len() > 512 && path.len() < PATH_BUF_SIZE);
-
-        let (store, strings, _files) = build_test_store(&[path.as_str()]);
-        let arena = store.as_arena_ptr();
-        let cs = &strings[0];
-        assert!(cs.chunk_count() > 32, "path must span more than 32 chunks");
-
-        let mut ptrs = [std::ptr::null::<u8>(); MAX_PATH_CHUNKS];
-        let resolved = cs.resolve_ptrs(arena, &mut ptrs).unwrap();
-
-        // Truncation is not acceptable either: it silently drops the tail of
-        // the path (including the filename here) from fuzzy matching.
-        assert_eq!(
-            resolved.len(),
-            cs.chunk_count(),
-            "resolve_ptrs must resolve every chunk of a PATH_MAX-legal path"
-        );
-
-        for ((&ptr, &index), part) in resolved
-            .iter()
-            .zip(cs.indices(arena))
-            .zip(path.as_bytes().chunks(SIMD_CHUNK_BYTES))
-        {
-            let bytes = &store.chunks()[index as usize].0;
-            assert_eq!(ptr, bytes.as_ptr());
-            assert_eq!(&bytes[..part.len()], part);
-        }
     }
 
     #[test]

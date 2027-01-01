@@ -431,10 +431,6 @@ impl FileItem {
         s
     }
 
-    pub(crate) fn write_dir_str(&self, arena: ArenaView, out: &mut String) {
-        self.path.write_dir_to(arena, out);
-    }
-
     pub fn file_name(&self, arena: impl FFFStringStorage) -> String {
         arena.with_file_arena(self, |view| self.file_name_in(view))
     }
@@ -852,6 +848,7 @@ impl Constrainable for FileItem {
     }
 }
 
+#[cfg_attr(test, derive(PartialEq))]
 #[derive(Debug, Clone, Default)]
 pub struct Score {
     pub total: i32,
