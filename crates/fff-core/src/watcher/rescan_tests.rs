@@ -127,16 +127,56 @@ fn creating_and_deleting_files_stays_incremental() {
     let f = Fixture::new();
     f.write("src/main.rs", "fn main() {}");
     f.index();
+    let events = f.subscribe("**");
 
     f.write("src/added.rs", "pub fn added() {}");
     let created = f.feed([create(f.path("src/added.rs"))]);
     f.assert_no_rescan(&created, "creating a file");
     assert!(f.is_indexed("src/added.rs"));
+    let received = events.recv_timeout(Duration::from_secs(1)).unwrap();
+    assert_eq!(received[0].kind, WatchEventKind::Created);
+    assert_eq!(received[0].path, f.path("src/added.rs"));
 
     f.remove("src/added.rs");
     let removed = f.feed([remove_file(f.path("src/added.rs"))]);
     f.assert_no_rescan(&removed, "deleting a file");
     assert!(!f.is_indexed("src/added.rs"));
+    let received = events.recv_timeout(Duration::from_secs(1)).unwrap();
+    assert_eq!(received[0].kind, WatchEventKind::Removed);
+}
+
+#[test]
+fn an_unpaired_move_out_removes_the_subtree() {
+    let f = Fixture::new();
+    f.write("dir/nested/file.rs", "old");
+    f.write("dir2/stays.rs", "kept");
+    f.index();
+    std::fs::remove_dir_all(f.path("dir")).unwrap();
+    let moved = EventKind::Modify(ModifyKind::Name(RenameMode::Any));
+    let delta = f.feed([event(moved, f.path("dir"))]);
+    f.assert_no_rescan(&delta, "a directory moved out of the watched root");
+    assert!(!f.is_indexed("dir/nested/file.rs"));
+    assert!(f.is_indexed("dir2/stays.rs"));
+}
+
+#[test]
+fn ai_edits_update_frecency_once_inside_the_cooldown() {
+    let f = Fixture::with_frecency();
+    let file = "src/edited.rs";
+    f.write(file, "initial");
+    f.index();
+    f.feed([modify(f.path(file))]);
+    assert_eq!(f.access_score(file), 0);
+    let options = WatcherOptions {
+        mode: FFFMode::Ai,
+        ..Default::default()
+    };
+    f.feed_with_options(&options, [modify(f.path(file))]);
+    let score = f.access_score(file);
+    assert!(score > 0);
+    assert!(f.indexed_access_score(file) > 0);
+    f.feed_with_options(&options, [modify(f.path(file))]);
+    assert_eq!(f.access_score(file), score);
 }
 
 #[test]
@@ -156,6 +196,31 @@ fn deleting_a_directory_stays_incremental() {
     f.assert_no_rescan(&delta, "deleting a directory");
     assert!(!f.is_indexed("src/nested/a.rs"));
     assert!(f.is_indexed("src/main.rs"));
+}
+
+#[test]
+fn removals_preserve_the_replacement_of_a_different_kind() {
+    let f = Fixture::new();
+    f.write("src/item", "file");
+    f.index();
+
+    let path = f.path("src/item");
+    f.remove("src/item");
+    std::fs::create_dir(&path).unwrap();
+    let (delta, dirs) = f.feed_with_new_dirs([
+        remove_file(path.clone()),
+        event(EventKind::Create(CreateKind::Folder), path.clone()),
+    ]);
+    f.assert_no_rescan(&delta, "replacing a file with a directory");
+    assert!(!f.is_indexed("src/item"));
+    assert_eq!(dirs.as_slice(), std::slice::from_ref(&path));
+
+    std::fs::remove_dir(&path).unwrap();
+    f.write("src/item", "replacement");
+    f.feed([create(path.clone())]);
+    let delta = f.feed([event(EventKind::Remove(RemoveKind::Folder), path)]);
+    f.assert_no_rescan(&delta, "a late directory removal");
+    assert!(f.is_indexed("src/item"));
 }
 
 #[test]
@@ -220,6 +285,17 @@ fn recreating_the_same_paths_does_not_consume_overflow_capacity() {
 fn modifying_a_tracked_file_updates_its_status() {
     let f = Fixture::with_git();
     f.write("tracked", "initial");
+    f.index();
+    let status = || {
+        assert!(f.picker.wait_for_git_status(Duration::from_secs(10)));
+        let guard = f.picker.read().unwrap();
+        let file = guard
+            .as_ref()
+            .unwrap()
+            .get_file_by_path(f.path("tracked"))
+            .unwrap();
+        file.git_status
+    };
     assert!(
         Command::new("git")
             .args(["add", "tracked"])
@@ -228,18 +304,13 @@ fn modifying_a_tracked_file_updates_its_status() {
             .unwrap()
             .success()
     );
-    f.index();
+    f.feed([modify(f.path(".git/index"))]);
+    assert_eq!(status(), Some(crate::git::Status::INDEX_NEW));
+
     f.write("tracked", "edited");
     f.feed([modify(f.path("tracked"))]);
-    assert!(f.picker.wait_for_git_status(Duration::from_secs(10)));
-    let guard = f.picker.read().unwrap();
-    let file = guard
-        .as_ref()
-        .unwrap()
-        .get_file_by_path(f.path("tracked"))
-        .unwrap();
     assert_eq!(
-        file.git_status,
+        status(),
         Some(crate::git::Status::INDEX_NEW | crate::git::Status::WT_MODIFIED)
     );
 }
@@ -347,7 +418,9 @@ fn git_internal_churn_stays_incremental() {
     f.index();
 
     let git_dir = f.path(".git");
+    f.write("nested/.git/config", "metadata");
     let delta = f.feed([
+        create(f.path("nested/.git/config")),
         create(git_dir.join("index.lock")),
         modify(git_dir.join("index")),
         remove_file(git_dir.join("index.lock")),
@@ -358,23 +431,39 @@ fn git_internal_churn_stays_incremental() {
     ]);
 
     f.assert_no_rescan(&delta, "git writing its own metadata");
+    assert!(!f.is_indexed("nested/.git/config"));
 }
 
 #[test]
 fn changing_the_root_ignore_file_triggers_a_rescan() {
-    let f = Fixture::with_git();
-    f.write(".gitignore", "target/\n");
-    f.write("src/main.rs", "fn main() {}");
+    for name in [".gitignore", ".ignore"] {
+        let f = Fixture::with_git();
+        f.write(name, "target/\n");
+        f.write("src/main.rs", "fn main() {}");
+        f.index();
+
+        f.write(name, "target/\nsrc/\n");
+        let delta = f.feed([modify(f.path(name))]);
+        assert_eq!(delta.count(RescanReason::IgnoreFileChanged), 1, "{name}");
+    }
+}
+
+#[test]
+fn kernel_event_loss_over_sixteen_known_files_requires_a_rescan() {
+    let f = Fixture::new();
+    let mut event = Event::new(EventKind::Modify(ModifyKind::Any)).set_flag(Flag::Rescan);
+    for i in 0..16 {
+        let path = format!("src/file{i}.rs");
+        f.write(&path, "fn main() {}");
+        event = event.add_path(f.path(&path));
+    }
     f.index();
-
-    f.write(".gitignore", "target/\nsrc/\n");
-    let delta = f.feed([modify(f.path(".gitignore"))]);
-
-    assert_eq!(
-        delta.count(RescanReason::IgnoreFileChanged),
-        1,
-        "the indexed set depends on the root ignore rules, got {delta}"
-    );
+    let mut small = event.clone();
+    small.paths.pop();
+    let delta = f.feed([DebouncedEvent::new(small, Instant::now())]);
+    f.assert_no_rescan(&delta, "15 known paths");
+    let delta = f.feed([DebouncedEvent::new(event, Instant::now())]);
+    assert_eq!(delta.count(RescanReason::KernelEventLoss), 1);
 }
 
 #[test]
@@ -435,6 +524,21 @@ fn batch_at_the_overflow_boundary_stays_incremental() {
 
     let delta = f.feed(events);
     f.assert_no_rescan(&delta, "a batch exactly at the overflow limit");
+
+    let events = f.subscribe("**");
+    f.picker
+        .write()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .record_restore_changes();
+    f.write("src/during-restore.rs", "new");
+    let delta = f.feed([create(f.path("src/during-restore.rs"))]);
+    assert_eq!(delta.count(RescanReason::OverflowCapacity), 1);
+    let received = events.recv_timeout(Duration::from_secs(1)).unwrap();
+    assert_eq!(received.len(), 1);
+    assert_eq!(received[0].kind, WatchEventKind::Rescan);
+    assert!(events.try_recv().is_err());
 }
 
 #[test]
@@ -840,6 +944,20 @@ fn symlink_created_while_watching_is_not_indexed() {
         "file symlink must not be indexed"
     );
 
+    let follow = WatcherOptions {
+        follow_symlinks: true,
+        ..Default::default()
+    };
+    let (_, dirs) = f.feed_with_options(
+        &follow,
+        [
+            create(f.path("known/link")),
+            create(f.path("known/file_link.rs")),
+        ],
+    );
+    assert_eq!(dirs, [f.path("known/link")]);
+    assert!(f.is_indexed("known/file_link.rs"));
+
     std::fs::create_dir(f.path("known/real")).unwrap();
     let (_, new_dirs) = f.feed_with_new_dirs([event(
         EventKind::Create(CreateKind::Folder),
@@ -850,6 +968,55 @@ fn symlink_created_while_watching_is_not_indexed() {
         vec![f.path("known/real")],
         "a real directory must still be queued"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn replacing_an_indexed_path_with_a_link_removes_its_old_contents() {
+    let f = Fixture::new();
+    f.write("src/direct.rs", "old");
+    f.write("src/delayed", "old");
+    f.write("src/group/deep/old.rs", "old");
+    f.write("src/group_other/kept.rs", "keep");
+    f.write("outside/target.rs", "hidden");
+    f.write(".ignore", "/outside/\n");
+    f.index();
+    assert!(f.is_indexed("src/direct.rs"));
+    assert!(f.is_indexed("src/group/deep/old.rs"));
+
+    f.remove("src/direct.rs");
+    f.remove("src/delayed");
+    std::fs::remove_dir_all(f.path("src/group")).unwrap();
+    std::os::unix::fs::symlink(f.path("outside/target.rs"), f.path("src/direct.rs")).unwrap();
+    std::os::unix::fs::symlink(f.path("outside"), f.path("src/group")).unwrap();
+    std::os::unix::fs::symlink(f.path("outside"), f.path("src/delayed")).unwrap();
+    let (delta, dirs) =
+        f.feed_with_new_dirs([modify(f.path("src/direct.rs")), modify(f.path("src/group"))]);
+    f.assert_no_rescan(&delta, "replacing files and folders with links");
+    assert!(dirs.is_empty());
+    assert!(!f.is_indexed("src/direct.rs"));
+    assert!(!f.is_indexed("src/group/deep/old.rs"));
+    assert!(!f.is_indexed("src/group/target.rs"));
+    assert!(f.is_indexed("src/group_other/kept.rs"));
+
+    // A queued event below the replaced directory must not follow the new link.
+    let delta = f.feed([
+        create(f.path("src/group/target.rs")),
+        create(f.path("src/delayed/target.rs")),
+    ]);
+    f.assert_no_rescan(&delta, "a delayed child event");
+    assert!(!f.is_indexed("src/group/target.rs"));
+    assert!(!f.is_indexed("src/delayed"));
+    assert!(!f.is_indexed("src/delayed/target.rs"));
+
+    let follow = WatcherOptions {
+        follow_symlinks: true,
+        ..Default::default()
+    };
+    f.feed_with_options(&follow, [create(f.path("src/group/target.rs"))]);
+    assert!(f.is_indexed("src/group/target.rs"));
+    f.feed([modify(f.path("src/group/target.rs"))]);
+    assert!(!f.is_indexed("src/group/target.rs"));
 }
 
 struct Fixture {
@@ -978,6 +1145,14 @@ impl Fixture {
         &self,
         events: impl IntoIterator<Item = DebouncedEvent>,
     ) -> (RescanStats, Vec<PathBuf>) {
+        self.feed_with_options(&WatcherOptions::default(), events)
+    }
+
+    fn feed_with_options(
+        &self,
+        options: &WatcherOptions,
+        events: impl IntoIterator<Item = DebouncedEvent>,
+    ) -> (RescanStats, Vec<PathBuf>) {
         let before = self.picker.rescan_stats();
         let (workspace, worker) = {
             let guard = self.picker.read().unwrap();
@@ -988,7 +1163,7 @@ impl Fixture {
             )
         };
         let new_dirs = handle_debounced_events(
-            &WatcherOptions::default(),
+            options,
             events.into_iter().collect(),
             &self.base,
             &workspace,
