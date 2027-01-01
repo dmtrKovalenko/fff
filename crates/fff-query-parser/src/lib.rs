@@ -232,4 +232,27 @@ mod tests {
             _ => panic!("Expected Parts fuzzy query"),
         }
     }
+
+    #[test]
+    fn test_grep_config_ignores_regex_comment_and_alternation_as_glob() {
+        let parser = QueryParser::new(AiGrepConfig);
+        let result = parser.parse(r"scope/target.css ^/\* |^\s*/\* ----------");
+        assert_eq!(
+            result.constraints,
+            vec![Constraint::FilePath("scope/target.css")]
+        );
+        assert_eq!(result.grep_text(), r"^/\* |^\s*/\* ----------");
+
+        let alt = parser.parse("src/ nomatch|foo");
+        assert_eq!(alt.constraints, vec![Constraint::PathSegment("src")]);
+        assert_eq!(alt.grep_text(), "nomatch|foo");
+
+        let glob_alt = parser.parse("*foo|bar* baz");
+        assert!(glob_alt.constraints.is_empty());
+        assert_eq!(glob_alt.grep_text(), "*foo|bar* baz");
+
+        // Literal leading `^` path globs remain valid in constraint-only filters and plain grep.
+        let caret_filter = parser.parse_constraints("^dir/*.rs");
+        assert_eq!(caret_filter.as_slice(), &[Constraint::Glob("^dir/*.rs")]);
+    }
 }

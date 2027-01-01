@@ -228,6 +228,7 @@ pub(crate) fn grep_search<'a>(
     let full_scan_empty = result.matches.is_empty() && result.next_file_offset == 0;
     if !full_scan_empty
         || query.constraints.is_empty()
+        || options.mode == GrepMode::Regex
         || options.classify_definitions == super::DefinitionMode::DefinitionOnly
         || abort_signal.load(Ordering::Relaxed)
     {

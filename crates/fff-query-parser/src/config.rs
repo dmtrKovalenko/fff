@@ -129,6 +129,11 @@ impl ParserConfig for GrepConfig {
 
         let bytes = token.as_bytes();
 
+        // Regex syntax (alternation, escaped slash-star) is never a path glob.
+        if bytes.contains(&b'|') || bytes.windows(3).any(|w| w == b"/\\*") {
+            return false;
+        }
+
         // Contains path separator → clearly a path glob
         if bytes.contains(&b'/') {
             return true;
@@ -207,6 +212,7 @@ impl ParserConfig for AiGrepConfig {
             && bytes[0] == b'*'
             && bytes[bytes.len() - 1] == b'*'
             && !bytes[1..bytes.len() - 1].contains(&b'*')
+            && !bytes.contains(&b'|')
     }
 }
 

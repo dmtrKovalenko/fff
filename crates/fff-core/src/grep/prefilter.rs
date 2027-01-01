@@ -87,6 +87,7 @@ pub(super) fn prefilter_with_filepath_retry<'a>(
     );
 
     if !files_to_search.is_empty()
+        || options.mode == super::GrepMode::Regex
         || options.classify_definitions == super::DefinitionMode::DefinitionOnly
     {
         return (files_to_search, filtered_file_count);

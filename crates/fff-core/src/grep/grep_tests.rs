@@ -961,6 +961,202 @@ fn regex_fallback_keeps_file_path_scope_issue_756() {
         vec!["scope/target.css"],
         "regex fallback must not leak outside the FilePath scope"
     );
+
+    let dir_query = QueryParser::new(AiGrepConfig).parse(r"scope/ ^/\* |^\s*/\* ----------");
+    let dir_result = picker.grep(&dir_query, &options);
+    let mut dir_paths: Vec<String> = dir_result
+        .files
+        .iter()
+        .map(|f| f.relative_path(&picker))
+        .collect();
+    dir_paths.sort();
+    assert_eq!(
+        dir_paths,
+        vec!["scope/target.css"],
+        "regex query must stay within the PathSegment scope"
+    );
+}
+
+#[test]
+fn regex_alternation_with_path_scope_does_not_leak_issue_1036() {
+    use fff_query_parser::{AiGrepConfig, GrepConfig, QueryParser};
+    let dir = tempfile::tempdir().unwrap();
+    let base = crate::path_utils::canonicalize(dir.path()).unwrap();
+    std::fs::create_dir(base.join("src")).unwrap();
+    std::fs::create_dir(base.join("other")).unwrap();
+    std::fs::write(base.join("src").join("a.txt"), "alpha\n").unwrap();
+    std::fs::write(base.join("other").join("b.txt"), "foo\nbar\n").unwrap();
+
+    let mut picker = FilePicker::new(FilePickerOptions {
+        base_path: base.to_str().unwrap().into(),
+        watch: false,
+        ..Default::default()
+    })
+    .unwrap();
+    picker.collect_files().unwrap();
+
+    let options = crate::GrepSearchOptions {
+        mode: super::GrepMode::Regex,
+        smart_case: true,
+        max_matches_per_file: 50,
+        page_limit: 50,
+        ..Default::default()
+    };
+
+    let empty_queries = [
+        "src/ nomatch|foo",
+        "src/ (nomatch|foo)",
+        "src/ foo",
+        "src/ nomatch|bar|foo",
+        "src/*.txt nomatch|foo",
+        "{src,lib} nomatch|foo",
+        "*.rs nomatch|foo",
+        "!*.txt nomatch|foo",
+        "!other/ nomatch|foo",
+        "!other nomatch|foo",
+        "nonexistent/ nomatch|foo",
+    ];
+
+    for raw in empty_queries {
+        for query in [
+            QueryParser::new(AiGrepConfig).parse(raw),
+            QueryParser::new(GrepConfig).parse(raw),
+        ] {
+            let result = picker.grep(&query, &options);
+            assert!(
+                result.matches.is_empty(),
+                "expected no matches for `{raw}`, got {:?}",
+                result
+                    .files
+                    .iter()
+                    .map(|f| f.relative_path(&picker))
+                    .collect::<Vec<_>>()
+            );
+            assert!(!result.literal_fallback, "unexpected fallback for `{raw}`");
+        }
+    }
+
+    let file_scoped = QueryParser::new(AiGrepConfig).parse("src/a.txt nomatch|foo");
+    let file_result = picker.grep(&file_scoped, &options);
+    assert!(file_result.matches.is_empty());
+    assert!(!file_result.literal_fallback);
+
+    let in_scope = QueryParser::new(AiGrepConfig).parse("src/ alpha|foo");
+    let result = picker.grep(&in_scope, &options);
+    let paths: Vec<String> = result
+        .files
+        .iter()
+        .map(|f| f.relative_path(&picker))
+        .collect();
+    assert_eq!(paths, vec!["src/a.txt"]);
+}
+
+#[test]
+fn invalid_regex_in_scoped_query_keeps_scope_and_reports_error() {
+    use fff_query_parser::{GrepConfig, QueryParser};
+    let dir = tempfile::tempdir().unwrap();
+    let base = crate::path_utils::canonicalize(dir.path()).unwrap();
+    std::fs::write(base.join("outside.txt"), "literal *.rs [ text\n").unwrap();
+
+    let mut picker = FilePicker::new(FilePickerOptions {
+        base_path: base.to_str().unwrap().into(),
+        watch: false,
+        ..Default::default()
+    })
+    .unwrap();
+    picker.collect_files().unwrap();
+
+    let options = crate::GrepSearchOptions {
+        mode: super::GrepMode::Regex,
+        smart_case: true,
+        max_matches_per_file: 50,
+        page_limit: 50,
+        ..Default::default()
+    };
+
+    let query = QueryParser::new(GrepConfig).parse("*.rs [");
+    let result = picker.grep(&query, &options);
+    assert!(!result.literal_fallback);
+    assert!(result.matches.is_empty());
+    assert!(
+        result.regex_fallback_error.is_some(),
+        "invalid regex in a scoped query must still report the regex compilation error"
+    );
+}
+
+#[test]
+fn regex_filepath_scope_enforced_with_bigram_index() {
+    use fff_query_parser::{AiGrepConfig, QueryParser};
+    let dir = tempfile::tempdir().unwrap();
+    let base = crate::path_utils::canonicalize(dir.path()).unwrap();
+    std::fs::create_dir(base.join("src")).unwrap();
+    std::fs::create_dir(base.join("other")).unwrap();
+    std::fs::write(base.join("src").join("a.txt"), "alpha\n").unwrap();
+    std::fs::write(base.join("other").join("b.txt"), "foo\nbar\n").unwrap();
+    std::fs::write(
+        base.join("other").join("c.txt"),
+        "missing.css *.rs ^nomatch$\n",
+    )
+    .unwrap();
+    std::fs::write(base.join("other").join("d.txt"), "filler one\n").unwrap();
+    std::fs::write(base.join("other").join("e.txt"), "filler two\n").unwrap();
+
+    let mut picker = FilePicker::new(FilePickerOptions {
+        base_path: base.to_str().unwrap().into(),
+        watch: false,
+        ..Default::default()
+    })
+    .unwrap();
+    picker.collect_files().unwrap();
+
+    let builder = BigramIndexBuilder::new(picker.get_files().len());
+    let skip = BigramIndexBuilder::new(picker.get_files().len());
+    for (index, file) in picker.get_files().iter().enumerate() {
+        let content = std::fs::read(base.join(file.relative_path(&picker))).unwrap();
+        builder.add_file_content(&skip, index, &content);
+    }
+    picker.set_bigram_index(builder.compress(None));
+
+    let regex_options = crate::GrepSearchOptions {
+        mode: super::GrepMode::Regex,
+        smart_case: true,
+        max_matches_per_file: 50,
+        page_limit: 50,
+        ..Default::default()
+    };
+
+    // Existing FilePath excluded by bigram candidates must not strip FilePath and leak `other/b.txt`.
+    let existing_scoped = QueryParser::new(AiGrepConfig).parse("src/a.txt nomatch|foo");
+    let res = picker.grep(&existing_scoped, &regex_options);
+    assert!(
+        res.matches.is_empty(),
+        "bigram exclusion must not strip FilePath"
+    );
+
+    // Nonexistent FilePath on initial regex pass must not broaden to `other/b.txt`.
+    let missing_initial = QueryParser::new(AiGrepConfig).parse("nonexistent/a.txt nomatch|foo");
+    let res = picker.grep(&missing_initial, &regex_options);
+    assert!(
+        res.matches.is_empty(),
+        "missing FilePath must not broaden regex pass"
+    );
+
+    // Nonexistent FilePath kept in regex plaintext fallback must not be stripped and leak `other/c.txt`.
+    let missing_fallback = QueryParser::new(AiGrepConfig).parse("missing.css *.rs ^nomatch$");
+    let res = picker.grep(&missing_fallback, &regex_options);
+    assert!(
+        res.matches.is_empty(),
+        "missing FilePath must not be stripped in regex fallback"
+    );
+
+    // Ordinary PlainText mode retains its FilePath retry behavior.
+    let plain_options = crate::GrepSearchOptions {
+        mode: super::GrepMode::PlainText,
+        ..regex_options
+    };
+    let plain_query = QueryParser::new(AiGrepConfig).parse("missing.css foo");
+    let plain_res = picker.grep(&plain_query, &plain_options);
+    assert_eq!(plain_res.matches.len(), 1);
 }
 
 #[test]
