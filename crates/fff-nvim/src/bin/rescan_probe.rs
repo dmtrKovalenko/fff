@@ -15,7 +15,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !RESCAN_STATS_ENABLED {
         return Err(
             "this build has rescan accounting compiled out; rebuild with \
-                    `--features rescan-stats` (or drop `--release`)"
+                    `--features rescan-stats`"
                 .into(),
         );
     }

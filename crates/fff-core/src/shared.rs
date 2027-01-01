@@ -201,7 +201,9 @@ impl SharedFilePicker {
     }
 
     /// Returns admitted and throttled rescan requests by reason.
-    /// Counters start at picker creation or the last reset.
+    /// Stays at zero unless this crate is built with the `rescan-stats`
+    /// feature, including debug builds. Counters start at picker creation
+    /// or the last reset.
     pub fn rescan_stats(&self) -> RescanStats {
         self.0.rescans.snapshot()
     }

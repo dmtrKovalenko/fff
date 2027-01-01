@@ -17,7 +17,7 @@ libgit2 = ["fff/libgit2", "dep:git2"]
 default = ["ripgrep", "gitoxide"]
 ripgrep = ["fff/ripgrep", "fff-query-parser/ripgrep", "dep:ignore"]
 zlob = ["fff/zlob", "fff-query-parser/zlob", "dep:zlob"]
-# Keep full-rescan accounting in a release build; required by rescan_probe.
+# Opt-in full-rescan accounting for the rescan_probe binary.
 rescan-stats = ["fff/rescan-stats"]
 
 [dependencies]

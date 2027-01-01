@@ -88,7 +88,7 @@ test-setup:
 	fi
 
 test-rust:
-	cargo test --workspace --no-default-features --features zlob --exclude fff-nvim --exclude fff-python
+	cargo test --workspace --no-default-features --features zlob,rescan-stats --exclude fff-nvim --exclude fff-python
 
 bench-search:
 	cargo bench -p fff-search --no-default-features --features zlob,libgit2 --bench fuzzy_search_bench -- $(BENCH_ARGS)
@@ -102,7 +102,7 @@ bench-definition:
 # Watcher rescan harness: asserts that editing, build output, git activity and
 # preview reads all stay on the incremental path instead of re-walking the tree.
 test-rescan:
-	cargo test -p fff-search --no-default-features --features zlob,libgit2 \
+	cargo test -p fff-search --no-default-features --features zlob,libgit2,rescan-stats \
 		--lib --test rescan_regression -- rescan
 
 # Live probe for watcher rescan requests and their causes.
@@ -115,7 +115,7 @@ rescan-probe:
 # The same harness, restricted to cases that currently fail on purpose. Each
 # `#[ignore]` reason names the code that causes the unnecessary rescan.
 test-rescan-known-defects:
-	cargo test --no-fail-fast -p fff-search --no-default-features --features zlob,libgit2 \
+	cargo test --no-fail-fast -p fff-search --no-default-features --features zlob,libgit2,rescan-stats \
 		--lib --test rescan_regression -- --ignored --nocapture
 
 CC ?= cc

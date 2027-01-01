@@ -4,6 +4,6 @@ pub use background_watcher::*;
 mod watch;
 pub use watch::*;
 
-// The harness reads rescan counters, which release builds compile out.
-#[cfg(all(test, any(debug_assertions, feature = "rescan-stats")))]
+// The harness reads rescan counters, which are compiled only with the feature.
+#[cfg(all(test, feature = "rescan-stats"))]
 mod rescan_tests;

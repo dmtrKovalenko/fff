@@ -54,8 +54,8 @@ default = ["ripgrep", "libgit2"]
 libgit2 = ["dep:git2"]
 # Enable C FFI exports
 ffi = []
-# Count full rescans and their causes. Always on in debug builds; enable this
-# to keep the accounting in a release build (used by the rescan_probe binary).
+# Count full rescans and their causes. Off in every profile, including debug,
+# unless this feature is enabled. The rescan probe and rescan tests need it.
 rescan-stats = []
 # Compatibility feature. Classification is controlled per grep call.
 definitions = []

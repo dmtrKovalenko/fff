@@ -1,4 +1,4 @@
-#![cfg(any(debug_assertions, feature = "rescan-stats"))]
+#![cfg(feature = "rescan-stats")]
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
