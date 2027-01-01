@@ -11,6 +11,11 @@ M.state = {
 }
 
 function M.setup()
+  -- Refused base_path leaves no Rust picker; FFI errors raised to Lua can crash prebuilt Linux libs (#1075)
+  local core = require('fff.core')
+  core.ensure_initialized()
+  if not core.is_file_picker_initialized() then return false end
+
   local config = require('fff.conf').get()
   M.state.initialized = true
   M.state.base_path = config.base_path
