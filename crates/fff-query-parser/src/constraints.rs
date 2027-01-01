@@ -40,34 +40,14 @@ pub enum Constraint<'a> {
 impl Constraint<'_> {
     #[inline(always)]
     pub fn is_filename_constraint_token(token: &str) -> bool {
-        let bytes = token.as_bytes();
-
-        // Must NOT end with / or .
-        if token.is_empty() || (bytes.last() == Some(&b'/') && bytes.first() != Some(&b'.')) {
+        let filename = token.rsplit('/').next().unwrap_or_default();
+        let Some((_, extension)) = filename.rsplit_once('.') else {
             return false;
-        }
-
-        // Must NOT contain wildcards (those are globs)
-        if has_wildcards(token) {
-            return false;
-        }
-
-        // Get the filename component (after last /)
-        let filename = token.rsplit('/').next().unwrap_or(token);
-
-        // Extension must exist and look like a real file extension:
-        // starts with an ASCII letter (rejects version numbers like "v2.0"),
-        // followed by alphanumeric chars, max 10 chars total.
-        match filename.rfind('.') {
-            None => false,
-            Some(dot_idx) => {
-                let extension = &filename[dot_idx + 1..];
-
-                extension.starts_with(|c: char| c.is_ascii_alphabetic())
-                    && extension.len() <= 10 // just an sassumption
-                    && extension.bytes().all(|b| b.is_ascii_alphanumeric())
-            }
-        }
+        };
+        extension.len() <= 10
+            && extension.starts_with(|c: char| c.is_ascii_alphabetic())
+            && extension.bytes().all(|b| b.is_ascii_alphanumeric())
+            && !has_wildcards(token)
     }
 }
 

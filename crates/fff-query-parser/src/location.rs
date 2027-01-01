@@ -65,28 +65,19 @@ fn parse_column_range(start_part: &str, end_part: &str) -> Option<Location> {
 
 /// Parse "line:col-line:col" format (position range)
 fn parse_position_range(start_part: &str, end_part: &str) -> Option<Location> {
-    let (start_line, start_col) = parse_number_pair(start_part, ':')?;
-    let (end_line, end_col) = parse_number_pair(end_part, ':')?;
-
-    if end_line < start_line || (end_line == start_line && end_col < start_col) {
+    let start = parse_number_pair(start_part, ':')?;
+    let end = parse_number_pair(end_part, ':')?;
+    if end < start {
         return Some(Location::Position {
-            line: start_line,
-            col: start_col,
+            line: start.0,
+            col: start.1,
         });
     }
-
-    Some(Location::Range {
-        start: (start_line, start_col),
-        end: (end_line, end_col),
-    })
+    Some(Location::Range { start, end })
 }
 
 /// Try to parse range patterns (contains '-')
 fn try_parse_column_range(location: &str) -> Option<Location> {
-    if !location.contains('-') {
-        return None;
-    }
-
     let (start_part, end_part) = location.split_once('-')?;
 
     // Try position range (line:col-line:col)
@@ -105,10 +96,6 @@ fn try_parse_column_range(location: &str) -> Option<Location> {
 
 /// Try to parse position patterns (contains ':' but not '-')
 fn try_parse_column_position(location: &str) -> Option<Location> {
-    if !location.contains(':') {
-        return None;
-    }
-
     let (line_str, col_str) = location.split_once(':')?;
     let line = line_str.parse::<i32>().ok()?;
     let col = col_str.parse::<i32>().ok()?;
@@ -120,9 +107,7 @@ fn try_parse_column_position(location: &str) -> Option<Location> {
 fn parse_column_location(query: &str) -> Option<(&str, Location)> {
     // Left to right, because `file:12:4` splits at its first colon. A Windows
     // drive letter (`C:\...`) just makes that first colon fail and we move on.
-    let mut from = 0;
-    while let Some(offset) = query[from..].find(':') {
-        let at = from + offset;
+    for (at, _) in query.match_indices(':') {
         let location_part = &query[at + 1..];
 
         if let Some(range_location) = try_parse_column_range(location_part) {
@@ -136,8 +121,6 @@ fn parse_column_location(query: &str) -> Option<(&str, Location)> {
         if let Ok(line_location) = location_part.parse::<i32>() {
             return Some((&query[..at], Location::Line(line_location)));
         }
-
-        from = at + 1;
     }
 
     None
@@ -195,6 +178,52 @@ pub fn parse_location(query: &str) -> (&str, Option<Location>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordered_and_reversed_ranges() {
+        use Location::*;
+        for (suffix, expected) in [
+            (
+                "3-3",
+                Range {
+                    start: (3, 0),
+                    end: (3, 0),
+                },
+            ),
+            ("3-2", Line(3)),
+            (
+                "3:5-5",
+                Range {
+                    start: (3, 5),
+                    end: (3, 5),
+                },
+            ),
+            ("3:5-4", Line(3)),
+            (
+                "3:5-3:5",
+                Range {
+                    start: (3, 5),
+                    end: (3, 5),
+                },
+            ),
+            ("3:5-3:4", Position { line: 3, col: 5 }),
+            ("3:5-2:6", Position { line: 3, col: 5 }),
+            (
+                "3:5-4:1",
+                Range {
+                    start: (3, 5),
+                    end: (4, 1),
+                },
+            ),
+        ] {
+            let input = format!("C:/a:b/λ.rs:{suffix}");
+            assert_eq!(
+                parse_location(&input),
+                ("C:/a:b/λ.rs", Some(expected)),
+                "{input}"
+            );
+        }
+    }
 
     #[test]
     fn test_location_parsing() {
