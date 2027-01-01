@@ -7,6 +7,11 @@ search and grep use pinned FFF and VS Code checkouts on ext4 and Btrfs. Each
 revision also runs selected query parsing, definition matching, globbing,
 bigram indexing and SIMD substring search cases.
 
+`grep_repo/first_plain_rare` times a fresh picker's first unindexed search,
+including cache population. Each sample excludes the file walk and picker
+destruction. The OS file cache can already be warm. The other grep cases
+reuse a picker across queries.
+
 Automatic measurements use the diff from the merge base with `main` to the
 PR head. This includes changes from earlier PRs in the stack. The
 `PERF_PATHS` list in `.github/workflows/performance.yml` defines which source
