@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tempfile::TempDir;
 
 use rand::rngs::SmallRng;
@@ -246,11 +246,6 @@ impl Compressor {
 struct FileState {
     name: String,
     token: String,
-    #[allow(dead_code)]
-    is_base: bool,
-    /// Epoch second when this file was last written (used to detect same-second
-    /// re-edits that wouldn't bump mtime and thus wouldn't invalidate the mmap).
-    last_write_sec: u64,
 }
 
 #[test]
@@ -265,7 +260,6 @@ fn fuzz_file_operations_stress() {
     let base = tmp.path();
 
     // Timing accumulators.
-    let mut t_sleep = Duration::ZERO;
     let mut t_git = Duration::ZERO;
     let mut t_bigram_wait = Duration::ZERO;
     let mut t_grep_plain = Duration::ZERO;
@@ -286,12 +280,7 @@ fn fuzz_file_operations_stress() {
         let name = format!("seed_{i:04}.rs");
         let token = format!("FUZZ_SEED_{i:04}");
         write_diverse_file(base, &name, &token, i);
-        live_files.push(FileState {
-            name,
-            token,
-            is_base: true,
-            last_write_sec: 0, // set before index build, doesn't matter
-        });
+        live_files.push(FileState { name, token });
         next_file_id += 1;
     }
 
@@ -316,7 +305,16 @@ fn fuzz_file_operations_stress() {
     .expect("Failed to create FilePicker");
 
     let t0 = std::time::Instant::now();
-    wait_for_bigram(&shared_picker);
+    assert!(shared_picker.wait_for_indexing_complete(Duration::from_secs(30)));
+    assert!(
+        shared_picker
+            .read()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .bigram_index()
+            .is_some()
+    );
     t_bigram_wait += t0.elapsed();
 
     // Sanity: all initial tokens findable via plain grep.
@@ -333,11 +331,6 @@ fn fuzz_file_operations_stress() {
         }
     }
 
-    // Sleep so mtime advances past the scan snapshot timestamp.
-    let t0 = std::time::Instant::now();
-    std::thread::sleep(Duration::from_millis(1100));
-    t_sleep += t0.elapsed();
-
     let mut op_counter: usize = 0;
 
     for round in 0..NUM_ROUNDS {
@@ -346,17 +339,6 @@ fn fuzz_file_operations_stress() {
         if roll < 40 && !live_files.is_empty() {
             // ── EDIT existing file (40%) ──
             let idx = rng.next_u32() as usize % live_files.len();
-
-            // on_create_or_modify uses mtime (seconds granularity) to decide
-            // whether to invalidate the mmap cache. If we re-edit a file in
-            // the same second it was last written, the mtime won't change and
-            // the stale cached content will be returned. Sleep to advance mtime.
-            let now_sec = epoch_secs();
-            if live_files[idx].last_write_sec >= now_sec {
-                let t0 = std::time::Instant::now();
-                std::thread::sleep(Duration::from_millis(1100));
-                t_sleep += t0.elapsed();
-            }
 
             let old_token = live_files[idx].token.clone();
             let new_token = format!("FUZZ_{round:02}_{op_counter:04}");
@@ -375,7 +357,6 @@ fn fuzz_file_operations_stress() {
 
             dead_tokens.push(old_token);
             live_files[idx].token = new_token;
-            live_files[idx].last_write_sec = epoch_secs();
             op_counter += 1;
         } else if roll < 60 {
             // ── CREATE new file (20%) ──
@@ -393,12 +374,7 @@ fn fuzz_file_operations_stress() {
                 );
             }
 
-            live_files.push(FileState {
-                name,
-                token,
-                is_base: false,
-                last_write_sec: epoch_secs(),
-            });
+            live_files.push(FileState { name, token });
             next_file_id += 1;
             op_counter += 1;
         } else if roll < 75 && !live_files.is_empty() {
@@ -450,8 +426,6 @@ fn fuzz_file_operations_stress() {
             }
 
             live_files[idx].name = new_name;
-            live_files[idx].is_base = false;
-            live_files[idx].last_write_sec = epoch_secs();
             next_file_id += 1;
             op_counter += 1;
         }
@@ -519,7 +493,7 @@ fn fuzz_file_operations_stress() {
     }
 
     let total = test_start.elapsed();
-    let t_overhead = t_sleep + t_bigram_wait + t_git;
+    let t_overhead = t_bigram_wait + t_git;
     let t_search = t_grep_plain + t_grep_regex + t_fuzzy + t_dead_check;
     let t_mutations = total.saturating_sub(t_overhead + t_search);
     let n_grep_plain = grep_plain_calls.load(std::sync::atomic::Ordering::Relaxed);
@@ -534,10 +508,6 @@ fn fuzz_file_operations_stress() {
         total.as_secs_f64() * 1000.0
     );
     eprintln!("║  ── Overhead ─────────────────────────────────────── ║");
-    eprintln!(
-        "║  Sleep (mtime waits):      {:>8.1}ms                ║",
-        t_sleep.as_secs_f64() * 1000.0
-    );
     eprintln!(
         "║  Git init+commit:          {:>8.1}ms                ║",
         t_git.as_secs_f64() * 1000.0
@@ -613,20 +583,8 @@ fn write_diverse_file_with_domain(dir: &Path, name: &str, token: &str, domain_id
 
 fn grep_plain_opts() -> GrepSearchOptions {
     GrepSearchOptions {
-        max_file_size: 10 * 1024 * 1024,
-        max_matches_per_file: 200,
-        smart_case: true,
-        casing: None,
-        file_offset: 0,
         page_limit: 500,
-        mode: GrepMode::PlainText,
-        time_budget_ms: 0,
-        enforce_time_budget: false,
-        before_context: 0,
-        after_context: 0,
-        classify_definitions: Default::default(),
-        trim_whitespace: false,
-        abort_signal: None,
+        ..Default::default()
     }
 }
 
@@ -706,29 +664,6 @@ fn fuzzy_search_paths(picker: &FilePicker, query: &str) -> Vec<String> {
         .collect()
 }
 
-fn wait_for_bigram(shared_picker: &SharedFilePicker) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        std::thread::sleep(Duration::from_millis(50));
-        let ready = shared_picker
-            .read()
-            .ok()
-            .map(|guard| {
-                guard
-                    .as_ref()
-                    .is_some_and(|p| !p.is_scan_active() && p.bigram_index().is_some())
-            })
-            .unwrap_or(false);
-        if ready {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "Timed out waiting for bigram build"
-        );
-    }
-}
-
 fn git_run(dir: &Path, args: &[&str]) {
     let out = Command::new("git")
         .args(args)
@@ -745,13 +680,6 @@ fn git_run(dir: &Path, args: &[&str]) {
         args,
         String::from_utf8_lossy(&out.stderr)
     );
-}
-
-fn epoch_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs()
 }
 
 fn git_init_and_commit(dir: &Path) {

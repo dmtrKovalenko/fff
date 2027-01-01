@@ -856,6 +856,7 @@ dependencies = [
  "memmap2",
  "mimalloc",
  "neo_frizbee",
+ "nix",
  "notify",
  "notify-debouncer-full",
  "parking_lot",

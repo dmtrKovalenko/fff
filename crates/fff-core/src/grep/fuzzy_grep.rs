@@ -1,31 +1,23 @@
+use super::grep::GrepContext;
 use crate::match_offsets::char_indices_to_byte_offsets;
-use crate::types::{ContentCacheBudget, FileItem, SearchMaps};
+use crate::types::{FileItem, SearchBuffer};
 use fff_grep::lines::LineStep;
 use rayon::prelude::*;
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::sink::{strip_line_terminators, truncate_display_bytes};
 use super::types::{GrepMatch, GrepResult, GrepSearchOptions};
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn fuzzy_grep_search<'a>(
     grep_text: &str,
     files_to_search: &mut super::prefilter::RankedFiles<'a>,
     options: &GrepSearchOptions,
-    total_files: usize,
+    ctx: GrepContext<'a, '_>,
     filtered_file_count: usize,
     case_insensitive: bool,
-    budget: &ContentCacheBudget,
-    abort_signal: &AtomicBool,
-    base_path: &Path,
-    follow_symlinks: bool,
-    arenas: crate::index::layers::LayerArenas,
 ) -> GrepResult<'a> {
-    #[cfg(unix)]
-    let base_dir = std::fs::File::open(base_path).ok();
-    #[cfg(not(unix))]
-    let base_dir = None;
+    let total_files = ctx.picker.live_file_count();
+    let reader = ctx.reader(files_to_search.len(), options.max_file_size);
     // max_typos controls how many *needle* characters can be unmatched.
     // A transposition (e.g. "shcema" -> "schema") costs ~1 typo with
     // default gap penalties. We scale max_typos by needle length:
@@ -140,44 +132,26 @@ pub(super) fn fuzzy_grep_search<'a>(
         chunk_start = chunk_end;
         chunk_size = (chunk_size * growth).min(max_chunk);
 
-        // Parallel phase with `map_init`: each rayon worker thread clones the
-        // matcher once and gets a reusable read buffer + mmap slot. Buffer holds
-        // small files, slot holds fresh mmap for cache-miss files ≥ FRESH_MMAP_THRESHOLD.
         let chunk_results: Vec<(usize, &'a FileItem, Vec<GrepMatch>)> = chunk
             .par_iter()
             .enumerate()
             .map_init(
-                || {
-                    (
-                        matcher.clone(),
-                        Vec::with_capacity(64 * 1024),
-                        SearchMaps::default(),
-                    )
-                },
-                |(matcher, buf, mmap_slot), (local_idx, file)| {
+                || (matcher.clone(), SearchBuffer::default()),
+                |(matcher, scratch), (local_idx, file)| {
                     // File 0 is never skipped so a page always consumes at least one
                     // file (cursor 0 means "done").
                     let idx = chunk_offset + local_idx;
                     if idx > 0
-                        && (abort_signal.load(Ordering::Relaxed)
+                        && (ctx.abort_signal.load(Ordering::Relaxed)
                             || time_budget.is_some_and(|b| search_start.elapsed() > b))
                     {
                         first_skipped.fetch_min(idx, Ordering::Relaxed);
                         return None;
                     }
 
-                    let file_arena = arenas.get(file.layer_id());
+                    let file_arena = ctx.arenas.get(file.layer_id());
 
-                    let file_bytes = file.get_content_for_search(
-                        buf,
-                        mmap_slot,
-                        file_arena,
-                        base_path,
-                        budget,
-                        base_dir.as_ref(),
-                        options.max_file_size,
-                        follow_symlinks,
-                    )?;
+                    let file_bytes = reader.read(file, file_arena, scratch)?;
 
                     if min_chars_required > 0 {
                         let mut chars_found = 0usize;
@@ -337,7 +311,7 @@ pub(super) fn fuzzy_grep_search<'a>(
                     Some((idx, *file, file_matches))
                 },
             )
-            .flatten()
+            .flatten_iter()
             .collect();
 
         for result in chunk_results {
