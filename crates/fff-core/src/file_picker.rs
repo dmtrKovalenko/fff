@@ -880,6 +880,7 @@ impl FilePicker {
             }
         }
         self.cache_budget = budget;
+        self.has_explicit_cache_budget = true;
     }
 
     /// Get all indexed files sorted by path.
@@ -1187,7 +1188,6 @@ impl FilePicker {
             ScanConfig {
                 content_indexing,
                 watch,
-                auto_cache_budget: true,
                 install_watcher: true,
                 follow_symlinks,
                 ignore_options,
@@ -1264,11 +1264,7 @@ impl FilePicker {
         });
         let sync = sync?;
 
-        let file_count = sync.files.len();
         self.commit_new_sync(sync);
-        if !self.has_explicit_cache_budget {
-            self.cache_budget = ContentCacheBudget::new_for_repo(file_count);
-        }
 
         if let Some(status) = status {
             self.update_git_statuses(status, &empty_frecency)?;
@@ -1535,7 +1531,11 @@ impl FilePicker {
     // compare against it and drop it off the lock.
     pub(crate) fn commit_new_sync(&mut self, sync: FileSync) -> FileSync {
         let restore_changes = self.take_restore_changes();
-        self.cache_budget.reset();
+        if self.has_explicit_cache_budget {
+            self.cache_budget.reset();
+        } else {
+            self.cache_budget = ContentCacheBudget::new_for_repo(sync.live_count);
+        }
         let mut previous = std::mem::replace(&mut self.sync_data, sync);
         self.sync_data.adopt_overlays(&mut previous);
         // Keep watcher edits made while the new files are indexed off-lock.

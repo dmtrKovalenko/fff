@@ -778,29 +778,15 @@ pub extern "C" fn fff_restart_index(
         Err(e) => return FffResult::err(&format!("Failed to canonicalize path: {}", e)),
     };
 
-    let mut options = fff::FilePickerOptions {
-        base_path: canonical_path.to_string_lossy().into_owned(),
-        enable_content_indexing: true,
-        ..Default::default()
-    };
-    let ignore_options = {
-        let guard = match inst.picker.read() {
-            Ok(g) => g,
-            Err(e) => return FffResult::err(&format!("Failed to acquire file picker lock: {e}")),
-        };
-        if let Some(picker) = guard.as_ref() {
-            options.enable_mmap_cache = picker.has_mmap_cache();
-            options.enable_content_indexing = picker.has_content_indexing();
-            options.watch = picker.has_watcher();
-            options.mode = picker.mode();
-            options.enable_fs_root_scanning = picker.fs_root_scanning_enabled();
-            options.enable_home_dir_scanning = picker.home_dir_scanning_enabled();
-            options.follow_symlinks = picker.follows_symlinks();
-            options.git_recency = picker.git_recency_config();
-            picker.ignore_options().clone()
-        } else {
-            FilePickerIgnoreOptions::default()
-        }
+    let base = canonical_path.to_string_lossy().into_owned();
+    let (options, ignore_options) = match with_picker_value(fff_handle, |picker| {
+        Ok((
+            restart_options(picker, base),
+            picker.ignore_options().clone(),
+        ))
+    }) {
+        Ok(options) => options,
+        Err(e) => return e,
     };
 
     match FilePicker::new_with_shared_state_and_ignore_options(
@@ -1399,6 +1385,29 @@ fn search(
     })
 }
 
+fn restart_options(picker: &FilePicker, base_path: String) -> fff::FilePickerOptions {
+    fff::FilePickerOptions {
+        base_path,
+        enable_mmap_cache: picker.has_mmap_cache(),
+        enable_content_indexing: picker.has_content_indexing(),
+        watch: picker.has_watcher(),
+        mode: picker.mode(),
+        enable_fs_root_scanning: picker.fs_root_scanning_enabled(),
+        enable_home_dir_scanning: picker.home_dir_scanning_enabled(),
+        follow_symlinks: picker.follows_symlinks(),
+        git_recency: picker.git_recency_config(),
+        cache_budget: picker.has_explicit_cache_budget().then(|| {
+            let budget = picker.cache_budget();
+            fff::ContentCacheBudget {
+                max_files: budget.max_files,
+                max_bytes: budget.max_bytes,
+                max_file_size: budget.max_file_size,
+                ..Default::default()
+            }
+        }),
+    }
+}
+
 fn default_if_zero<T: PartialEq + From<u8>>(val: T, default: T) -> T {
     if val == T::from(0) { default } else { val }
 }
@@ -1432,5 +1441,51 @@ fn with_picker_value<T>(
     match guard.as_ref() {
         Some(picker) => f(picker),
         None => Err(FffResult::err("File picker not initialized")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn restart_preserves_explicit_cache_limits_but_starts_empty() {
+        let auto = FilePicker::new(Default::default()).unwrap();
+        assert!(restart_options(&auto, ".".into()).cache_budget.is_none());
+
+        let picker = FilePicker::new(fff::FilePickerOptions {
+            cache_budget: fff::ContentCacheBudget::from_overrides(2, 8192, 4096),
+            enable_mmap_cache: true,
+            enable_content_indexing: true,
+            follow_symlinks: true,
+            enable_home_dir_scanning: true,
+            enable_fs_root_scanning: true,
+            mode: FFFMode::Ai,
+            git_recency: fff::GitRecencyConfig {
+                max_commits: 2,
+                ..Default::default()
+            },
+            watch: false,
+            ..Default::default()
+        })
+        .unwrap();
+        let old = picker.cache_budget();
+        old.cached_count.store(1, Ordering::Relaxed);
+        old.cached_bytes.store(512, Ordering::Relaxed);
+        let options = restart_options(&picker, "other".into());
+        assert_eq!(options.base_path, "other");
+        assert!(options.enable_mmap_cache && options.enable_content_indexing);
+        assert!(options.enable_home_dir_scanning && options.enable_fs_root_scanning);
+        assert_eq!(options.mode, FFFMode::Ai);
+        assert_eq!(options.git_recency.max_commits, 2);
+        assert!(options.follow_symlinks && !options.watch);
+        let new = options.cache_budget.unwrap();
+        assert_eq!(
+            (new.max_files, new.max_bytes, new.max_file_size),
+            (2, 8192, 4096)
+        );
+        assert_eq!(new.cached_count.load(Ordering::Relaxed), 0);
+        assert_eq!(new.cached_bytes.load(Ordering::Relaxed), 0);
     }
 }

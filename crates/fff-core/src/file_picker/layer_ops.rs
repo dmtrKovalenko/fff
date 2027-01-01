@@ -13,7 +13,7 @@ use crate::index::layers::{LayerId, LayerInfo, LayerStack, LayerViews, SESSION_L
 use crate::index::snapshot::LayerSnapshot;
 use crate::parallelism::BACKGROUND_THREAD_POOL;
 use crate::simd_path::{ArenaView, ChunkedPathStoreBuilder};
-use crate::types::{ContentCacheBudget, DirItem, FileItem};
+use crate::types::{DirItem, FileItem};
 
 impl FileSync {
     // Imported records are appended after the session. Move only the session above them.
@@ -451,10 +451,6 @@ impl FilePicker {
         sync.ignore_rules = self.ignore_rules();
         let file_count = sync.files.len();
         self.commit_new_sync(sync);
-
-        if !self.has_explicit_cache_budget {
-            self.cache_budget = ContentCacheBudget::new_for_repo(file_count);
-        }
         info!(file_count, elapsed = ?started.elapsed(), "Imported base index");
 
         Ok(())

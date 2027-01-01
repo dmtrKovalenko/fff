@@ -60,13 +60,18 @@ static void legacy_constructors(void) {
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
     void *first = take(fff_create_instance(root, NULL, NULL, false, false, false, false, false));
     void *second = take(fff_create_instance2(dir, NULL, NULL, false, true, false, false, false,
-                                             NULL, NULL, 1, 1024, 1024));
+                                             NULL, NULL, 1, 1024, 6));
 #pragma GCC diagnostic pop
     CHECK(take_int(fff_wait_for_indexing_complete(first, 5000)) == 1);
     CHECK(take_int(fff_wait_for_indexing_complete(second, 5000)) == 1);
     CHECK(take_int(fff_layer_file_count(first, 0)) == 2);
     fff_destroy(first);
     CHECK(take_int(fff_layer_file_count(second, 0)) == 1);
+    expect_count(fff_live_grep(second, "start", 0, 0, 0, false, 0, 0, 0, 0, 0, 0), 0);
+    take_int(fff_restart_index(second, root));
+    CHECK(take_int(fff_wait_for_indexing_complete(second, 5000)) == 1);
+    CHECK(take_int(fff_layer_file_count(second, 0)) == 2);
+    expect_count(fff_live_grep(second, "start", 0, 0, 0, false, 0, 0, 0, 0, 0, 0), 1);
     fff_destroy(second);
 }
 

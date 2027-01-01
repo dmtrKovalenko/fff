@@ -11,7 +11,6 @@ use crate::index::snapshot::LayerSnapshot;
 use crate::index::{build_bigram_index, sniff_binary_for_non_indexable};
 use crate::parallelism::{BACKGROUND_THREAD_POOL, indexing_pool};
 use crate::shared::{SharedFilePicker, SharedFrecency};
-use crate::types::ContentCacheBudget;
 use crate::types::file_io::ScanFile;
 use crate::watch::{BackgroundWatcher, WatcherOptions};
 
@@ -44,7 +43,6 @@ impl ScanSignals {
 pub(crate) struct ScanConfig {
     pub(crate) content_indexing: bool,
     pub(crate) watch: bool,
-    pub(crate) auto_cache_budget: bool,
     pub(crate) install_watcher: bool,
     pub(crate) follow_symlinks: bool,
     pub(crate) ignore_options: FilePickerIgnoreOptions,
@@ -119,7 +117,6 @@ impl ScanJob {
         let new_scan_config = ScanConfig {
             content_indexing: picker.has_content_indexing(),
             watch: picker.has_watcher(),
-            auto_cache_budget: !picker.has_explicit_cache_budget(),
             install_watcher: false, // the watcher is independent of rescan, it is not restarting EVER
             follow_symlinks: picker.follows_symlinks(),
             ignore_options: picker.ignore_options().clone(),
@@ -252,13 +249,8 @@ impl ScanJob {
             if restored {
                 sync.ignore_rules = picker.ignore_rules();
             }
-            let live_count = sync.live_count;
             previous = picker.commit_new_sync(sync);
             scm_status_worker = Arc::clone(&picker.scm_status_worker);
-
-            if config.auto_cache_budget && !picker.has_explicit_cache_budget() {
-                picker.set_cache_budget(ContentCacheBudget::new_for_repo(live_count));
-            }
         } else {
             error!("failed to install scan results into picker");
             return;
@@ -806,7 +798,6 @@ mod tests {
         let config = ScanConfig {
             content_indexing: true,
             watch: false,
-            auto_cache_budget: false,
             install_watcher: false,
             follow_symlinks: false,
             ignore_options: Default::default(),
