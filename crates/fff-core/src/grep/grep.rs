@@ -458,7 +458,11 @@ pub(super) fn perform_grep<'a>(
         (true, false) => base_chunk * 8,
         (false, _) => (base_chunk * 256).max(8 * 1024),
     };
-    let mut chunk_size = base_chunk;
+    let mut chunk_size = if options.page_limit == usize::MAX && time_budget.is_none() {
+        max_chunk
+    } else {
+        base_chunk
+    };
     let mut start = 0;
     while start < count {
         let end = (start + chunk_size).min(count);

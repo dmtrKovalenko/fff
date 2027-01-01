@@ -594,7 +594,7 @@ impl FileItem {
 /// Options for creating a [`FilePicker`].
 pub struct FilePickerOptions {
     pub base_path: String,
-    /// Preload the content cache for high-frecency files after the initial scan.
+    /// Keep a bounded set of high-priority files for grep during content indexing on Unix.
     pub enable_mmap_cache: bool,
     /// Build content index after the initial scan for faster content-aware filtering
     pub enable_content_indexing: bool,
@@ -603,7 +603,7 @@ pub struct FilePickerOptions {
     /// Explicit cache budget. When `None`, the budget is auto-computed from
     /// the repo size after the initial scan completes.
     pub cache_budget: Option<ContentCacheBudget>,
-    /// When `false` no background watcher will be created
+    /// When disabled, rescan to refresh the file list and content index after edits.
     pub watch: bool,
     /// Follow symbolic links during file indexing
     pub follow_symlinks: bool,
@@ -1537,6 +1537,8 @@ impl FilePicker {
             .ok()?;
         Some(PostScanSnapshot {
             files: self.scan_files(),
+            #[cfg(not(windows))]
+            warmup: file_io::Warmup::new(&self.cache_budget, self.enable_mmap_cache),
             arena,
             indexable_count: self.sync_data.indexable_count,
             base_path: self.base_path.clone(),
@@ -2088,6 +2090,8 @@ impl Drop for FilePicker {
 
 pub(crate) struct PostScanSnapshot {
     pub files: Vec<ScanFile>,
+    #[cfg(not(windows))]
+    pub warmup: file_io::Warmup,
     pub arena: Arc<crate::simd_path::ChunkedPathStore>,
     pub indexable_count: usize,
     pub base_path: PathBuf,

@@ -7,6 +7,11 @@ use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
 use crate::constants::{MAX_FFFILE_SIZE, MAX_INDEXABLE_FILE_SIZE, PATH_BUF_SIZE};
 use crate::simd_path::{ArenaView, ChunkedString};
 
+#[cfg(not(windows))]
+mod warmup;
+#[cfg(not(windows))]
+pub(crate) use warmup::Warmup;
+
 // The worker owns these records. Only the immutable path store is shared with the picker.
 pub(crate) struct ScanFile {
     pub path: ChunkedString,
@@ -15,6 +20,10 @@ pub(crate) struct ScanFile {
     pub parent: u32,
     pub needs_stat: bool,
     pub detected_binary: bool,
+    #[cfg(not(windows))]
+    priority: i32,
+    #[cfg(not(windows))]
+    staged: Option<Box<warmup::Staged>>,
 }
 
 impl ScanFile {
@@ -32,6 +41,10 @@ impl ScanFile {
                 parent: file.parent_dir_index,
                 needs_stat: file.size_needs_stat(),
                 detected_binary: false,
+                #[cfg(not(windows))]
+                priority: file.total_frecency_score(),
+                #[cfg(not(windows))]
+                staged: None,
             })
             .collect()
     }
@@ -41,13 +54,13 @@ impl ScanFile {
     }
 
     pub fn read_for_index<'a>(
-        &self,
+        &'a mut self,
         base_path: &Path,
         arena: ArenaView,
         base_dir: Option<&std::fs::File>,
         follow_symlinks: bool,
         buf: &'a mut Vec<u8>,
-    ) -> Result<&'a mut [u8], u64> {
+    ) -> Result<&'a [u8], u64> {
         if self.needs_stat {
             return self
                 .path
@@ -67,10 +80,21 @@ impl ScanFile {
             .open_for_search(arena, base_path, base_dir)
             .ok_or(self.size)?;
         let expected = self.size.min(MAX_INDEXABLE_FILE_SIZE as u64);
-        match read_bounded(&file, expected, expected, buf) {
-            Some(bytes) if bytes.len() as u64 == expected => Ok(bytes),
-            _ => Err(file.metadata().map_or(self.size, |m| m.len())),
+        #[cfg(not(windows))]
+        if let Some(staged) = &mut self.staged {
+            staged.stamp = super::cache::Stamp::for_file(&file, expected);
         }
+        if read_bounded(&file, expected, expected, buf)
+            .is_none_or(|bytes| bytes.len() as u64 != expected)
+        {
+            return Err(file.metadata().map_or(self.size, |m| m.len()));
+        }
+        #[cfg(not(windows))]
+        if let Some(staged) = &mut self.staged {
+            staged.bytes = std::mem::take(buf).into_boxed_slice();
+            return Ok(&staged.bytes);
+        }
+        Ok(buf)
     }
 }
 
@@ -109,7 +133,7 @@ impl ChunkedString {
     }
 
     #[cfg(unix)]
-    fn write_relative_cstr<'a>(
+    pub(super) fn write_relative_cstr<'a>(
         &self,
         arena: ArenaView,
         buf: &'a mut [u8; PATH_BUF_SIZE],
@@ -131,7 +155,7 @@ impl ChunkedString {
         follow_symlinks: bool,
         limit: u64,
         buf: &'a mut Vec<u8>,
-    ) -> Option<&'a mut [u8]> {
+    ) -> Option<&'a [u8]> {
         let file = if follow_symlinks {
             self.open_for_search(arena, base_path, base_dir)?
         } else {
@@ -312,51 +336,24 @@ pub(crate) fn is_binary(path: &Path, chunk: &mut [u8]) -> bool {
 }
 
 pub(crate) fn read_bounded<'a>(
-    mut file: &std::fs::File,
+    file: &std::fs::File,
     expected: u64,
     limit: u64,
     buf: &'a mut Vec<u8>,
-) -> Option<&'a mut [u8]> {
+) -> Option<&'a [u8]> {
     debug_assert!(expected <= limit);
-    // One extra byte detects growth without a second syscall on unchanged files.
-    let len = usize::try_from(expected).ok()?;
-    let want = len.checked_add(1)?;
-    if buf.len() < want {
-        buf.try_reserve(want - buf.len()).ok()?;
-    }
+    buf.clear();
+    buf.try_reserve(usize::try_from(expected).ok()?.checked_add(1)?)
+        .ok()?;
+    let max = limit.saturating_add(1);
     #[cfg(unix)]
-    if buf.capacity() as u64 <= limit.saturating_add(1) {
-        // Read into spare capacity without zeroing it first. Rustix exposes only initialized bytes.
-        buf.clear();
+    if buf.capacity() as u64 <= max {
+        // A direct read into spare capacity skips zeroing and exposes only initialized bytes.
         rustix::io::retry_on_intr(|| rustix::io::read(file, rustix::buffer::spare_capacity(buf)))
             .ok()?;
-        if buf.len() == len {
-            return Some(buf);
-        }
-        return finish_read(file, limit, buf);
     }
-
-    if buf.len() < want {
-        buf.resize(want, 0);
-    }
-    let read = match file.read(&mut buf[..want]) {
-        Ok(n) => n,
-        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => 0,
-        Err(_) => return None,
-    };
-    if read == len {
-        return Some(&mut buf[..len]);
-    }
-    buf.truncate(read);
-    finish_read(file, limit, buf)
-}
-
-fn finish_read<'a>(file: &std::fs::File, limit: u64, buf: &'a mut Vec<u8>) -> Option<&'a mut [u8]> {
-    // Short reads and concurrent edits still obey the caller's byte limit.
-    let remaining = limit.checked_sub(buf.len() as u64)?;
-    file.take(remaining.saturating_add(1))
-        .read_to_end(buf)
-        .ok()?;
+    // Only EOF confirms the size. A short read can end exactly at the expected length.
+    file.take(max - buf.len() as u64).read_to_end(buf).ok()?;
     (!buf.is_empty() && buf.len() as u64 <= limit).then_some(buf)
 }
 
@@ -380,10 +377,10 @@ mod tests {
         let path = root.path().join("test");
         std::fs::write(&path, b"abcdef").unwrap();
         for mut buf in [Vec::new(), vec![0xff; 512]] {
-            for expected in [1, 6, 16] {
+            for expected in [1, 5, 6, 16] {
                 let file = File::open(&path).unwrap();
                 assert_eq!(
-                    read_bounded(&file, expected, 16, &mut buf).as_deref(),
+                    read_bounded(&file, expected, 16, &mut buf),
                     Some(&b"abcdef"[..])
                 );
             }

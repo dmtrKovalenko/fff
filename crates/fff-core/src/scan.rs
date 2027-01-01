@@ -361,6 +361,8 @@ impl ScanJob {
         previous.skip_unchanged_text(rest, arena);
         drop(previous);
         if config.content_indexing {
+            #[cfg(not(windows))]
+            let selected = snapshot.warmup.select(indexable);
             let pool = indexing_pool();
             let index = build_bigram_index(
                 indexable,
@@ -376,6 +378,10 @@ impl ScanJob {
                 && picker.base_path() == snapshot.base_path
             {
                 mark_binaries(picker, binaries);
+                #[cfg(not(windows))]
+                for i in selected {
+                    indexable[i].install(&picker.get_files()[i], picker.cache_budget());
+                }
                 picker.set_bigram_index(index);
             }
             crate::file_picker::hint_allocator_collect(pool);

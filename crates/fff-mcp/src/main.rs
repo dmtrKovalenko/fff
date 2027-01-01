@@ -72,10 +72,8 @@ pub(crate) struct Args {
     #[arg(long = "no-update-check")]
     no_update_check: bool,
 
-    /// Disable eager mmap warmup after the initial scan. Grep results will
-    /// still work (files are mmap'd lazily on first access), but the first
-    /// search may be slightly slower. Useful on very large repos where the
-    /// warmup would consume too many kernel resources.
+    /// Skip cache warmup and, unless --content-indexing is set, content indexing.
+    /// Use --max-cached-files 0 to disable on-demand caching too.
     #[arg(long = "no-warmup")]
     no_warmup: bool,
 
@@ -106,11 +104,8 @@ pub(crate) struct Args {
     )]
     full_parallel_indexing: bool,
 
-    /// Maximum number of files whose content is kept persistently in memory.
-    /// Files beyond this limit remain searchable through reusable read buffers.
-    /// `0` disables persistent caching entirely.
-    /// Unset: auto-sized from the scanned file count.
-    /// Also settable via the FFF_MAX_CACHED_FILES environment variable.
+    /// Maximum files to cache in memory. Defaults to 30,000 with a byte cap based on repo size.
+    /// Use 0 to read files through reusable buffers without retaining their contents.
     #[arg(long = "max-cached-files", env = "FFF_MAX_CACHED_FILES")]
     max_cached_files: Option<usize>,
 

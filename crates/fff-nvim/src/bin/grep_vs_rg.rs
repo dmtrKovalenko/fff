@@ -5,7 +5,7 @@ use fff::file_picker::FilePicker;
 /// faster than shelling out to ripgrep on every keystroke (telescope/fzf-lua).
 ///
 /// Each query is run N iterations to show the real-world advantage:
-/// - fff: pre-indexed files + cached mmaps = near-zero overhead per search
+/// - fff: indexed files and cached contents
 /// - rg:  fork/exec + directory traversal + gitignore parsing + file opens per invocation
 ///
 /// Sections:
@@ -295,12 +295,12 @@ fn main() {
     let non_binary = files.iter().filter(|f| !f.is_binary()).count();
     eprintln!("  {} files ({} searchable)\n", files.len(), non_binary);
 
-    eprintln!("[2/5] Warming caches (fff mmap + OS page cache)...");
+    eprintln!("[2/5] Warming caches (fff content cache + OS page cache)...");
     for q in &["return", "mutex", "struct", "include", "if", "int"] {
         let _ = run_fff_page(&picker, q);
         let _ = run_rg_count(&canonical, q, true, threads);
     }
-    eprintln!("  mmap cache: warmed\n");
+    eprintln!("  content cache: warmed\n");
 
     // (name, query, case_insensitive_for_rg)
     let queries: Vec<(&str, &str, bool)> = vec![
@@ -371,7 +371,7 @@ fn main() {
         "\n[5/5] First-page latency --- the real UI scenario ({} iters, showing min)",
         iters
     );
-    eprintln!("  fff: paginated search (50 matches) from warm mmap cache");
+    eprintln!("  fff: paginated search (50 matches) from warm content cache");
     eprintln!("  rg:  telescope-style (spawn, stream 50 lines, kill) --- per-keystroke cost\n");
     eprintln!(
         "  {:<22} | {:>9} {:>10} | {:>9} {:>10} | {:>7}",
@@ -442,6 +442,6 @@ fn main() {
     eprintln!();
     eprintln!("  Note: rg cost includes fork/exec + directory traversal + gitignore parsing");
     eprintln!("  on EVERY invocation (= every keystroke in telescope/fzf-lua).");
-    eprintln!("  fff pays this cost once at startup, then searches from warm cached mmaps.");
+    eprintln!("  fff builds the index at startup and caches files as grep reads them.");
     eprintln!();
 }
