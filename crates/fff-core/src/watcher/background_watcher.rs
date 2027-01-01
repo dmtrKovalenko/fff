@@ -38,12 +38,16 @@ pub(crate) struct WatcherOptions {
     pub(crate) enable_home_dir_scanning: bool,
 }
 
+struct WatchedRoot {
+    base_path: PathBuf,
+    git: Option<ScmWorkspace>,
+    options: WatcherOptions,
+    frecency: SharedFrecency,
+    scm_worker: Arc<dyn ScmStatusWorker>,
+}
+
 enum WatchTask {
-    /// Only subscribe to a specific path, this is happening when we did rescun and have to update
-    /// the watcher only
     Subscribe(PathBuf),
-    /// This is requires a separate walk of the new directory copies or created within a scan
-    /// window because it might contain subdirectories we have to walk, prune, and add to index
     IndexNewDir(PathBuf),
 }
 
@@ -81,58 +85,30 @@ impl BackgroundWatcher {
             return Err(Error::FilesystemRoot(base_path));
         }
 
-        // macOS: always use a single recursive FSEvent stream.
-        // Per-dir NonRecursive watches create one FSEvent stream per dir.
-        // The per-process FSEvent cap is lower than expected in practice
-        // (4096 per process, but FFF usually is running within code editors),
-        // and each failed `watch()` after the cap blocks ~40 ms on kernel retry.
-        // Yes we pay for filtering events on handler phase but it is usable
-        //
-        // Windows doesn't seem to have a hard cap, but in practice non recursive watching
-        // does a way worse job and often looses events which is not an option for us.
-        //
-        // Linux keeps the per-dir NonRecursive strategy: inotify has no
-        // kernel-level watcher recursion, so we have to manually watch every single interested
-        // directory for watch events which is in practice stable and fast if system has enough
-        // spare watcher (configurable by the user, usually 100k - 1m)
-        let use_recursive = cfg!(any(target_os = "macos", target_os = "windows"));
-
         let (watch_tx, watch_rx) = mpsc::channel::<WatchTask>();
-        let watch_tx_for_debouncer = watch_tx.clone();
-
         let owner_weak_picker = shared_picker.weaken();
-        let owner_frecency = shared_frecency.clone();
-        let owner_base_path = base_path.clone();
-        let owner_options = options.clone();
-        let owner_git_workdir = git.clone();
-        let owner_git_worker = Arc::clone(&scm_status_worker);
-
-        let debouncer = Self::create_debouncer(
+        let root = Arc::new(WatchedRoot {
             base_path,
             git,
-            shared_picker,
-            shared_frecency,
             options,
-            use_recursive,
-            watch_tx_for_debouncer,
-            scm_status_worker,
-        )?;
+            frecency: shared_frecency,
+            scm_worker: scm_status_worker,
+        });
+        let debouncer = Self::create_debouncer(&root, &shared_picker, watch_tx.clone())?;
 
         info!("Background file watcher initialized successfully");
 
         let debouncer = Arc::new(Mutex::new(Some(debouncer)));
-        // Only the Linux per-dir-watch branch needs this clone; on other
-        // platforms the owner thread never touches the debouncer.
         #[cfg(target_os = "linux")]
         let owner_debouncer = Arc::clone(&debouncer);
 
-        let owner_span = trace_span.clone();
         let owner_thread = std::thread::Builder::new()
             .name("fff-watcher-own".into())
             .spawn(move || {
-                let _g = owner_span.enter();
+                let _g = trace_span.enter();
+                #[cfg(target_os = "linux")]
+                let subscribe = |dirs: &[PathBuf]| watch_dirs_nonrecursive(&owner_debouncer, dirs);
                 while let Ok(task) = watch_rx.recv() {
-                    // if the picker is dropped we do need to exit the loop
                     let Some(strong_picker) = owner_weak_picker.upgrade() else {
                         break;
                     };
@@ -142,38 +118,21 @@ impl BackgroundWatcher {
                         WatchTask::IndexNewDir(dir) => (dir, true),
                     };
 
-                    // Register the watch BEFORE walking so files created mid-walk still handled
+                    // Watch the new root before walking it.
                     #[cfg(target_os = "linux")]
-                    if !watch_dirs_nonrecursive(&owner_debouncer, std::iter::once(dir.as_path())) {
+                    if !subscribe(std::slice::from_ref(&dir)) {
                         break;
                     }
 
                     if is_new_dir {
-                        // need to call this on every platform to add subdirectories from the
-                        // new folders to the picker, but on linux we have to handle the subdirs
-                        let subdirs = index_new_directory(
+                        index_new_directory(
                             &dir,
-                            &owner_base_path,
-                            &owner_options,
+                            &root,
                             &strong_picker,
-                            &owner_frecency,
-                            &owner_git_workdir,
-                            &owner_git_worker,
+                            #[cfg(target_os = "linux")]
+                            subscribe,
                         );
-
-                        // on linux we manually resubscribe for new inodes
-                        #[cfg(target_os = "linux")]
-                        if !watch_dirs_nonrecursive(
-                            &owner_debouncer,
-                            subdirs.iter().map(|p| p.as_path()),
-                        ) {
-                            break;
-                        }
-
-                        drop(subdirs); // need it cause subdirs is unused on non-linux target'
                     }
-
-                    drop(strong_picker);
                 }
 
                 tracing::info!("Background watcher is stopped");
@@ -187,16 +146,10 @@ impl BackgroundWatcher {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn create_debouncer(
-        base_path: PathBuf,
-        git: Option<ScmWorkspace>,
-        shared_picker: SharedFilePicker,
-        shared_frecency: SharedFrecency,
-        options: WatcherOptions,
-        use_recursive: bool,
+        root: &Arc<WatchedRoot>,
+        shared_picker: &SharedFilePicker,
         watch_tx: mpsc::Sender<WatchTask>,
-        scm_status_worker: Arc<dyn ScmStatusWorker>,
     ) -> Result<Debouncer, Error> {
         let notify_config = Config::default()
             .with_follow_symlinks(false)
@@ -204,9 +157,7 @@ impl BackgroundWatcher {
             // our own grep calls and preview window rendering
             .with_event_kinds(EventKindMask::CORE);
 
-        let git_workdir_for_handler = git.clone();
-        let base_path_for_handler = base_path.clone();
-        let shared_picker_for_watching = shared_picker.clone();
+        let handler = Arc::clone(root);
         let file_picker = shared_picker.weaken();
         let mut debouncer = new_debouncer_opt(
             notify_debouncer_full::Config::default()
@@ -221,16 +172,15 @@ impl BackgroundWatcher {
                         };
 
                         let new_dirs = handle_debounced_events(
-                            &options,
+                            &handler.options,
                             events,
-                            &base_path_for_handler,
-                            &git_workdir_for_handler,
+                            &handler.base_path,
+                            &handler.git,
                             &file_picker,
-                            &shared_frecency,
-                            &scm_status_worker,
+                            &handler.frecency,
+                            &handler.scm_worker,
                         );
 
-                        // every new directory created has to be reflected in the picker state
                         for dir in new_dirs {
                             if let Err(e) = watch_tx.send(WatchTask::IndexNewDir(dir)) {
                                 error!(?e, "Failed to send directory update error");
@@ -249,7 +199,9 @@ impl BackgroundWatcher {
             NoCache::new(),
         )?;
 
-        if use_recursive {
+        let base_path = &root.base_path;
+        // FSEvents has a per-process stream cap. Linux inotify needs individual watches.
+        if cfg!(any(target_os = "macos", target_os = "windows")) {
             debouncer.watch(base_path.as_path(), RecursiveMode::Recursive)?;
             info!(
                 "File watcher initialized with single recursive watch on {}",
@@ -264,7 +216,7 @@ impl BackgroundWatcher {
             let mut consecutive_failures = 0usize;
 
             let mut directories = Vec::new();
-            if let Some(guard) = shared_picker_for_watching.read().ok()
+            if let Ok(guard) = shared_picker.read()
                 && let Some(picker) = guard.as_ref()
             {
                 picker.for_each_dir(|dir| {
@@ -334,7 +286,7 @@ impl BackgroundWatcher {
         // The .git directory is excluded from the file list but we still need
         // to observe changes that affect git status (staging, unstaging,
         // committing, branch switches, merges, etc)
-        if let Some(git) = git {
+        if let Some(git) = &root.git {
             for dir in git.backend.watch_dirs(&git.metadata) {
                 if dir.is_dir()
                     && let Err(error) = debouncer.watch(&dir, RecursiveMode::NonRecursive)
@@ -877,20 +829,20 @@ pub(crate) fn handle_debounced_events(
 
 fn index_new_directory(
     dir: &Path,
-    base_path: &Path,
-    options: &WatcherOptions,
+    root: &WatchedRoot,
     shared_picker: &SharedFilePicker,
-    shared_frecency: &SharedFrecency,
-    git_workdir: &Option<ScmWorkspace>,
-    scm_status_worker: &Arc<dyn ScmStatusWorker>,
-) -> Vec<PathBuf> {
+    #[cfg(target_os = "linux")] subscribe: impl FnOnce(&[PathBuf]) -> bool,
+) {
+    let base_path = root.base_path.as_path();
+    let git_workdir = &root.git;
+    let options = &root.options;
     let repo = git_workdir.as_ref().and_then(|p| p.open().ok());
     let Some(walker_rules) = shared_picker
         .read()
         .ok()
         .and_then(|g| g.as_ref().map(|p| p.ignore_rules()))
     else {
-        return Vec::new();
+        return;
     };
     let ignore_options = &options.ignore_options;
 
@@ -913,7 +865,7 @@ fn index_new_directory(
         Ok(walk) => walk,
         Err(e) => {
             warn!(?e, dir = %dir.display(), "Failed to walk new directory");
-            return Vec::new();
+            return;
         }
     };
 
@@ -935,25 +887,33 @@ fn index_new_directory(
         .filter_map(|(_, path)| join_unless_ignored(path, false))
         .collect();
 
-    let subdirs: Vec<PathBuf> = walk
-        .dirs
-        .iter()
-        .filter_map(|path| join_unless_ignored(path.trim_end_matches('/'), true))
-        .collect();
+    // Subscribe before the index exposes these paths. Callers can create more files immediately.
+    #[cfg(target_os = "linux")]
+    {
+        let subdirs: Vec<PathBuf> = walk
+            .dirs
+            .iter()
+            .filter_map(|path| join_unless_ignored(path.trim_end_matches('/'), true))
+            .collect();
+
+        if !subscribe(&subdirs) {
+            return;
+        }
+    }
 
     if files_to_add.is_empty() {
-        return subdirs;
+        return;
     }
 
     let mut indexed_files = Vec::with_capacity(files_to_add.len().min(MAX_OVERFLOW_FILES));
     let mut index_update_rejected = false;
     {
         let Ok(mut guard) = shared_picker.write() else {
-            return subdirs;
+            return;
         };
 
         let Some(ref mut picker) = *guard else {
-            return subdirs;
+            return;
         };
 
         for path in files_to_add {
@@ -970,7 +930,7 @@ fn index_new_directory(
     let watch_registry = shared_picker.watch_registry();
     // Capacity rejection cannot fall back to incremental processing if a rescan is throttled.
     let rescan_started = if index_update_rejected {
-        match shared_picker.trigger_full_rescan_async(shared_frecency) {
+        match shared_picker.trigger_full_rescan_async(&root.frecency) {
             Ok(()) => {
                 watch_registry.dispatch_rescan(base_path);
                 true
@@ -999,7 +959,7 @@ fn index_new_directory(
     }
 
     if !rescan_started && repo.is_some() {
-        scm_status_worker.enqueue_paths(indexed_files);
+        root.scm_worker.enqueue_paths(indexed_files);
     }
 
     debug!(
@@ -1007,15 +967,10 @@ fn index_new_directory(
         added,
         dir.display(),
     );
-
-    subdirs
 }
 
 #[cfg(target_os = "linux")]
-fn watch_dirs_nonrecursive<'a>(
-    debouncer: &Mutex<Option<Debouncer>>,
-    dirs: impl Iterator<Item = &'a Path>,
-) -> bool {
+fn watch_dirs_nonrecursive(debouncer: &Mutex<Option<Debouncer>>, dirs: &[PathBuf]) -> bool {
     let mut guard = debouncer.lock();
     let Some(debouncer) = guard.as_mut() else {
         return false;
@@ -1284,14 +1239,27 @@ mod tests {
         for i in 0..MAX_OVERFLOW_FILES * 2 {
             std::fs::write(dir.join(format!("file-{i}.txt")), "content").unwrap();
         }
+        let nested = dir.join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::write(nested.join("child.txt"), "text").unwrap();
+        let root = WatchedRoot {
+            base_path: base.clone(),
+            git: None,
+            options: WatcherOptions::default(),
+            frecency: SharedFrecency::noop(),
+            scm_worker: crate::scm::ScmBackend::configured().create_worker(Arc::default()),
+        };
         index_new_directory(
             &dir,
-            &base,
-            &WatcherOptions::default(),
+            &root,
             &shared_picker,
-            &SharedFrecency::noop(),
-            &None,
-            &crate::scm::ScmBackend::configured().create_worker(Arc::default()),
+            #[cfg(target_os = "linux")]
+            |dirs| {
+                assert!(dirs.contains(&nested));
+                let guard = shared_picker.read().unwrap();
+                assert!(guard.as_ref().unwrap().get_files().is_empty());
+                true
+            },
         );
         {
             let guard = shared_picker.read().unwrap();
