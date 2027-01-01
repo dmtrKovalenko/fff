@@ -1244,20 +1244,44 @@ impl FilePicker {
             &self.base_path,
             self.ignore_options.disable_git,
         );
-        let git_handle = git
-            .as_ref()
-            .map(|git| git.backend.spawn_initial_status(git.clone()));
-
         let empty_frecency = SharedFrecency::default();
-        let sync = FileSync::walk_filesystem(
-            &self.base_path,
-            git,
-            &self.scanned_files_count,
-            &empty_frecency,
-            self.mode,
-            self.follow_symlinks,
-            &self.ignore_options,
-        )?;
+        let config = &self.git_recency_config;
+        let (sync, status, recency) = std::thread::scope(|scope| {
+            let mut status = None;
+            let mut recency = None;
+            if let Some(workspace) = &git {
+                status = Some(scope.spawn(|| {
+                    workspace
+                        .open()
+                        .and_then(|repo| repo.status(false))
+                        .inspect_err(|e| tracing::error!(?e, "Failed to read SCM status"))
+                        .ok()
+                }));
+                if config.enabled && config.max_commits > 0 {
+                    recency = Some(scope.spawn(|| {
+                        workspace
+                            .open()
+                            .ok()?
+                            .recency(config, &workspace.git_path(&self.base_path))
+                    }));
+                }
+            }
+            let sync = FileSync::walk_filesystem(
+                &self.base_path,
+                git.clone(),
+                &self.scanned_files_count,
+                &empty_frecency,
+                self.mode,
+                self.follow_symlinks,
+                &self.ignore_options,
+            );
+            (
+                sync,
+                status.and_then(|task| task.join().ok().flatten()),
+                recency.and_then(|task| task.join().ok().flatten()),
+            )
+        });
+        let sync = sync?;
 
         let file_count = sync.files.len();
         self.commit_new_sync(sync);
@@ -1265,20 +1289,11 @@ impl FilePicker {
             self.cache_budget = ContentCacheBudget::new_for_repo(file_count);
         }
 
-        if let Some(handle) = git_handle
-            && let Ok(Some(git_cache)) = handle.join()
-        {
-            self.update_git_statuses(git_cache, &empty_frecency)?;
+        if let Some(status) = status {
+            self.update_git_statuses(status, &empty_frecency)?;
         }
-
-        if let Some(workspace) = self.scm_workspace()
-            && let Ok(repo) = workspace.open()
-        {
-            let recency = repo.recency(
-                &self.git_recency_config,
-                &workspace.git_path(&self.base_path),
-            );
-            self.apply_git_recency(recency.as_ref());
+        if let Some(scores) = recency {
+            self.apply_git_recency(Some(&scores));
         }
 
         Ok(())
