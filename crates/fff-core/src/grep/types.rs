@@ -72,27 +72,28 @@ impl GrepMatch {
     /// Strip leading whitespace from `line_content` and all context lines,
     /// adjusting `col` and `match_byte_offsets` so highlights remain correct.
     pub fn trim_leading_whitespace(&mut self) {
-        let strip_len = self.line_content.len() - self.line_content.trim_start().len();
-        if strip_len > 0 {
-            self.line_content.drain(..strip_len);
-            let off = strip_len as u32;
-            self.col = self.col.saturating_sub(strip_len);
-            for range in &mut self.match_byte_offsets {
-                range.0 = range.0.saturating_sub(off);
-                range.1 = range.1.saturating_sub(off);
-            }
-        }
-        for line in &mut self.context_before {
+        fn strip(line: &mut String) -> usize {
             let n = line.len() - line.trim_start().len();
             if n > 0 {
                 line.drain(..n);
             }
+            n
         }
-        for line in &mut self.context_after {
-            let n = line.len() - line.trim_start().len();
-            if n > 0 {
-                line.drain(..n);
+        let n = strip(&mut self.line_content);
+        if n > 0 {
+            self.col = self.col.saturating_sub(n);
+            let off = u32::try_from(n).unwrap_or(u32::MAX);
+            for (start, end) in &mut self.match_byte_offsets {
+                *start = start.saturating_sub(off);
+                *end = end.saturating_sub(off);
             }
+        }
+        for line in self
+            .context_before
+            .iter_mut()
+            .chain(&mut self.context_after)
+        {
+            strip(line);
         }
     }
 }
