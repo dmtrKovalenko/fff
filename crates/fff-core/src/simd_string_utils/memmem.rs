@@ -34,274 +34,131 @@ fn rank(lower: u8) -> u8 {
     }
 }
 
-/// Pick two needle positions with the rarest bytes (case-insensitive)
+// Pick two distinct positions, rarest byte first.
 fn select_rare_pair(needle_lower: &[u8]) -> (usize, usize) {
     debug_assert!(needle_lower.len() >= 2);
 
-    let mut best1 = (u8::MAX, 0usize); // (rank, position)
-    let mut best2 = (u8::MAX, 1usize);
-
-    for (i, &b) in needle_lower.iter().enumerate() {
+    let (mut first, mut second) = ((rank(needle_lower[0]), 0), (rank(needle_lower[1]), 1));
+    if second.0 < first.0 {
+        std::mem::swap(&mut first, &mut second);
+    }
+    for (i, &b) in needle_lower.iter().enumerate().skip(2) {
         let r = rank(b);
-        if r < best1.0 {
-            best2 = best1;
-            best1 = (r, i);
-        } else if r < best2.0 && i != best1.1 {
-            best2 = (r, i);
+        if r < first.0 {
+            second = first;
+            first = (r, i);
+        } else if r < second.0 {
+            second = (r, i);
         }
     }
-
-    let i1 = best1.1.min(best2.1);
-    let i2 = best1.1.max(best2.1);
-    (i1, i2)
+    (first.1, second.1)
 }
 
-/// Extract a 16-bit bitmask from a NEON comparison result (each byte 0x00 or 0xFF)
-/// Bit *i* of the result corresponds to byte *i* of the input vector
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "neon")]
-#[inline]
-unsafe fn neon_movemask(v: core::arch::aarch64::uint8x16_t) -> u16 {
-    use core::arch::aarch64::*;
-
-    // AND each byte with its bit-position mask, then horizontally sum each half.
-    static BITS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
-    let bit_mask = unsafe { vld1q_u8(BITS.as_ptr()) };
-    let masked = vandq_u8(v, bit_mask);
-    let lo = vaddv_u8(vget_low_u8(masked));
-    let hi = vaddv_u8(vget_high_u8(masked));
-    (lo as u16) | ((hi as u16) << 8)
+// Search only valid starting positions. SIMD blocks and the scalar tail share the same verifier.
+#[cfg(any(
+    target_arch = "x86_64",
+    all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    )
+))]
+#[inline(always)]
+fn find_in_blocks<const N: usize>(
+    haystack: &[u8],
+    needle: &[u8],
+    (first, second): (usize, usize),
+    mask: impl Fn(&[u8; N], &[u8; N]) -> u32,
+) -> Option<usize> {
+    let starts = haystack.len() - needle.len() + 1;
+    let (left, tail) = haystack[first..first + starts].as_chunks::<N>();
+    let (right, _) = haystack[second..second + starts].as_chunks::<N>();
+    let (left, extra) = left.as_chunks::<2>();
+    let (right, other) = right.as_chunks::<2>();
+    let verify = |mut bits: u64, start: usize| {
+        while bits != 0 {
+            let pos = start + bits.trailing_zeros() as usize;
+            if eq_lowered_case(&haystack[pos..], needle) {
+                return Some(pos);
+            }
+            bits &= bits - 1;
+        }
+        None
+    };
+    let mut start = 0;
+    for ([a, b], [c, d]) in left.iter().zip(right) {
+        let bits = u64::from(mask(a, c)) | (u64::from(mask(b, d)) << N);
+        if let Some(pos) = verify(bits, start) {
+            return Some(pos);
+        }
+        start += 2 * N;
+    }
+    if let ([a], [b]) = (extra, other)
+        && let Some(pos) = verify(u64::from(mask(a, b)), start)
+    {
+        return Some(pos);
+    }
+    find_candidates(haystack, needle, first, starts - tail.len())
 }
 
-/// AVX2 packed-pair kernel: scan 32 haystack positions per iteration,
-/// checking two rare bytes (case-insensitive) simultaneously
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn find_packed_pair_avx2(
-    haystack: &[u8],
-    needle_lower: &[u8],
-    i1: usize,
-    i2: usize,
-) -> Option<usize> {
+fn find_packed_pair_avx2(haystack: &[u8], needle: &[u8], pair: (usize, usize)) -> Option<usize> {
     use core::arch::x86_64::*;
-
-    let n = needle_lower.len();
-    let hlen = haystack.len();
-    let ptr = haystack.as_ptr();
-    let last_start = hlen - n; // last valid match-start position
-
-    let b1 = needle_lower[i1];
-    let b1_alt = if b1.is_ascii_lowercase() {
-        ascii_swap_case(b1)
-    } else {
-        b1
-    };
-    let b2 = needle_lower[i2];
-    let b2_alt = if b2.is_ascii_lowercase() {
-        ascii_swap_case(b2)
-    } else {
-        b2
-    };
-
-    let v1_lo = _mm256_set1_epi8(b1 as i8);
-    let v1_hi = _mm256_set1_epi8(b1_alt as i8);
-    let v2_lo = _mm256_set1_epi8(b2 as i8);
-    let v2_hi = _mm256_set1_epi8(b2_alt as i8);
-
-    // Loads come from ptr+offset+i1 and ptr+offset+i2, so we need offset + max(i1,i2) + 31 < hlen.
-    let max_idx = i1.max(i2);
-    let max_offset = hlen.saturating_sub(max_idx + 32);
-    let mut offset = 0usize;
-
-    while offset <= max_offset {
-        let chunk1 = unsafe { _mm256_loadu_si256(ptr.add(offset + i1) as *const __m256i) };
-        let chunk2 = unsafe { _mm256_loadu_si256(ptr.add(offset + i2) as *const __m256i) };
-
-        // Case-insensitive match: OR both case variants, then AND the two positions.
-        let eq1 = _mm256_or_si256(
-            _mm256_cmpeq_epi8(chunk1, v1_lo),
-            _mm256_cmpeq_epi8(chunk1, v1_hi),
-        );
-        let eq2 = _mm256_or_si256(
-            _mm256_cmpeq_epi8(chunk2, v2_lo),
-            _mm256_cmpeq_epi8(chunk2, v2_hi),
-        );
-
-        let mut mask = _mm256_movemask_epi8(_mm256_and_si256(eq1, eq2)) as u32;
-
-        // Candidates are visited in increasing position order, so the first
-        // verified candidate is the leftmost match
-        while mask != 0 {
-            let bit = mask.trailing_zeros() as usize;
-            let candidate = offset + bit;
-            if candidate > last_start {
-                return None;
-            }
-            if unsafe { eq_lowered_case(ptr.add(candidate), needle_lower) } {
-                return Some(candidate);
-            }
-            mask &= mask - 1;
-        }
-
-        offset += 32;
-    }
-
-    // handle remaining characters
-    if offset <= last_start {
-        let rare_pos = if rank(needle_lower[i1]) <= rank(needle_lower[i2]) {
-            i1
-        } else {
-            i2
-        };
-        let rare_byte = needle_lower[rare_pos];
-        let tail_start = offset + rare_pos;
-        let tail_end = last_start + rare_pos + 1;
-        if tail_start < tail_end {
-            let tail_space = &haystack[tail_start..tail_end];
-            if rare_byte.is_ascii_lowercase() {
-                for pos in memchr::memchr2_iter(rare_byte, ascii_swap_case(rare_byte), tail_space) {
-                    let candidate = offset + pos;
-                    if unsafe { eq_lowered_case(ptr.add(candidate), needle_lower) } {
-                        return Some(candidate);
-                    }
-                }
-            } else {
-                for pos in memchr::memchr_iter(rare_byte, tail_space) {
-                    let candidate = offset + pos;
-                    if unsafe { eq_lowered_case(ptr.add(candidate), needle_lower) } {
-                        return Some(candidate);
-                    }
-                }
-            }
-        }
-    }
-
-    None
+    let broadcast = |b: u8| _mm256_set1_epi8(b as i8);
+    let (a, b) = (needle[pair.0], needle[pair.1]);
+    let fold_a = broadcast(a ^ a.to_ascii_uppercase());
+    let fold_b = broadcast(b ^ b.to_ascii_uppercase());
+    let (a, b) = (broadcast(a), broadcast(b));
+    find_in_blocks::<32>(haystack, needle, pair, |left, right| {
+        let x = _mm256_or_si256(zerocopy::transmute!(*left), fold_a);
+        let y = _mm256_or_si256(zerocopy::transmute!(*right), fold_b);
+        let both = _mm256_and_si256(_mm256_cmpeq_epi8(x, a), _mm256_cmpeq_epi8(y, b));
+        _mm256_movemask_epi8(both) as u32
+    })
 }
 
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "neon")]
-unsafe fn find_packed_pair_neon(
-    haystack: &[u8],
-    needle_lower: &[u8],
-    i1: usize,
-    i2: usize,
-) -> Option<usize> {
-    use core::arch::aarch64::*;
-
-    let n = needle_lower.len();
-    let hlen = haystack.len();
-    let ptr = haystack.as_ptr();
-    let last_start = hlen - n;
-
-    let b1 = needle_lower[i1];
-    let b1_alt = if b1.is_ascii_lowercase() {
-        ascii_swap_case(b1)
-    } else {
-        b1
-    };
-    let b2 = needle_lower[i2];
-    let b2_alt = if b2.is_ascii_lowercase() {
-        ascii_swap_case(b2)
-    } else {
-        b2
-    };
-
-    let v1_lo = vdupq_n_u8(b1);
-    let v1_hi = vdupq_n_u8(b1_alt);
-    let v2_lo = vdupq_n_u8(b2);
-    let v2_hi = vdupq_n_u8(b2_alt);
-
-    let max_idx = i1.max(i2);
-    let max_offset = hlen.saturating_sub(max_idx + 16);
-    let mut offset = 0usize;
-
-    while offset <= max_offset {
-        let chunk1 = unsafe { vld1q_u8(ptr.add(offset + i1)) };
-        let chunk2 = unsafe { vld1q_u8(ptr.add(offset + i2)) };
-
-        // Case-insensitive match: OR both case variants, then AND the two positions.
-        let eq1 = vorrq_u8(vceqq_u8(chunk1, v1_lo), vceqq_u8(chunk1, v1_hi));
-        let eq2 = vorrq_u8(vceqq_u8(chunk2, v2_lo), vceqq_u8(chunk2, v2_hi));
-
-        let mut mask = unsafe { neon_movemask(vandq_u8(eq1, eq2)) };
-
-        while mask != 0 {
-            let bit = mask.trailing_zeros() as usize;
-            let candidate = offset + bit;
-            if candidate > last_start {
-                return None;
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "neon",
+    target_endian = "little"
+))]
+fn find_packed_pair_neon(haystack: &[u8], needle: &[u8], pair: (usize, usize)) -> Option<usize> {
+    let (a, b) = (needle[pair.0], needle[pair.1]);
+    let fold_a = a ^ a.to_ascii_uppercase();
+    let fold_b = b ^ b.to_ascii_uppercase();
+    find_in_blocks::<16>(
+        haystack,
+        needle,
+        pair,
+        #[inline(always)]
+        |left, right| {
+            let mut mask = 0;
+            for i in 0..16 {
+                let both = ((left[i] | fold_a) == a) & ((right[i] | fold_b) == b);
+                mask |= u32::from(both) << i;
             }
-            if unsafe { eq_lowered_case(ptr.add(candidate), needle_lower) } {
-                return Some(candidate);
-            }
-            mask &= mask - 1;
-        }
-
-        offset += 16;
-    }
-
-    // Tail: remaining positions that couldn't fill a full vector.
-    if offset <= last_start {
-        let rare_pos = if rank(needle_lower[i1]) <= rank(needle_lower[i2]) {
-            i1
-        } else {
-            i2
-        };
-        let rare_byte = needle_lower[rare_pos];
-        let tail_start = offset + rare_pos;
-        let tail_end = last_start + rare_pos + 1;
-        if tail_start < tail_end {
-            let tail_space = &haystack[tail_start..tail_end];
-            if rare_byte.is_ascii_lowercase() {
-                for pos in memchr::memchr2_iter(rare_byte, ascii_swap_case(rare_byte), tail_space) {
-                    let candidate = offset + pos;
-                    if unsafe { eq_lowered_case(ptr.add(candidate), needle_lower) } {
-                        return Some(candidate);
-                    }
-                }
-            } else {
-                for pos in memchr::memchr_iter(rare_byte, tail_space) {
-                    let candidate = offset + pos;
-                    if unsafe { eq_lowered_case(ptr.add(candidate), needle_lower) } {
-                        return Some(candidate);
-                    }
-                }
-            }
-        }
-    }
-
-    None
+            mask
+        },
+    )
 }
 
-fn find_first_byte_with_memchr(haystack: &[u8], needle_lower: &[u8]) -> Option<usize> {
-    let n = needle_lower.len();
-    debug_assert!(n >= 1 && n <= haystack.len());
-
-    let search_space = &haystack[..=haystack.len() - n];
-    let first = needle_lower[0];
-
-    if first.is_ascii_lowercase() {
-        let alt = ascii_swap_case(first);
-        for pos in memchr::memchr2_iter(first, alt, search_space) {
-            if unsafe { eq_lowered_case(haystack.as_ptr().add(pos), needle_lower) } {
-                return Some(pos);
-            }
-        }
+#[inline]
+fn find_candidates(haystack: &[u8], needle: &[u8], rare: usize, start: usize) -> Option<usize> {
+    let search = &haystack[start + rare..haystack.len() - needle.len() + rare + 1];
+    let byte = needle[rare];
+    let matches = |&pos: &usize| eq_lowered_case(&haystack[start + pos..], needle);
+    let offset = if byte.is_ascii_lowercase() {
+        memchr::memchr2_iter(byte, ascii_swap_case(byte), search).find(matches)
     } else {
-        for pos in memchr::memchr_iter(first, search_space) {
-            if unsafe { eq_lowered_case(haystack.as_ptr().add(pos), needle_lower) } {
-                return Some(pos);
-            }
-        }
-    }
-    None
+        memchr::memchr_iter(byte, search).find(matches)
+    };
+    offset.map(|pos| start + pos)
 }
 
 /// ASCII case-insensitive substring search returning the leftmost match
 /// position. `needle_lower` must be pre-lowercased (ASCII).
-// pub because it is used in out of the crate benchmarks
-#[doc(hidden)] // it's pub only for benches
+#[doc(hidden)]
 pub fn find(haystack: &[u8], needle_lower: &[u8]) -> Option<usize> {
     let n = needle_lower.len();
     if n == 0 {
@@ -320,39 +177,21 @@ pub fn find(haystack: &[u8], needle_lower: &[u8]) -> Option<usize> {
         };
     }
 
-    #[cfg_attr(
-        not(any(target_arch = "x86_64", target_arch = "aarch64")),
-        allow(unused_variables)
-    )]
-    let (i1, i2) = select_rare_pair(needle_lower);
-
+    let pair = select_rare_pair(needle_lower);
     #[cfg(target_arch = "x86_64")]
-    {
-        if std::is_x86_feature_detected!("avx2") {
-            // Need enough haystack for at least one vector load.
-            let max_idx = i1.max(i2);
-            if haystack.len() >= max_idx + 32 {
-                return unsafe { find_packed_pair_avx2(haystack, needle_lower, i1, i2) };
-            }
-        }
+    if haystack.len() - n >= 31 && std::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 is available on this CPU.
+        return unsafe { find_packed_pair_avx2(haystack, needle_lower, pair) };
     }
-
-    #[cfg(target_arch = "aarch64")]
-    {
-        // Packed-pair wins when the first byte is common (memchr2 drowns in
-        // false positives), but a rare first byte (z, q, x, ...) makes
-        // memchr2's raw throughput dominate. Threshold 200 on the frequency
-        // table splits common letters (s=243, e=253) from rare ones (z=152).
-        let first_byte_rank = rank(needle_lower[0]);
-        let max_idx = i1.max(i2);
-        if first_byte_rank >= 200 && haystack.len() >= max_idx + 16 {
-            return unsafe { find_packed_pair_neon(haystack, needle_lower, i1, i2) };
-        }
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
+    if haystack.len() - n >= 15 && rank(needle_lower[0]) >= 200 {
+        return find_packed_pair_neon(haystack, needle_lower, pair);
     }
-
-    // fallbacks to memchr based implementation cause we still have it and it supports more SIMD backends
-    // TODO convert all the supported backend by memchr and get rid of the fallback
-    find_first_byte_with_memchr(haystack, needle_lower)
+    find_candidates(haystack, needle_lower, pair.0, 0)
 }
 
 /// A case insensitive find that works better with smaller strings, doesn't unwrap a complicated
@@ -481,7 +320,30 @@ mod tests {
     }
 
     #[test]
+    fn boundary_matches_agree_with_scalar_search() {
+        for len in [2, 3, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127] {
+            let mut needle = vec![b'a'; len];
+            needle[len - 1] = b'{';
+            for start in 0..=130 {
+                for trailing in [0, 1, 16, 31, 32, 63, 64] {
+                    let mut hay = vec![b'A'; start + len + trailing];
+                    hay[start + len - 1] = b'{';
+                    assert_eq!(find(&hay, &needle), Some(start));
+                    hay[start + len - 1] = b'[';
+                    assert_eq!(find(&hay, &needle), None);
+                }
+            }
+        }
+        for needle in [b"q\xff".as_slice(), b"\xff\xfe", b"\0x"] {
+            let mut hay = [b' '; 128];
+            hay[64..66].copy_from_slice(needle);
+            assert_eq!(find(&hay, needle), reference_find(&hay, needle));
+        }
+    }
+
+    #[test]
     fn rare_pair_selection() {
+        assert_eq!(select_rare_pair(b"q\xff"), (0, 1));
         let (i1, i2) = select_rare_pair(b"nomore");
         let ranks: Vec<u8> = b"nomore".iter().map(|&b| rank(b)).collect();
         let (r1, r2) = (ranks[i1], ranks[i2]);
