@@ -1,4 +1,4 @@
-use crate::scm::{ScmStatusCache, ScmStatusWorker, ScmWorkspace};
+use crate::scm::ScmStatusWorker;
 use crate::shared::{SharedFrecency, WeakFilePicker};
 use ahash::AHashSet;
 use parking_lot::{Condvar, Mutex};
@@ -153,18 +153,6 @@ impl ScmStatusWorker for GitStatusWorker {
         drop(guard);
         self.cv.notify_one();
     }
-}
-
-pub(in crate::scm) fn spawn_initial_status(
-    workspace: ScmWorkspace,
-) -> std::thread::JoinHandle<Option<ScmStatusCache>> {
-    std::thread::spawn(move || {
-        workspace
-            .open()
-            .and_then(|repo| repo.status(false))
-            .inspect_err(|e| tracing::error!(?e, "Failed to read SCM status"))
-            .ok()
-    })
 }
 
 #[cfg(test)]

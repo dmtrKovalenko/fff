@@ -1,8 +1,7 @@
-use super::{ScmRepository, ScmStatusCache, ScmStatusWorker, ScmWorkspace, git};
+use super::{ScmRepository, ScmStatusWorker, ScmWorkspace, git};
 use crate::error::Result;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, atomic::AtomicBool};
-use std::thread::JoinHandle;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum ScmBackend {
@@ -108,13 +107,6 @@ impl ScmBackend {
 
     pub(crate) fn create_worker(self, paused: Arc<AtomicBool>) -> Arc<dyn ScmStatusWorker> {
         git::worker::GitStatusWorker::with_pause_flag(paused)
-    }
-
-    pub(crate) fn spawn_initial_status(
-        self,
-        workspace: ScmWorkspace,
-    ) -> JoinHandle<Option<ScmStatusCache>> {
-        git::worker::spawn_initial_status(workspace)
     }
 
     pub(crate) fn watch_dirs(self, metadata: &Path) -> Vec<PathBuf> {
