@@ -1,3 +1,4 @@
+use crate::index::handle::ArenaPtr;
 use std::path::{Path, PathBuf};
 #[cfg(not(target_os = "windows"))]
 mod cache;
@@ -10,12 +11,10 @@ use crate::constants::{MAX_CACHED_CONTENT_BYTES, MAX_FFFILE_SIZE, PATH_BUF_SIZE}
 use crate::index::constraints::Constrainable;
 use crate::index::layers::{LAYER_MASK, LAYER_SHIFT, LayerId};
 use crate::query_tracker::QueryMatchEntry;
-use crate::simd_path::ArenaPtr;
+use crate::simd_path::ArenaView;
 use fff_query_parser::{FFFQuery, FuzzyQuery, Location};
 
-/// Different sources of the string storage used by FFF
-/// implements as a deduplicated 16-bytes alined heap
-/// can be stored in RAM or on disk
+/// Storage for file and directory paths. Explicit arena handles are valid until their index is dropped or replaced.
 pub trait FFFStringStorage {
     /// A picker returns a null arena if a clone no longer resolves in its layer.
     fn arena_for(&self, file: &FileItem) -> ArenaPtr;
@@ -38,6 +37,23 @@ pub trait FFFStringStorage {
         } else {
             self.overflow_arena()
         }
+    }
+
+    // Ordinary path reads borrow the picker directly, bypassing handle registration.
+    #[doc(hidden)]
+    fn with_file_arena<R>(&self, file: &FileItem, f: impl FnOnce(ArenaView<'_>) -> R) -> R
+    where
+        Self: Sized,
+    {
+        self.arena_for(file).read(&file.path, f)
+    }
+
+    #[doc(hidden)]
+    fn with_dir_arena<R>(&self, dir: &DirItem, f: impl FnOnce(ArenaView<'_>) -> R) -> R
+    where
+        Self: Sized,
+    {
+        self.arena_for_dir(dir).read(&dir.path, f)
     }
 }
 
@@ -200,15 +216,18 @@ impl DirItem {
         self.max_access_frecency.store(0, Ordering::Relaxed);
     }
 
-    pub(crate) fn read_relative_path<'a>(&self, arena: ArenaPtr, buf: &'a mut [u8]) -> &'a str {
+    pub(crate) fn read_relative_path<'a>(&self, arena: ArenaView, buf: &'a mut [u8]) -> &'a str {
         self.path.read_to_buf(arena, buf)
     }
 
     /// Relative dir path as owned String (cold path).
     pub fn relative_path(&self, arena: impl FFFStringStorage) -> String {
+        arena.with_dir_arena(self, |view| self.relative_path_in(view))
+    }
+
+    pub(crate) fn relative_path_in(&self, arena: ArenaView) -> String {
         let mut out = String::new();
-        let arena = arena.arena_for_dir(self);
-        if !arena.as_ptr().is_null() {
+        if !arena.is_null() {
             self.path.write_to_string(arena, &mut out);
         }
         out
@@ -216,50 +235,55 @@ impl DirItem {
 
     /// Write the last segment (dirname) of this directory path to `out`.
     pub fn write_dir_name(&self, arena: ArenaPtr, out: &mut String) {
+        arena.read(&self.path, |view| self.write_dir_name_in(view, out));
+    }
+
+    pub(crate) fn write_dir_name_in(&self, arena: ArenaView, out: &mut String) {
         out.clear();
         let total = self.path.byte_len as usize;
         let offset = self.last_segment_offset as usize;
-        if offset >= total || arena.as_ptr().is_null() {
+        if offset >= total || arena.is_null() {
             return;
         }
         // Read the full path, then slice from last_segment_offset
         let mut buf = [0u8; PATH_BUF_SIZE];
         let full = self.path.read_to_buf(arena, &mut buf);
-        out.push_str(&full[offset..]);
+        out.push_str(full.get(offset..).unwrap_or_default());
     }
 
     /// The dirname (last segment) as an owned String. Cold path.
     pub fn dir_name(&self, arena: impl FFFStringStorage) -> String {
         let mut out = String::new();
-        self.write_dir_name(arena.arena_for_dir(self), &mut out);
+        arena.with_dir_arena(self, |view| self.write_dir_name_in(view, &mut out));
         out
     }
 
     /// A path = base_path + "/" + relative. Cold path, allocates.
     pub fn absolute_path(&self, arena: impl FFFStringStorage, base_path: &Path) -> PathBuf {
-        let arena = arena.arena_for_dir(self);
-        if arena.as_ptr().is_null() {
-            return PathBuf::new();
-        }
-        let rel = self.relative_path(arena);
-        if rel.is_empty() {
-            base_path.to_path_buf()
-        } else {
-            base_path.join(&rel)
-        }
+        arena.with_dir_arena(self, |view| {
+            if view.is_null() {
+                return PathBuf::new();
+            }
+            let rel = self.relative_path_in(view);
+            if rel.is_empty() {
+                base_path.to_path_buf()
+            } else {
+                base_path.join(&rel)
+            }
+        })
     }
 }
 
 impl Constrainable for DirItem {
     #[inline]
-    fn write_file_name(&self, arena: ArenaPtr, out: &mut String) {
+    fn write_file_name(&self, arena: ArenaView, out: &mut String) {
         // For dirs, the "file name" equivalent is the last path segment
-        self.write_dir_name(arena, out);
+        self.write_dir_name_in(arena, out);
     }
 
     #[inline]
-    fn append_relative_path(&self, arena: ArenaPtr, out: &mut String) {
-        self.path.append_to_string(arena, out);
+    fn append_relative_path(&self, arena: ArenaView, out: &mut Vec<u8>) {
+        self.path.append_bytes(arena, out);
     }
 
     #[inline]
@@ -290,6 +314,13 @@ pub struct FileItem {
     state: u8,
     #[cfg(not(target_os = "windows"))]
     content: cache::Handle,
+}
+
+#[cfg(not(target_os = "windows"))]
+impl Drop for FileItem {
+    fn drop(&mut self) {
+        self.content.clear();
+    }
 }
 
 impl Clone for FileItem {
@@ -358,16 +389,19 @@ impl FileItem {
 
     /// Returns an absolute path of the file
     pub fn absolute_path(&self, arena: impl FFFStringStorage, base_path: &Path) -> PathBuf {
+        arena.with_file_arena(self, |view| self.absolute_path_in(view, base_path))
+    }
+
+    fn absolute_path_in(&self, arena: ArenaView, base_path: &Path) -> PathBuf {
         let mut buf = [0u8; PATH_BUF_SIZE];
-        let arena = arena.arena_for(self);
-        if arena.as_ptr().is_null() {
+        if arena.is_null() {
             return PathBuf::new();
         }
         let rel = self.path.read_to_buf(arena, &mut buf);
         base_path.join(rel)
     }
 
-    pub(crate) fn prepare_for_restore(&mut self, arena: ArenaPtr, scratch: &mut String) {
+    pub(crate) fn prepare_for_restore(&mut self, arena: ArenaView, scratch: &mut Vec<u8>) {
         // Content may differ between worktrees. Grep checks the current bytes on demand.
         self.state &= !Self::EDITED;
         self.set_size_needs_stat(true);
@@ -386,35 +420,40 @@ impl FileItem {
     }
 
     pub fn dir_str(&self, arena: impl FFFStringStorage) -> String {
+        arena.with_file_arena(self, |view| self.dir_str_in(view))
+    }
+
+    pub(crate) fn dir_str_in(&self, arena: ArenaView) -> String {
         let mut s = String::with_capacity(64);
-        let arena = arena.arena_for(self);
-        if !arena.as_ptr().is_null() {
+        if !arena.is_null() {
             self.path.write_dir_to(arena, &mut s);
         }
         s
     }
 
-    pub(crate) fn write_dir_str(&self, arena: ArenaPtr, out: &mut String) {
+    pub(crate) fn write_dir_str(&self, arena: ArenaView, out: &mut String) {
         self.path.write_dir_to(arena, out);
     }
 
     pub fn file_name(&self, arena: impl FFFStringStorage) -> String {
+        arena.with_file_arena(self, |view| self.file_name_in(view))
+    }
+
+    fn file_name_in(&self, arena: ArenaView) -> String {
         let mut s = String::with_capacity(32);
-        let arena = arena.arena_for(self);
-        if !arena.as_ptr().is_null() {
+        if !arena.is_null() {
             self.path.write_filename_to(arena, &mut s);
         }
         s
     }
 
-    pub(crate) fn write_file_name_from_arena(&self, arena: ArenaPtr, out: &mut String) {
-        self.path.write_filename_to(arena, out);
+    pub fn relative_path(&self, arena: impl FFFStringStorage) -> String {
+        arena.with_file_arena(self, |view| self.relative_path_in(view))
     }
 
-    pub fn relative_path(&self, arena: impl FFFStringStorage) -> String {
+    pub(crate) fn relative_path_in(&self, arena: ArenaView) -> String {
         let mut s = String::with_capacity(64);
-        let arena = arena.arena_for(self);
-        if !arena.as_ptr().is_null() {
+        if !arena.is_null() {
             self.path.write_to_string(arena, &mut s);
         }
         s
@@ -428,11 +467,11 @@ impl FileItem {
         self.path.filename_offset as usize
     }
 
-    pub(crate) fn relative_path_eq(&self, arena: ArenaPtr, other: &str) -> bool {
+    pub(crate) fn relative_path_eq(&self, arena: ArenaView, other: &str) -> bool {
         self.path.equals(arena, other)
     }
 
-    pub(crate) fn relative_path_starts_with(&self, arena: ArenaPtr, prefix: &str) -> bool {
+    pub(crate) fn relative_path_starts_with(&self, arena: ArenaView, prefix: &str) -> bool {
         let mut buf = [0u8; PATH_BUF_SIZE];
         let path = self.path.read_to_buf(arena, &mut buf);
         path.starts_with(prefix)
@@ -615,7 +654,7 @@ impl FileItem {
     #[cfg(all(test, not(target_os = "windows")))]
     pub(crate) fn get_cached_content(
         &self,
-        arena: ArenaPtr,
+        arena: ArenaView,
         base_path: &Path,
         budget: &ContentCacheBudget,
     ) -> Option<cache::Cached> {
@@ -695,7 +734,7 @@ impl<'a> SearchFiles<'a> {
     pub(crate) fn read<'b>(
         &self,
         item: &FileItem,
-        arena: ArenaPtr,
+        arena: ArenaView,
         scratch: &'b mut SearchBuffer,
     ) -> Option<&'b [u8]> {
         if item.is_binary() {
@@ -760,7 +799,7 @@ impl<'a> SearchFiles<'a> {
     fn read_current<'b>(
         &self,
         item: &FileItem,
-        arena: ArenaPtr,
+        arena: ArenaView,
         buf: &'b mut Vec<u8>,
     ) -> Option<&'b [u8]> {
         let bytes = item.path.read_current_file(
@@ -775,7 +814,7 @@ impl<'a> SearchFiles<'a> {
     }
 
     #[cfg(not(windows))]
-    fn is_current(&self, item: &FileItem, arena: ArenaPtr, stamp: &cache::Stamp) -> bool {
+    fn is_current(&self, item: &FileItem, arena: ArenaView, stamp: &cache::Stamp) -> bool {
         let mut buf = [0; PATH_BUF_SIZE];
         let path = item
             .path
@@ -788,18 +827,18 @@ impl<'a> SearchFiles<'a> {
 
 impl Constrainable for FileItem {
     #[inline]
-    fn has_extension(&self, arena: ArenaPtr, extension: &str, _scratch: &mut String) -> bool {
+    fn has_extension(&self, arena: ArenaView, extension: &str, _scratch: &mut String) -> bool {
         self.path.has_extension(arena, extension)
     }
 
     #[inline]
-    fn write_file_name(&self, arena: ArenaPtr, out: &mut String) {
+    fn write_file_name(&self, arena: ArenaView, out: &mut String) {
         self.path.write_filename_to(arena, out);
     }
 
     #[inline]
-    fn append_relative_path(&self, arena: ArenaPtr, out: &mut String) {
-        self.path.append_to_string(arena, out);
+    fn append_relative_path(&self, arena: ArenaView, out: &mut Vec<u8>) {
+        self.path.append_bytes(arena, out);
     }
 
     #[inline]

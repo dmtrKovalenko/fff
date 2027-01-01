@@ -97,12 +97,12 @@ impl LayerSnapshot {
 
     pub fn relative_paths(&self) -> impl Iterator<Item = String> + '_ {
         let arena = self.store.as_arena_ptr();
-        self.files.iter().map(move |f| f.relative_path(arena))
+        self.files.iter().map(move |f| f.relative_path_in(arena))
     }
 
     pub fn dir_paths(&self) -> impl Iterator<Item = String> + '_ {
         let arena = self.store.as_arena_ptr();
-        self.dirs.iter().map(move |d| d.relative_path(arena))
+        self.dirs.iter().map(move |d| d.relative_path_in(arena))
     }
 
     /// Atomically publishes the snapshot at `path`, returning the bytes written.
@@ -466,8 +466,8 @@ fn check_duplicate_paths(
     let mut compare = |a: &FileItem, b: &FileItem| {
         a.parent_dir_index.cmp(&b.parent_dir_index).then_with(|| {
             a.path
-                .read_to_buf(arena, &mut left)
-                .cmp(b.path.read_to_buf(arena, &mut right))
+                .read_bytes(arena, &mut left)
+                .cmp(b.path.read_bytes(arena, &mut right))
         })
     };
     let (mut i, mut j) = (0, mid);
@@ -505,13 +505,6 @@ fn is_relative_file_path(path: &str) -> bool {
 pub(crate) fn last_segment_offset(dir: &str) -> u16 {
     let trimmed = dir.trim_end_matches('/');
     trimmed.rfind('/').map(|i| i + 1).unwrap_or(0) as u16
-}
-
-// `(dir, name)` ordering shared by the base scan, sealed layers and lookups.
-#[inline]
-pub(crate) fn dir_name_key(path: &str, filename_offset: u16) -> (&[u8], &[u8]) {
-    let (dir, name) = path.as_bytes().split_at(filename_offset as usize);
-    (dir, name)
 }
 
 #[cfg(test)]

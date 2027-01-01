@@ -35,7 +35,8 @@ use crate::frecency::{FrecencyReader, FrecencyTracker};
 use crate::git::Status;
 use crate::git_recency::GitRecencyConfig;
 use crate::grep::{GrepContext, GrepResult, GrepSearchOptions, grep_search, multi_grep_search};
-use crate::index::layers::{LayerArenas, LayerStack, SESSION_LAYER};
+use crate::index::handle::ArenaPtr;
+use crate::index::layers::{LayerStack, LayerViews, SESSION_LAYER};
 use crate::index::{BigramFilter, BigramOverlay};
 use crate::query_tracker::QueryTracker;
 use crate::scan::{ScanConfig, ScanJob, ScanSignals};
@@ -44,7 +45,7 @@ use crate::scm::{ScmBackend, ScmStatusWorker};
 use crate::scm::{ScmStatusCache, StatusMap};
 use crate::score::{fuzzy_match_and_score_files, fuzzy_match_byte_offsets_for_page};
 use crate::shared::{SharedFilePicker, SharedFrecency};
-use crate::simd_path::ArenaPtr;
+use crate::simd_path::ArenaView;
 use crate::types::file_io::{self, ScanFile};
 use crate::types::{
     ContentCacheBudget, DirItem, DirSearchResult, FileItem, MixedItemRef, MixedSearchResult,
@@ -147,26 +148,16 @@ impl FileSync {
     }
 
     #[inline]
-    fn arena_base_ptr(&self) -> ArenaPtr {
+    fn arena_base_ptr(&self) -> ArenaView<'_> {
         self.chunked_paths
             .as_ref()
             .map(|s| s.as_arena_ptr())
-            .unwrap_or(ArenaPtr::null())
+            .unwrap_or(ArenaView::null())
     }
 
     #[inline]
-    fn arena_overflow_ptr(&self) -> ArenaPtr {
-        self.layers.top_arena()
-    }
-
-    #[inline]
-    fn layer_arenas(&self) -> LayerArenas {
-        self.layers.arenas(self.arena_base_ptr())
-    }
-
-    #[inline]
-    fn arena_for_file(&self, file: &FileItem) -> ArenaPtr {
-        self.layer_arenas().get(file.layer_id())
+    fn layer_arenas(&self) -> LayerViews<'_> {
+        self.layers.arenas(self.chunked_paths.as_deref())
     }
 
     fn checked_path<'a>(
@@ -189,23 +180,14 @@ impl FileSync {
     }
 
     #[inline]
-    fn get_file_mut(&mut self, index: usize) -> Option<(ArenaPtr, &mut FileItem)> {
-        let arenas = self.layer_arenas();
+    fn get_file_mut(&mut self, index: usize) -> Option<(ArenaView<'_>, &mut FileItem)> {
+        let arenas = self.layers.arenas(self.chunked_paths.as_deref());
         let file = self.files.get_mut(index)?;
         Some((arenas.get(file.layer_id()), file))
     }
 
     #[inline]
     fn find_file_index(&self, path: &Path, base_path: &Path) -> Option<usize> {
-        self.find_file_index_with(path, base_path, |dir| self.find_base_dir_index(dir))
-    }
-
-    fn find_file_index_with(
-        &self,
-        path: &Path,
-        base_path: &Path,
-        find_dir: impl FnOnce(&str) -> Option<usize>,
-    ) -> Option<usize> {
         // Strip base_path prefix to get the relative path. On Windows this
         // can fail for 8.3 short names or a different casing; fall back to
         // canonicalize-then-strip so watcher events still land on the right
@@ -225,18 +207,14 @@ impl FileSync {
         };
         // The dir table and stored file paths are '/'-canonical; fold the
         // native relative path so the byte-wise comparisons below match.
-        self.find_by_relative_path_with(
-            &crate::path_utils::to_canonical_slashes(&rel_path),
-            self.files.len(),
-            find_dir,
-        )
+        self.find_relative_path_index(&crate::path_utils::to_canonical_slashes(&rel_path))
     }
 
-    fn find_base_dir_index(&self, dir: &str) -> Option<usize> {
+    fn find_base_dir_index(&self, dir: &[u8]) -> Option<usize> {
         let arena = self.arena_base_ptr();
         let mut buf = [0; PATH_BUF_SIZE];
         self.dirs[..self.base_dirs_count]
-            .binary_search_by(|d| d.read_relative_path(arena, &mut buf).cmp(dir))
+            .binary_search_by(|d| d.path.read_bytes(arena, &mut buf).cmp(dir))
             .ok()
     }
 
@@ -252,7 +230,7 @@ impl FileSync {
         &self,
         relative_path: &'a str,
         files_end: usize,
-        find_dir: impl FnOnce(&'a str) -> Option<usize>,
+        find_dir: impl FnOnce(&'a [u8]) -> Option<usize>,
     ) -> Option<usize> {
         let arena = self.arena_base_ptr();
         // Split into directory (with trailing '/') and filename.
@@ -260,8 +238,7 @@ impl FileSync {
             .rfind(std::path::is_separator)
             .map(|i| i + 1)
             .unwrap_or(0);
-        let dir_rel = &relative_path[..parent_end];
-        let filename = &relative_path[parent_end..];
+        let (dir_rel, filename) = relative_path.as_bytes().split_at(parent_end);
 
         if let Some(pos) = find_dir(dir_rel)
             .and_then(|dir_idx| self.find_base_file_index(dir_idx as u32, filename, arena))
@@ -269,7 +246,7 @@ impl FileSync {
             return Some(pos);
         }
 
-        let key = (dir_rel.as_bytes(), filename.as_bytes());
+        let key = (dir_rel, filename);
         for (start, end, id, layer_arena) in self.layers.file_ranges(files_end) {
             if start == end {
                 continue;
@@ -279,17 +256,14 @@ impl FileSync {
                 find_partitioned_file(
                     &self.files[start..end],
                     self.layers.indexable_count(id),
-                    |f| {
-                        let path = f.path.read_to_buf(layer_arena, &mut dir_buf);
-                        crate::index::snapshot::dir_name_key(path, f.path.filename_offset).cmp(&key)
-                    },
+                    |f| f.path.dir_name_key(layer_arena, &mut dir_buf).cmp(&key),
                 )
                 .map(|pos| start + pos)
             } else {
                 self.layers
                     .session_index()
                     .lookup(start, end, relative_path, &mut |slot, buf| {
-                        self.files[slot].path.read_to_buf(layer_arena, buf).len()
+                        self.files[slot].path.read_bytes(layer_arena, buf).len()
                     })
             };
 
@@ -301,20 +275,23 @@ impl FileSync {
         None
     }
 
-    fn find_base_file_index(&self, dir_idx: u32, filename: &str, arena: ArenaPtr) -> Option<usize> {
-        let mut fname = String::new();
+    fn find_base_file_index(
+        &self,
+        dir_idx: u32,
+        filename: &[u8],
+        arena: ArenaView,
+    ) -> Option<usize> {
+        let mut buf = Vec::new();
         find_partitioned_file(&self.files[..self.base_count], self.indexable_count, |f| {
-            f.parent_dir_index.cmp(&dir_idx).then_with(|| {
-                fname.clear();
-                f.write_file_name_from_arena(arena, &mut fname);
-                fname.as_str().cmp(filename)
-            })
+            f.parent_dir_index
+                .cmp(&dir_idx)
+                .then_with(|| f.path.filename_bytes(arena, &mut buf).cmp(filename))
         })
     }
 
     // The prior scan owns its paths. Match them off the picker lock and only for files
     // that need a separate binary check.
-    pub(crate) fn skip_unchanged_text(&self, files: &mut [ScanFile], arena: ArenaPtr) {
+    pub(crate) fn skip_unchanged_text(&self, files: &mut [ScanFile], arena: ArenaView) {
         if self.base_count == 0 {
             return;
         }
@@ -326,11 +303,7 @@ impl FileSync {
             if !file.needs_binary_check() {
                 continue;
             }
-            let path = file.path.read_to_buf(arena, &mut buf);
-            let Some((dir, name)) = path.split_at_checked(usize::from(file.path.filename_offset))
-            else {
-                continue;
-            };
+            let (dir, name) = file.path.dir_name_key(arena, &mut buf);
             if parent != Some(file.parent) {
                 parent = Some(file.parent);
                 previous_dir = self.find_base_dir_index(dir);
@@ -355,10 +328,10 @@ impl FileSync {
     // Tombstones every matching arena file.
     fn tombstone_files_with_arena<F, T>(&mut self, mut predicate: F, mut on_tombstone: T) -> usize
     where
-        F: FnMut(&FileItem, ArenaPtr) -> bool,
-        T: FnMut(&mut FileItem, ArenaPtr),
+        F: FnMut(&FileItem, ArenaView) -> bool,
+        T: FnMut(&mut FileItem, ArenaView),
     {
-        let arenas = self.layer_arenas();
+        let arenas = self.layers.arenas(self.chunked_paths.as_deref());
 
         let mut tombstoned = 0usize;
         for file in self.files.iter_mut() {
@@ -380,9 +353,9 @@ impl FileSync {
     /// FS events (remove/move-out) invalidate whole subtrees.
     fn tombstone_dirs_with_arena<F>(&mut self, mut predicate: F)
     where
-        F: FnMut(&DirItem, ArenaPtr) -> bool,
+        F: FnMut(&DirItem, ArenaView) -> bool,
     {
-        let arenas = self.layer_arenas();
+        let arenas = self.layers.arenas(self.chunked_paths.as_deref());
 
         let mut removed = 0usize;
         for dir in self.dirs.iter_mut() {
@@ -410,11 +383,7 @@ impl FileSync {
     /// Finds the dir index for a '/'-canonical relative dir path
     /// (with trailing '/', empty string for the base dir itself).
     fn find_dir_index(&self, dir_rel: &str) -> Option<usize> {
-        let arena = self.arena_base_ptr();
-        let mut dir_buf = [0u8; crate::simd_path::PATH_BUF_SIZE];
-        if let Ok(idx) = self.dirs[..self.base_dirs_count]
-            .binary_search_by(|d| d.read_relative_path(arena, &mut dir_buf).cmp(dir_rel))
-        {
+        if let Some(idx) = self.find_base_dir_index(dir_rel.as_bytes()) {
             return Some(idx);
         }
 
@@ -426,8 +395,7 @@ impl FileSync {
             .find_map(|(start, end, index)| {
                 index.lookup(start, end, dir_rel, &mut |slot, buf| {
                     let dir = &self.dirs[slot];
-                    dir.read_relative_path(arenas.get(dir.layer_id()), buf)
-                        .len()
+                    dir.path.read_bytes(arenas.get(dir.layer_id()), buf).len()
                 })
             })
     }
@@ -597,7 +565,7 @@ impl FileItem {
     pub(crate) fn update_frecency_scores(
         &mut self,
         reader: &FrecencyReader,
-        arena: ArenaPtr,
+        arena: ArenaView,
         base_path: &Path,
         shared_base: Option<&Path>,
         mode: FFFMode,
@@ -722,8 +690,51 @@ impl std::fmt::Debug for FilePicker {
 }
 
 impl FFFStringStorage for &FilePicker {
+    fn arena_for(&self, file: &FileItem) -> ArenaPtr {
+        self.file_layer(file)
+            .map_or_else(ArenaPtr::null, |id| self.arena_for_layer(id))
+    }
+
+    fn arena_for_dir(&self, dir: &DirItem) -> ArenaPtr {
+        self.dir_layer(dir)
+            .map_or_else(ArenaPtr::null, |id| self.arena_for_layer(id))
+    }
+
     #[inline]
-    fn arena_for(&self, file: &FileItem) -> crate::simd_path::ArenaPtr {
+    fn with_file_arena<R>(&self, file: &FileItem, f: impl FnOnce(ArenaView<'_>) -> R) -> R {
+        f(self
+            .file_layer(file)
+            .map_or_else(ArenaView::null, |id| self.sync_data.layer_arenas().get(id)))
+    }
+
+    #[inline]
+    fn with_dir_arena<R>(&self, dir: &DirItem, f: impl FnOnce(ArenaView<'_>) -> R) -> R {
+        f(self
+            .dir_layer(dir)
+            .map_or_else(ArenaView::null, |id| self.sync_data.layer_arenas().get(id)))
+    }
+
+    #[inline]
+    fn base_arena(&self) -> ArenaPtr {
+        self.arena_for_layer(0)
+    }
+
+    #[inline]
+    fn overflow_arena(&self) -> ArenaPtr {
+        self.arena_for_layer(SESSION_LAYER)
+    }
+
+    #[inline]
+    fn arena_for_layer(&self, layer: crate::index::layers::LayerId) -> ArenaPtr {
+        self.sync_data
+            .layers
+            .handle(layer, self.sync_data.chunked_paths.as_ref())
+    }
+}
+
+impl FilePicker {
+    #[inline]
+    fn file_layer(&self, file: &FileItem) -> Option<crate::LayerId> {
         if !self
             .get_files()
             .as_ptr_range()
@@ -736,14 +747,14 @@ impl FFFStringStorage for &FilePicker {
                 .and_then(|path| sync.find_relative_path_index(path))
                 .map(|i| &sync.files[i]);
             if !current.is_some_and(|f| f.layer_id() == file.layer_id() && f.path == file.path) {
-                return ArenaPtr::null();
+                return None;
             }
         }
-        self.sync_data.arena_for_file(file)
+        Some(file.layer_id())
     }
 
     #[inline]
-    fn arena_for_dir(&self, dir: &DirItem) -> crate::simd_path::ArenaPtr {
+    fn dir_layer(&self, dir: &DirItem) -> Option<crate::LayerId> {
         let sync = &self.sync_data;
         if !sync.dirs.as_ptr_range().contains(&std::ptr::from_ref(dir)) {
             let mut buf = [0; PATH_BUF_SIZE];
@@ -756,29 +767,12 @@ impl FFFStringStorage for &FilePicker {
                     && d.path == dir.path
                     && d.last_segment_offset() == dir.last_segment_offset()
             }) {
-                return ArenaPtr::null();
+                return None;
             }
         }
-        self.arena_for_layer(dir.layer_id())
+        Some(dir.layer_id())
     }
 
-    #[inline]
-    fn base_arena(&self) -> crate::simd_path::ArenaPtr {
-        self.sync_data.arena_base_ptr()
-    }
-
-    #[inline]
-    fn overflow_arena(&self) -> crate::simd_path::ArenaPtr {
-        self.sync_data.arena_overflow_ptr()
-    }
-
-    #[inline]
-    fn arena_for_layer(&self, layer: crate::index::layers::LayerId) -> crate::simd_path::ArenaPtr {
-        self.sync_data.layer_arenas().get(layer)
-    }
-}
-
-impl FilePicker {
     pub fn base_path(&self) -> &Path {
         &self.base_path
     }
@@ -857,7 +851,12 @@ impl FilePicker {
     }
 
     pub fn get_file_mut(&mut self, index: usize) -> Option<(ArenaPtr, &mut FileItem)> {
-        self.sync_data.get_file_mut(index)
+        let data = &mut self.sync_data;
+        let file = data.files.get_mut(index)?;
+        let handle = data
+            .layers
+            .handle(file.layer_id(), data.chunked_paths.as_ref());
+        Some((handle, file))
     }
 
     pub(crate) fn scm_workspace(&self) -> Option<&ScmWorkspace> {
@@ -1720,7 +1719,7 @@ impl FilePicker {
     }
 
     #[inline]
-    pub(crate) fn arena_base_ptr(&self) -> ArenaPtr {
+    pub(crate) fn arena_base_ptr(&self) -> ArenaView<'_> {
         self.sync_data.arena_base_ptr()
     }
 
@@ -3062,16 +3061,16 @@ mod tests {
         let store = builder.finish();
         let arena = store.as_arena_ptr();
 
-        let table: Vec<String> = dirs.iter().map(|d| d.relative_path(arena)).collect();
+        let table: Vec<String> = dirs.iter().map(|d| d.relative_path_in(arena)).collect();
         // Sorted: "" (root files) first, all walked dirs present exactly once.
         assert_eq!(table, ["", "empty/", "src/", "src/deep/", "src/deeper/"]);
 
         // Every file's parent_dir_index points at its own dir entry.
         for (file, _) in &pairs {
             let dir = &dirs[file.parent_dir_index as usize];
-            let rel = file.relative_path(arena);
+            let rel = file.relative_path_in(arena);
             assert!(
-                rel.starts_with(&dir.relative_path(arena)),
+                rel.starts_with(&dir.relative_path_in(arena)),
                 "file {rel} must live under its parent dir",
             );
         }

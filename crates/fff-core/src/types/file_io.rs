@@ -5,7 +5,7 @@ use std::path::Path;
 use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
 
 use crate::constants::{MAX_FFFILE_SIZE, MAX_INDEXABLE_FILE_SIZE, PATH_BUF_SIZE};
-use crate::simd_path::{ArenaPtr, ChunkedString};
+use crate::simd_path::{ArenaView, ChunkedString};
 
 // The worker owns these records. Only the immutable path store is shared with the picker.
 pub(crate) struct ScanFile {
@@ -43,7 +43,7 @@ impl ScanFile {
     pub fn read_for_index<'a>(
         &self,
         base_path: &Path,
-        arena: ArenaPtr,
+        arena: ArenaView,
         base_dir: Option<&std::fs::File>,
         follow_symlinks: bool,
         buf: &'a mut Vec<u8>,
@@ -77,7 +77,7 @@ impl ScanFile {
 impl ChunkedString {
     pub(crate) fn write_absolute_path<'a>(
         &self,
-        arena: ArenaPtr,
+        arena: ArenaView,
         base_path: &Path,
         buf: &'a mut [u8; PATH_BUF_SIZE],
     ) -> Cow<'a, Path> {
@@ -97,7 +97,7 @@ impl ChunkedString {
         if sep {
             buf[base.len()] = std::path::MAIN_SEPARATOR as u8;
         }
-        let len = self.read_to_buf(arena, &mut buf[start..]).len();
+        let len = self.read_bytes(arena, &mut buf[start..]).len();
         let end = start + len;
         crate::path_utils::nativize_slashes_in_place(&mut buf[start..end]);
         #[cfg(unix)]
@@ -111,21 +111,21 @@ impl ChunkedString {
     #[cfg(unix)]
     fn write_relative_cstr<'a>(
         &self,
-        arena: ArenaPtr,
+        arena: ArenaView,
         buf: &'a mut [u8; PATH_BUF_SIZE],
     ) -> Option<&'a std::ffi::CStr> {
         let len = usize::from(self.byte_len);
         if len >= buf.len() {
             return None;
         }
-        self.read_to_buf(arena, &mut buf[..len]);
+        self.read_bytes(arena, buf);
         buf[len] = 0;
         std::ffi::CStr::from_bytes_with_nul(&buf[..=len]).ok()
     }
 
     pub(super) fn read_current_file<'a>(
         &self,
-        arena: ArenaPtr,
+        arena: ArenaView,
         base_path: &Path,
         base_dir: Option<&std::fs::File>,
         follow_symlinks: bool,
@@ -146,7 +146,7 @@ impl ChunkedString {
 
     pub(crate) fn open_for_search(
         &self,
-        arena: ArenaPtr,
+        arena: ArenaView,
         base_path: &Path,
         #[cfg_attr(not(unix), allow(unused_variables))] base_dir: Option<&std::fs::File>,
     ) -> Option<std::fs::File> {
@@ -164,7 +164,7 @@ impl ChunkedString {
     #[cfg(unix)]
     fn open_without_symlinks(
         &self,
-        arena: ArenaPtr,
+        arena: ArenaView,
         base_path: &Path,
         base_dir: Option<&std::fs::File>,
     ) -> Option<std::fs::File> {
@@ -203,7 +203,7 @@ impl ChunkedString {
     #[cfg(windows)]
     fn open_without_symlinks(
         &self,
-        arena: ArenaPtr,
+        arena: ArenaView,
         base_path: &Path,
         _: Option<&std::fs::File>,
     ) -> Option<std::fs::File> {

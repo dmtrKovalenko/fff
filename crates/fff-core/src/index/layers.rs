@@ -1,9 +1,10 @@
+use super::handle::{ArenaPtr, Registration};
 use smallvec::SmallVec;
 use std::sync::Arc;
 
 use crate::constants::MAX_OVERFLOW_FILES;
 use crate::index::path_index::PathIndex;
-use crate::simd_path::{ArenaPtr, ChunkedPathStore, ChunkedPathStoreBuilder};
+use crate::simd_path::{ArenaView, ChunkedPathStore, ChunkedPathStoreBuilder};
 
 /// Index of an arena layer. `0` is the base scan, `1..` are overlays.
 pub type LayerId = u8;
@@ -25,35 +26,55 @@ pub const SESSION_LAYER_LABEL: &str = "session";
 pub(crate) const LAYER_SHIFT: u8 = 2;
 pub(crate) const LAYER_MASK: u8 = LAYER_ID_MASK << LAYER_SHIFT;
 
-/// Arena pointer per layer, resolved once per search and copied into workers.
+/// Copyable path handles. A dropped or replaced index invalidates its handles.
 #[derive(Clone, Copy, Debug)]
 pub struct LayerArenas {
     ptrs: [ArenaPtr; MAX_INDEX_LAYERS],
 }
 
 impl LayerArenas {
-    /// Every layer resolves to the same arena. Used when a slice is known to
-    /// hold items of a single layer.
-    #[inline]
+    /// Every layer resolves to the given handle.
     pub fn uniform(arena: ArenaPtr) -> Self {
         Self {
             ptrs: [arena; MAX_INDEX_LAYERS],
         }
     }
 
-    #[inline]
     pub fn base(&self) -> ArenaPtr {
         self.ptrs[0]
     }
 
-    #[inline]
     pub fn get(&self, layer: LayerId) -> ArenaPtr {
         self.ptrs[(layer & LAYER_ID_MASK) as usize]
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LayerViews<'a> {
+    ptrs: [ArenaView<'a>; MAX_INDEX_LAYERS],
+}
+
+impl<'a> LayerViews<'a> {
+    #[inline]
+    pub(crate) fn uniform(arena: ArenaView<'a>) -> Self {
+        Self {
+            ptrs: [arena; MAX_INDEX_LAYERS],
+        }
+    }
+
+    #[inline]
+    pub(crate) fn base(&self) -> ArenaView<'a> {
+        self.ptrs[0]
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, layer: LayerId) -> ArenaView<'a> {
+        self.ptrs[(layer & LAYER_ID_MASK) as usize]
+    }
+}
+
 /// `(files_start, files_end, layer_id, arena)` for every overlay in storage order.
-pub type LayerRanges = SmallVec<[(usize, usize, LayerId, ArenaPtr); MAX_OVERLAY_LAYERS]>;
+pub type LayerRanges<'a> = SmallVec<[(usize, usize, LayerId, ArenaView<'a>); MAX_OVERLAY_LAYERS]>;
 
 /// Public snapshot of one layer, returned by `FilePicker::layers`.
 #[derive(Debug, Clone)]
@@ -67,7 +88,6 @@ pub struct LayerInfo {
     pub arena_bytes: usize,
 }
 
-#[derive(Clone)]
 struct IndexLayer {
     id: LayerId,
     label: Option<Box<str>>,
@@ -79,11 +99,11 @@ struct IndexLayer {
     dir_index: PathIndex,
 }
 
-#[derive(Clone)]
 pub(crate) struct LayerStack {
     layers: Vec<IndexLayer>,
     session: Option<ChunkedPathStoreBuilder>,
     session_index: PathIndex,
+    handles: [Registration; MAX_INDEX_LAYERS],
 }
 
 impl LayerStack {
@@ -103,13 +123,34 @@ impl LayerStack {
             layers,
             session: None,
             session_index: PathIndex::default(),
+            handles: Default::default(),
         }
     }
 
     #[inline]
-    pub fn arenas(&self, base: ArenaPtr) -> LayerArenas {
-        let mut arenas = LayerArenas::uniform(ArenaPtr::null());
-        arenas.ptrs[0] = base;
+    pub(crate) fn handle(&self, layer: LayerId, base: Option<&Arc<ChunkedPathStore>>) -> ArenaPtr {
+        let id = layer & LAYER_ID_MASK;
+        let slot = &self.handles[id as usize];
+        if id == SESSION_LAYER {
+            let Some(session) = self.session() else {
+                return ArenaPtr::null();
+            };
+            return slot.handle(|| {
+                // Snapshot the mutable overlay only for explicitly requested public handles.
+                let (chunks, indices) = session.parts();
+                Arc::new(ChunkedPathStore::from_parts(
+                    chunks.to_vec(),
+                    indices.to_vec(),
+                ))
+            });
+        }
+        let store = if id == 0 { base } else { self.sealed(id) };
+        store.map_or_else(ArenaPtr::null, |s| slot.handle(|| s.clone()))
+    }
+
+    pub fn arenas<'a>(&'a self, base: Option<&'a ChunkedPathStore>) -> LayerViews<'a> {
+        let mut arenas = LayerViews::uniform(ArenaView::null());
+        arenas.ptrs[0] = base.map_or_else(ArenaView::null, ChunkedPathStore::as_arena_ptr);
         for layer in &self.layers {
             arenas.ptrs[layer.id as usize] = self.arena(layer);
         }
@@ -117,17 +158,17 @@ impl LayerStack {
         arenas
     }
 
-    fn arena(&self, layer: &IndexLayer) -> ArenaPtr {
+    fn arena<'a>(&'a self, layer: &'a IndexLayer) -> ArenaView<'a> {
         layer
             .sealed
             .as_ref()
             .map_or_else(|| self.top_arena(), |store| store.as_arena_ptr())
     }
 
-    pub fn top_arena(&self) -> ArenaPtr {
+    pub fn top_arena(&self) -> ArenaView<'_> {
         self.session
             .as_ref()
-            .map_or_else(ArenaPtr::null, ChunkedPathStoreBuilder::as_arena_ptr)
+            .map_or_else(ArenaView::null, ChunkedPathStoreBuilder::as_arena_ptr)
     }
 
     pub fn session(&self) -> Option<&ChunkedPathStoreBuilder> {
@@ -135,6 +176,7 @@ impl LayerStack {
     }
 
     pub fn session_mut(&mut self) -> &mut ChunkedPathStoreBuilder {
+        self.handles[SESSION_LAYER as usize] = Registration::default();
         self.session
             .get_or_insert_with(|| ChunkedPathStoreBuilder::new(MAX_OVERFLOW_FILES))
     }
@@ -195,7 +237,7 @@ impl LayerStack {
     }
 
     // `files_len` closes the range of the session layer.
-    pub fn file_ranges(&self, files_len: usize) -> LayerRanges {
+    pub fn file_ranges(&self, files_len: usize) -> LayerRanges<'_> {
         let mut ranges = LayerRanges::new();
         for (i, layer) in self.layers.iter().enumerate() {
             let (start, end) = self.range_at(i, files_len, |l| l.files_start);
@@ -291,15 +333,90 @@ mod tests {
     use super::*;
 
     #[test]
+    fn imports_shift_the_session_and_keep_sealed_handles_live() {
+        use crate::types::FileItem;
+
+        let mut stack = LayerStack::new(1, 2);
+        assert!(stack.handle(SESSION_LAYER, None).as_ptr().is_null());
+        let path = stack.session_mut().add_file_immediate("untracked", 0);
+        let old = stack.handle(SESSION_LAYER, None);
+        assert!(!old.as_ptr().is_null());
+        assert!(old.read(&path, |arena| path.equals(arena, "untracked")));
+
+        let mut builder = ChunkedPathStoreBuilder::new(1);
+        builder.add_file_immediate("sealed", 0);
+        let store = Arc::new(builder.finish());
+        let id = stack.free_id().unwrap();
+        stack.insert_sealed(id, Some("deps".into()), store.clone());
+        stack.finish_import(3, 1, 2);
+        let imported = stack.handle(id | 0x80, None);
+        stack.insert_sealed(stack.free_id().unwrap(), None, store.clone());
+        stack.finish_import(0, 1, 0);
+
+        assert_eq!(stack.free_id(), None);
+        assert_eq!(stack.ids().collect::<Vec<_>>(), [2, 3, 1]);
+        assert_eq!(stack.indexable_count(id), 2);
+        assert_eq!(stack.label(id).as_deref(), Some("deps"));
+        let dirs: Vec<_> = stack.dir_lookup_ranges(7).map(|(a, b, _)| a..b).collect();
+        assert_eq!(dirs, [2..3, 3..4, 4..7]);
+        assert_eq!(stack.file_range(id, 2), Some((1, 2)));
+        assert_eq!(stack.dir_range(SESSION_LAYER, 3), Some((3, 3)));
+        assert_eq!(stack.file_range(0, 6), None);
+        let files: Vec<_> = (0..6)
+            .map(|_| FileItem::new_raw(0, 1, 0, None, false))
+            .collect();
+        files[1].set_deleted(true);
+        let info = stack.info(&files, 7);
+        let counts: Vec<_> = info
+            .iter()
+            .map(|l| (l.id, l.file_count, l.live_file_count, l.dir_count))
+            .collect();
+        assert_eq!(counts, [(1, 2, 2, 3), (2, 3, 2, 1), (3, 0, 0, 1)]);
+        assert_eq!(
+            info[0].arena_bytes,
+            size_of::<crate::simd_path::SimdChunk>() + size_of::<u32>()
+        );
+        assert_eq!(info[1].label.as_deref(), Some("deps"));
+        assert_eq!(info[1].arena_bytes, store.arena_bytes());
+        assert_eq!(
+            stack.overlay_arena_bytes(),
+            info.iter().map(|l| l.arena_bytes).sum::<usize>()
+        );
+
+        stack.session_mut().add_file_immediate("new", 0);
+        assert!(old.as_ptr().is_null());
+        assert_eq!(imported.as_ptr(), store.as_arena_ptr().as_ptr());
+        drop(stack);
+        assert!(imported.as_ptr().is_null());
+    }
+
+    #[test]
+    fn session_lookup_reuses_indexed_slots_until_the_range_moves() {
+        let stack = LayerStack::new(0, 0);
+        for (start, end, expected) in [(0, 64, None), (0, 65, Some(64)), (3, 68, Some(67))] {
+            let found = stack
+                .session_index()
+                .lookup(start, end, "x", &mut |slot, buf| {
+                    if end == 65 {
+                        assert_eq!(slot, 64);
+                    }
+                    buf[0] = if slot == start + 64 { b'x' } else { b'y' };
+                    1
+                });
+            assert_eq!(found, expected);
+        }
+    }
+
+    #[test]
     fn arena_lookup_uses_only_layer_bits() {
-        let slots = [0u8; MAX_INDEX_LAYERS];
-        let arenas = LayerArenas {
-            ptrs: std::array::from_fn(|i| ArenaPtr::new(&slots[i], std::ptr::null())),
+        let slots = [crate::simd_path::SimdChunk::default(); MAX_INDEX_LAYERS];
+        let arenas = LayerViews {
+            ptrs: std::array::from_fn(|i| ArenaView::new(&slots[i..], &[])),
         };
         for id in 0..=u8::MAX {
             assert_eq!(
                 arenas.get(id).as_ptr(),
-                std::ptr::from_ref(&slots[id as usize % MAX_INDEX_LAYERS])
+                slots[id as usize % MAX_INDEX_LAYERS].0.as_ptr()
             );
         }
     }

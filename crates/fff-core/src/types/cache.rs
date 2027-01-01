@@ -101,9 +101,3 @@ impl Handle {
         key != EMPTY && CONTENTS.remove(key as usize)
     }
 }
-
-impl Drop for Handle {
-    fn drop(&mut self) {
-        self.clear();
-    }
-}
