@@ -102,19 +102,20 @@ impl FffCreateOptions<'_> {
     }
 
     pub(crate) unsafe fn read_versioned(opts: *const Self, version: u32) -> Self {
-        let prefix_len = match version {
-            1 => offset_of!(Self, follow_symlinks),
-            2 => offset_of!(Self, follow_symlinks) + size_of::<bool>(),
-            _ => return unsafe { opts.read() },
+        const { assert!(FFF_CREATE_OPTIONS_VERSION == 3) };
+        let last_flag = match version {
+            1 => offset_of!(Self, enable_home_dir_scanning),
+            2 => offset_of!(Self, follow_symlinks),
+            _ => offset_of!(Self, disable_ignore_files),
         };
 
-        // Older callers may allocate only the prefix for their version.
+        // SAFETY: the caller supplies fields through the last flag, without trailing padding.
         let mut options = Self::defaults();
         unsafe {
             ptr::copy_nonoverlapping(
                 opts.cast::<u8>(),
                 (&raw mut options).cast::<u8>(),
-                prefix_len,
+                last_flag + size_of::<bool>(),
             );
         }
         options
@@ -668,6 +669,31 @@ mod tests {
         assert_eq!(item.access_frecency_score, 217);
         assert_eq!(item.total_frecency_score, 217);
         assert_eq!(item.modification_frecency_score, 0);
+    }
+
+    #[test]
+    fn exact_option_prefixes_need_no_trailing_padding() {
+        type Opts = FffCreateOptions<'static>;
+        let follow = offset_of!(Opts, follow_symlinks);
+        let end = offset_of!(Opts, disable_ignore_files) + size_of::<bool>();
+        for (version, len) in [(1u32, follow), (2, follow + 1), (3, end)] {
+            let mut data = vec![0u8; len];
+            data[..4].copy_from_slice(&version.to_ne_bytes());
+            data[offset_of!(Opts, enable_home_dir_scanning)] = 1;
+            if version >= 2 {
+                data[follow] = 1;
+            }
+            if version == 3 {
+                data[end - 1] = 1;
+            }
+            // SAFETY: only the initialized prefix for this version is copied, byte by byte.
+            let opts = unsafe { Opts::read_versioned(data.as_ptr().cast(), version) };
+            assert_eq!(opts.version, version);
+            assert!(opts.enable_home_dir_scanning);
+            assert_eq!(opts.follow_symlinks, version >= 2);
+            assert_eq!(opts.disable_ignore_files, version >= 3);
+            assert!(!opts.enable_mmap_cache && !opts.watch && opts.base_path.is_null());
+        }
     }
 
     #[test]
