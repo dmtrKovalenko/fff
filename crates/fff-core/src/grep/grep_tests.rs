@@ -2323,6 +2323,66 @@ fn unwatched_search_picks_up_edits_and_deletions() {
 
 #[cfg(unix)]
 #[test]
+fn symlink_swaps_after_collection_obey_the_picker_setting() {
+    use crate::types::file_io::ScanFile;
+    use std::{fs, os::unix::fs::symlink};
+
+    for follow_symlinks in [false, true] {
+        for cached in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let other = tempfile::tempdir().unwrap();
+            let dir = root.path().join("sub");
+            let leaf = root.path().join("a.txt");
+            fs::create_dir(&dir).unwrap();
+            fs::write(&leaf, "initial").unwrap();
+            fs::write(dir.join("b.txt"), "initial").unwrap();
+            fs::write(other.path().join("b.txt"), "outside").unwrap();
+            let mut picker = FilePicker::new(FilePickerOptions {
+                base_path: root.path().to_string_lossy().into_owned(),
+                follow_symlinks,
+                enable_mmap_cache: true,
+                watch: false,
+                ..Default::default()
+            })
+            .unwrap();
+            picker.collect_files().unwrap();
+            let count = |query| {
+                picker
+                    .grep(&parse_grep_query(query), &GrepSearchOptions::default())
+                    .matches
+                    .len()
+            };
+            if cached {
+                assert_eq!(count("initial"), 2);
+            }
+            fs::remove_file(&leaf).unwrap();
+            fs::rename(&dir, other.path().join("old")).unwrap();
+            // A moved directory preserves every child's identity and timestamps.
+            symlink(other.path().join("old"), &dir).unwrap();
+            assert_eq!(count("initial"), usize::from(follow_symlinks));
+            fs::remove_file(&dir).unwrap();
+            symlink(other.path().join("b.txt"), &leaf).unwrap();
+            symlink(other.path(), &dir).unwrap();
+            assert_eq!(count("outside"), if follow_symlinks { 2 } else { 0 });
+            assert_eq!(count("initial"), 0);
+
+            let mut buf = Vec::new();
+            for file in &mut ScanFile::capture(picker.get_files()) {
+                let bytes = file.read_for_index(
+                    root.path(),
+                    picker.arena_base_ptr(),
+                    None,
+                    follow_symlinks,
+                    &mut buf,
+                );
+                assert_eq!(bytes.ok(), follow_symlinks.then_some(b"outside".as_slice()));
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn unwatched_search_notices_atomic_replacement_with_the_same_size_and_mtime() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("file.txt");
