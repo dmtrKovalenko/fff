@@ -124,13 +124,14 @@ TARGET_DIR ?= target/release
 SMOKE_BIN := $(TARGET_DIR)/fff_c_smoke
 SMOKE_SRC := crates/fff-c/tests/smoke.c
 SMOKE_INCLUDE := crates/fff-c/include
+SMOKE_FLAGS := -I $(SMOKE_INCLUDE) -L $(TARGET_DIR) \
+	-Wl,-rpath,@loader_path/../target/release -Wl,-rpath,$(abspath $(TARGET_DIR))
 
 test-c-smoke: build-e2e
-	$(CC) $(CFLAGS) -I $(SMOKE_INCLUDE) -L $(TARGET_DIR) \
-		-Wl,-rpath,@loader_path/../target/release \
-		-Wl,-rpath,$$(pwd)/$(TARGET_DIR) \
-		$(SMOKE_SRC) -lfff_c -o $(SMOKE_BIN)
+	$(CC) $(CFLAGS) $(SMOKE_FLAGS) $(SMOKE_SRC) -lfff_c -o $(SMOKE_BIN)
 	$(SMOKE_BIN) .
+	$(CC) $(CFLAGS) $(SMOKE_FLAGS) crates/fff-c/tests/search.c -lfff_c -o $(TARGET_DIR)/fff_c_search
+	$(TARGET_DIR)/fff_c_search
 
 # Alias kept for the `external-tests.yml` workflow naming.
 test-c-api: test-c-smoke

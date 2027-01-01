@@ -22,6 +22,16 @@ include = [
 ]
 
 [export.rename]
+"FfiStr" = "const char *"
+# Expose the existing opaque handles and the first field of each owned allocation.
+"Owned_FffSearchResult" = "FffSearchResult"
+"Owned_FffGrepResult" = "FffGrepResult"
+"Owned_FffResult" = "FffResult"
+"Owned_FffDirSearchResult" = "FffDirSearchResult"
+"Owned_FffMixedSearchResult" = "FffMixedSearchResult"
+"Owned_FffWatchEventBatch" = "FffWatchEventBatch"
+"InstanceRef" = "void *"
+"OwnedInstance" = "void *"
 "FffResult" = "FffResult"
 "FffSearchResult" = "FffSearchResult"
 "FffFileItem" = "FffFileItem"

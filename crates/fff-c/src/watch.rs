@@ -1,12 +1,14 @@
-use std::ffi::{CString, c_char, c_void};
+use std::ffi::{c_char, c_void};
 use std::ptr;
 use std::sync::Arc;
 use std::sync::Mutex;
 
 use fff::{WatchEvent, WatchId, WatchOptions};
 
+use crate::accessors::element_at;
 use crate::ffi_types::FffResult;
-use crate::instance_ref;
+use crate::storage::{Owned, Storage};
+use crate::{FfiStr, InstanceRef};
 
 /// Current version of [`FffWatchOptions`].
 pub const FFF_WATCH_OPTIONS_VERSION: u32 = 1;
@@ -56,51 +58,30 @@ pub type FffWatchCallback =
     unsafe extern "C" fn(watch_id: u64, batch: *mut FffWatchEventBatch, user_data: *mut c_void);
 
 fn batch_into_raw(events: &[WatchEvent]) -> *mut FffWatchEventBatch {
-    let items: Vec<FffWatchEvent> = events
-        .iter()
-        .map(|ev| FffWatchEvent {
-            path: path_into_raw(&ev.path),
+    Storage::build(|storage| FffWatchEventBatch {
+        events: storage.array(events.iter().map(|ev| FffWatchEvent {
+            path: storage.string(&ev.path.to_string_lossy()),
             kind: ev.kind as u8,
-        })
-        .collect();
-
-    let count = items.len() as u32;
-    let events_ptr = Box::into_raw(items.into_boxed_slice()).cast::<FffWatchEvent>();
-
-    let rename_sources = if events.iter().any(|ev| ev.from.is_some()) {
-        let sources: Box<[*mut c_char]> = events
-            .iter()
-            .map(|ev| {
+        })),
+        count: events.len() as u32,
+        rename_sources: if events.iter().any(|ev| ev.from.is_some()) {
+            storage.array(events.iter().map(|ev| {
                 ev.from
                     .as_ref()
-                    .map_or(ptr::null_mut(), |p| path_into_raw(p))
-            })
-            .collect();
-        Box::into_raw(sources).cast::<*mut c_char>()
-    } else {
-        ptr::null_mut()
-    };
-
-    Box::into_raw(Box::new(FffWatchEventBatch {
-        events: events_ptr,
-        count,
-        rename_sources,
-    }))
-}
-
-fn path_into_raw(path: &std::path::Path) -> *mut c_char {
-    CString::new(path.to_string_lossy().as_bytes())
-        .unwrap_or_default()
-        .into_raw()
+                    .map_or(ptr::null_mut(), |p| storage.string(&p.to_string_lossy()))
+            }))
+        } else {
+            ptr::null_mut()
+        },
+    })
 }
 
 unsafe fn watch_options_from_ffi(
-    opts: *const FffWatchOptions,
+    opts: Option<&FffWatchOptions>,
 ) -> Result<WatchOptions, *mut FffResult> {
-    if opts.is_null() {
+    let Some(opts) = opts else {
         return Ok(WatchOptions::default());
-    }
-    let opts = unsafe { &*opts };
+    };
     if opts.version == 0 || opts.version > FFF_WATCH_OPTIONS_VERSION {
         return Err(FffResult::err(&format!(
             "Unsupported FffWatchOptions version {} (library understands up to {})",
@@ -108,28 +89,34 @@ unsafe fn watch_options_from_ffi(
         )));
     }
 
-    let mut ignore = Vec::with_capacity(opts.ignore_count as usize);
-    if opts.ignore_count > 0 {
-        if opts.ignore.is_null() {
-            return Err(FffResult::err("ignore_count > 0 but ignore is NULL"));
-        }
-        for i in 0..opts.ignore_count as usize {
-            let entry = unsafe { *opts.ignore.add(i) };
-            match unsafe { crate::cstr_to_str(entry) } {
-                Some(s) if !s.is_empty() => ignore.push(s.to_string()),
-                Some(_) => {}
-                None => return Err(FffResult::err("ignore entry is NULL or invalid UTF-8")),
-            }
+    if opts.ignore_count == 0 {
+        return Ok(WatchOptions::default());
+    }
+    if opts.ignore.is_null() {
+        return Err(FffResult::err("ignore_count > 0 but ignore is NULL"));
+    }
+    if opts.ignore_count as usize > isize::MAX as usize / size_of::<*const c_char>() {
+        return Err(FffResult::err("ignore_count is too large"));
+    }
+    // SAFETY: the caller supplies ignore_count consecutive string pointers.
+    let entries = unsafe {
+        std::slice::from_raw_parts(opts.ignore.cast::<FfiStr<'_>>(), opts.ignore_count as usize)
+    };
+    let mut ignore = Vec::new();
+    for entry in entries {
+        let Some(path) = entry.as_str() else {
+            return Err(FffResult::err("ignore entry is NULL or invalid UTF-8"));
+        };
+        if !path.is_empty() {
+            ignore.push(path.to_owned());
         }
     }
-
     Ok(WatchOptions { ignore })
 }
 
 // The caller guarantees user_data is safe on the callback thread.
 struct UserData(*mut c_void);
 unsafe impl Send for UserData {}
-unsafe impl Sync for UserData {}
 
 // Shared so a closure surviving an unwatch race never dangles.
 #[derive(Default)]
@@ -165,13 +152,12 @@ impl WatchCallbackSlot {
 ///   `fff_destroy(fff_handle)` returns.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fff_set_watch_callback(
-    fff_handle: *mut c_void,
+    fff_handle: InstanceRef<'_>,
     callback: FffWatchCallback,
     user_data: *mut c_void,
 ) -> *mut FffResult {
-    let inst = match unsafe { instance_ref(fff_handle) } {
-        Ok(i) => i,
-        Err(e) => return e,
+    let Some(inst) = fff_handle.0 else {
+        return FffResult::missing_instance();
     };
     inst.watch_callback.set(callback, user_data);
     FffResult::ok_empty()
@@ -191,19 +177,18 @@ pub unsafe extern "C" fn fff_set_watch_callback(
 /// * `opts` must be NULL or a valid `FffWatchOptions` pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fff_watch(
-    fff_handle: *mut c_void,
-    pattern: *const c_char,
-    opts: *const FffWatchOptions,
+    fff_handle: InstanceRef<'_>,
+    pattern: FfiStr<'_>,
+    opts: Option<&FffWatchOptions>,
 ) -> *mut FffResult {
-    let inst = match unsafe { instance_ref(fff_handle) } {
-        Ok(i) => i,
-        Err(e) => return e,
+    let Some(inst) = fff_handle.0 else {
+        return FffResult::missing_instance();
     };
     // NULL pattern = watch the entire indexed tree ("" in core).
     let pattern_str = if pattern.is_null() {
         ""
     } else {
-        match unsafe { crate::cstr_to_str(pattern) } {
+        match pattern.as_str() {
             Some(s) => s,
             None => return FffResult::err("Pattern is not valid UTF-8"),
         }
@@ -239,8 +224,8 @@ pub unsafe extern "C" fn fff_watch(
 /// * `ignore` must be NULL or point to `ignore_count` valid C strings.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fff_watch_args(
-    fff_handle: *mut c_void,
-    pattern: *const c_char,
+    fff_handle: InstanceRef<'_>,
+    pattern: FfiStr<'_>,
     ignore: *const *const c_char,
     ignore_count: u32,
 ) -> *mut FffResult {
@@ -249,7 +234,7 @@ pub unsafe extern "C" fn fff_watch_args(
         ignore,
         ignore_count,
     };
-    unsafe { fff_watch(fff_handle, pattern, &opts) }
+    unsafe { fff_watch(fff_handle, pattern, Some(&opts)) }
 }
 
 /// Remove a watch subscription. `int_value` = 1 if the id existed, 0 otherwise.
@@ -257,10 +242,9 @@ pub unsafe extern "C" fn fff_watch_args(
 /// ## Safety
 /// `fff_handle` must be a valid instance pointer from `fff_create_instance`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn fff_unwatch(fff_handle: *mut c_void, watch_id: u64) -> *mut FffResult {
-    let inst = match unsafe { instance_ref(fff_handle) } {
-        Ok(i) => i,
-        Err(e) => return e,
+pub extern "C" fn fff_unwatch(fff_handle: InstanceRef<'_>, watch_id: u64) -> *mut FffResult {
+    let Some(inst) = fff_handle.0 else {
+        return FffResult::missing_instance();
     };
     FffResult::ok_int(inst.picker.unwatch(WatchId(watch_id)) as i64)
 }
@@ -270,11 +254,8 @@ pub unsafe extern "C" fn fff_unwatch(fff_handle: *mut c_void, watch_id: u64) -> 
 /// ## Safety
 /// `batch` must be a valid `FffWatchEventBatch` pointer or null.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn fff_watch_events_count(batch: *const FffWatchEventBatch) -> u32 {
-    if batch.is_null() {
-        return 0;
-    }
-    unsafe { (*batch).count }
+pub extern "C" fn fff_watch_events_count(batch: Option<&FffWatchEventBatch>) -> u32 {
+    batch.map_or(0, |b| b.count)
 }
 
 /// Absolute path of event `index`, will be null when out of bounds
@@ -283,7 +264,7 @@ pub unsafe extern "C" fn fff_watch_events_count(batch: *const FffWatchEventBatch
 /// `batch` must be a valid `FffWatchEventBatch` pointer or null.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fff_watch_events_get_path(
-    batch: *const FffWatchEventBatch,
+    batch: Option<&FffWatchEventBatch>,
     index: u32,
 ) -> *const c_char {
     match unsafe { watch_event_at(batch, index) } {
@@ -299,17 +280,14 @@ pub unsafe extern "C" fn fff_watch_events_get_path(
 /// `batch` must be a valid `FffWatchEventBatch` pointer or null.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fff_watch_events_get_from_path(
-    batch: *const FffWatchEventBatch,
+    batch: Option<&FffWatchEventBatch>,
     index: u32,
 ) -> *const c_char {
-    if batch.is_null() {
+    let Some(batch) = batch else {
         return ptr::null();
-    }
-    let batch = unsafe { &*batch };
-    if batch.rename_sources.is_null() || index >= batch.count {
-        return ptr::null();
-    }
-    unsafe { *batch.rename_sources.add(index as usize) }
+    };
+    let source = element_at(batch.rename_sources, batch.count, index);
+    unsafe { source.as_ref() }.map_or(ptr::null(), |p| *p)
 }
 
 /// Kind of event `index` (0 = created, 1 = modified, 2 = removed, 3 = rescan,
@@ -324,7 +302,7 @@ pub unsafe extern "C" fn fff_watch_events_get_from_path(
 /// `batch` must be a valid `FffWatchEventBatch` pointer or null.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fff_watch_events_get_kind(
-    batch: *const FffWatchEventBatch,
+    batch: Option<&FffWatchEventBatch>,
     index: u32,
 ) -> u8 {
     match unsafe { watch_event_at(batch, index) } {
@@ -333,18 +311,9 @@ pub unsafe extern "C" fn fff_watch_events_get_kind(
     }
 }
 
-unsafe fn watch_event_at<'a>(
-    batch: *const FffWatchEventBatch,
-    index: u32,
-) -> Option<&'a FffWatchEvent> {
-    if batch.is_null() {
-        return None;
-    }
-    let batch = unsafe { &*batch };
-    if batch.events.is_null() || index >= batch.count {
-        return None;
-    }
-    Some(unsafe { &*batch.events.add(index as usize) })
+unsafe fn watch_event_at(batch: Option<&FffWatchEventBatch>, index: u32) -> Option<&FffWatchEvent> {
+    let batch = batch?;
+    unsafe { element_at(batch.events, batch.count, index).as_ref() }
 }
 
 /// Free a watch event batch delivered to the instance callback.
@@ -352,30 +321,8 @@ unsafe fn watch_event_at<'a>(
 /// ## Safety
 /// `batch` must be a pointer produced by this library, or null (no-op).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn fff_free_watch_events(batch: *mut FffWatchEventBatch) {
-    if batch.is_null() {
-        return;
-    }
-    unsafe {
-        let batch = Box::from_raw(batch);
-        let count = batch.count as usize;
-        if !batch.events.is_null() {
-            let events = Vec::from_raw_parts(batch.events, count, count);
-            for ev in events {
-                if !ev.path.is_null() {
-                    drop(CString::from_raw(ev.path));
-                }
-            }
-        }
-        if !batch.rename_sources.is_null() {
-            let sources = Vec::from_raw_parts(batch.rename_sources, count, count);
-            for source in sources {
-                if !source.is_null() {
-                    drop(CString::from_raw(source));
-                }
-            }
-        }
-    }
+pub extern "C" fn fff_free_watch_events(batch: Option<Box<Owned<FffWatchEventBatch>>>) {
+    drop(batch);
 }
 
 // THESE TESTS MUST NEVER BE UPDATED, ONLY EXTENDED WITH NEW FIELDS —
@@ -404,5 +351,71 @@ mod layout_tests {
         // its tail leaves every previously published offset valid.
         assert_eq!(size_of::<FffWatchEventBatch>(), 24);
         assert_eq!(offset_of!(FffWatchEventBatch, rename_sources), 16);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fff::WatchEventKind;
+    use std::ffi::CStr;
+
+    #[test]
+    fn watch_options_check_null_before_using_the_count() {
+        let mut opts = FffWatchOptions {
+            version: FFF_WATCH_OPTIONS_VERSION,
+            ignore: ptr::null(),
+            ignore_count: u32::MAX,
+        };
+        unsafe {
+            let error = watch_options_from_ffi(Some(&opts)).unwrap_err();
+            crate::fff_free_result(Some(Box::from_raw(error.cast())));
+            opts.ignore_count = 0;
+            assert!(
+                watch_options_from_ffi(Some(&opts))
+                    .unwrap()
+                    .ignore
+                    .is_empty()
+            );
+
+            let strings = [c"src/*.rs".as_ptr(), c"".as_ptr(), c"target".as_ptr()];
+            opts.ignore = strings.as_ptr();
+            opts.ignore_count = strings.len() as u32;
+            assert_eq!(
+                watch_options_from_ffi(Some(&opts)).unwrap().ignore,
+                ["src/*.rs", "target"]
+            );
+        }
+    }
+
+    #[test]
+    fn batch_owns_paths_and_sparse_rename_sources() {
+        let raw = batch_into_raw(&[
+            WatchEvent {
+                path: "a".into(),
+                kind: WatchEventKind::Created,
+                from: None,
+            },
+            WatchEvent {
+                path: "b".into(),
+                kind: WatchEventKind::Renamed,
+                from: Some("old".into()),
+            },
+        ]);
+        unsafe {
+            let batch = raw.as_ref();
+            assert_eq!(fff_watch_events_count(batch), 2);
+            assert!(fff_watch_events_get_from_path(batch, 0).is_null());
+            assert_eq!(CStr::from_ptr(fff_watch_events_get_path(batch, 1)), c"b");
+            assert_eq!(
+                CStr::from_ptr(fff_watch_events_get_from_path(batch, 1)),
+                c"old"
+            );
+            assert_eq!(fff_watch_events_get_kind(batch, 1), 4);
+            assert!(fff_watch_events_get_path(batch, 2).is_null());
+            fff_free_watch_events(Some(Box::from_raw(raw.cast())));
+            fff_free_watch_events(Some(Box::from_raw(batch_into_raw(&[]).cast())));
+            fff_free_watch_events(None);
+        }
     }
 }
