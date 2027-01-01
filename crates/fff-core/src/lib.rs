@@ -97,6 +97,8 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
+#![deny(unsafe_code)]
+
 #[cfg(not(any(feature = "ripgrep", feature = "zlob")))]
 compile_error!(
     "fff-search requires either the `ripgrep` (default) or `zlob` feature. \

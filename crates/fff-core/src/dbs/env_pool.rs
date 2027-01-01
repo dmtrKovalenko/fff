@@ -99,6 +99,7 @@ impl SharedEnv {
                     opts.max_dbs(spec.max_dbs);
                 }
                 // SAFETY: the pool serializes opens and shares one LMDB environment per path.
+                #[expect(unsafe_code)]
                 let result = unsafe { opts.open(&path) };
 
                 match result {

@@ -2490,6 +2490,7 @@ pub extern "C" fn tune_mimalloc() {
     static TUNE: std::sync::Once = std::sync::Once::new();
     TUNE.call_once(|| {
         // SAFETY: called at load time before the first allocation. Mimalloc handles user overrides.
+        #[expect(unsafe_code)]
         unsafe {
             libmimalloc_sys::mi_option_set_default(libmimalloc_sys::mi_option_large_os_pages, 0);
         }
@@ -2505,6 +2506,7 @@ pub(crate) fn hint_allocator_collect(pool: &rayon::ThreadPool) {
     #[cfg(feature = "mimalloc-collect")]
     {
         // SAFETY: mi_collect collects the current thread's heap.
+        #[expect(unsafe_code)]
         let collect = || unsafe { libmimalloc_sys::mi_collect(true) };
         pool.broadcast(|_| collect());
         collect();
