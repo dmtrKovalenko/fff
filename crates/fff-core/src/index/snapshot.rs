@@ -207,14 +207,12 @@ impl LayerSnapshot {
         }
         let packed = self.compact_paths_for_write()?;
         let store = packed.as_ref().unwrap_or(&self.store);
-        // Relative pointers must reach the first chunk from the archive root.
-        let max_bytes = store.arena_bytes() as u128
-            + label.len() as u128
-            + self.dirs.len() as u128 * size_of::<ArchivedDiskPath>() as u128
-            + self.files.len() as u128 * size_of::<ArchivedDiskFile>() as u128
-            + size_of::<ArchivedDiskSnapshot>() as u128
-            + 32;
-        if max_bytes > rkyv::primitive::FixedIsize::MAX as u128 {
+        if !fits_archive(
+            store.arena_bytes(),
+            label.len(),
+            self.dirs.len(),
+            self.files.len(),
+        ) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "snapshot exceeds rkyv offset range",
@@ -437,6 +435,17 @@ impl LayerSnapshot {
     }
 }
 
+// Relative pointers must reach the first chunk from the root, including alignment padding.
+fn fits_archive(arena: usize, label: usize, dirs: usize, files: usize) -> bool {
+    let bytes = arena as u128
+        + label as u128
+        + dirs as u128 * size_of::<ArchivedDiskPath>() as u128
+        + files as u128 * size_of::<ArchivedDiskFile>() as u128
+        + size_of::<ArchivedDiskSnapshot>() as u128
+        + 32;
+    bytes <= rkyv::primitive::FixedIsize::MAX as u128
+}
+
 fn disk_path(record: &ArchivedDiskPath, filename: u16) -> ChunkedString {
     ChunkedString::new(record.index.to_native(), record.len.to_native(), filename)
 }
@@ -461,20 +470,18 @@ fn check_duplicate_paths(
     mid: usize,
 ) -> Result<(), Error> {
     let arena = store.as_arena_ptr();
-    let mut left = [0u8; PATH_BUF_SIZE];
-    let mut right = [0u8; PATH_BUF_SIZE];
-    let mut compare = |a: &FileItem, b: &FileItem| {
-        a.parent_dir_index.cmp(&b.parent_dir_index).then_with(|| {
+    let mut a_buf = [0u8; PATH_BUF_SIZE];
+    let mut b_buf = [0u8; PATH_BUF_SIZE];
+    let (mut left, mut right) = files.split_at(mid);
+    while let ([a, a_tail @ ..], [b, b_tail @ ..]) = (left, right) {
+        let order = a.parent_dir_index.cmp(&b.parent_dir_index).then_with(|| {
             a.path
-                .read_bytes(arena, &mut left)
-                .cmp(b.path.read_bytes(arena, &mut right))
-        })
-    };
-    let (mut i, mut j) = (0, mid);
-    while i < mid && j < files.len() {
-        match compare(&files[i], &files[j]) {
-            std::cmp::Ordering::Less => i += 1,
-            std::cmp::Ordering::Greater => j += 1,
+                .read_bytes(arena, &mut a_buf)
+                .cmp(b.path.read_bytes(arena, &mut b_buf))
+        });
+        match order {
+            std::cmp::Ordering::Less => left = a_tail,
+            std::cmp::Ordering::Greater => right = b_tail,
             std::cmp::Ordering::Equal => return Err(Error::LayerFormat("duplicate file path")),
         }
     }
@@ -494,8 +501,7 @@ fn is_file_name(name: &str) -> bool {
 }
 
 fn has_drive_prefix(path: &str) -> bool {
-    let bytes = path.as_bytes();
-    cfg!(windows) && bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+    cfg!(windows) && matches!(path.as_bytes(), [letter, b':', ..] if letter.is_ascii_alphabetic())
 }
 
 fn is_relative_file_path(path: &str) -> bool {
@@ -539,16 +545,19 @@ pub(crate) mod tests {
 
         let back = LayerSnapshot::from_bytes(&bytes).unwrap();
         assert_eq!(back.label(), Some("test"));
-        assert_eq!(back.indexable_count(), snap.indexable_count());
+        assert_eq!(back.file_count(), 4);
+        assert_eq!(back.indexable_count(), 3);
+        assert_eq!(back.dir_count(), snap.dir_paths().count());
+        assert!(back.relative_paths().eq(snap.relative_paths()));
+        assert!(back.dir_paths().eq(snap.dir_paths()));
+        let disk = archived(&bytes);
         assert_eq!(
-            back.relative_paths().collect::<Vec<_>>(),
-            snap.relative_paths().collect::<Vec<_>>()
-        );
-        assert_eq!(
-            back.dir_paths().collect::<Vec<_>>(),
-            snap.dir_paths().collect::<Vec<_>>()
+            back.arena_bytes(),
+            size_of_val(disk.chunks.get()) + size_of_val(disk.indices.get())
         );
         assert_eq!(back.arena_bytes(), snap.arena_bytes());
+        let summary = format!("{back:?}");
+        assert!(summary.contains("test") && !summary.contains("logo.png"));
 
         for (a, b) in back.files.iter().zip(&snap.files) {
             assert_eq!(a.size, b.size);
@@ -661,6 +670,43 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn checked_paths_leave_room_for_the_terminator() {
+        let text = "x".repeat(PATH_BUF_SIZE);
+        let mut paths = crate::simd_path::ChunkedPathStoreBuilder::new(2);
+        let fits = paths.add_file_immediate(&text[1..], 0);
+        let full = paths.add_file_immediate(&text, 0);
+        let store = paths.finish();
+        let mut buf = [0; PATH_BUF_SIZE];
+        assert_eq!(checked_path(&fits, &store, &mut buf).unwrap(), &text[1..]);
+        assert!(checked_path(&full, &store, &mut buf).is_err());
+    }
+
+    #[test]
+    fn decoded_root_names_follow_platform_path_rules() {
+        let mut bytes = Vec::new();
+        snapshot(&["xx"]).write_to(&mut bytes).unwrap();
+        let data = archived(&bytes);
+        let chunk = data.chunks.iter().find(|c| c.0.starts_with(b"xx")).unwrap();
+        let start = offset(&bytes, chunk);
+        for (name, valid) in [
+            ("..", false),
+            ("x/", false),
+            ("/x", false),
+            ("x\0", false),
+            ("C:", !cfg!(windows)),
+            ("\\x", !cfg!(windows)),
+            ("é", true),
+        ] {
+            bytes[start..start + 2].copy_from_slice(name.as_bytes());
+            let decoded = LayerSnapshot::from_bytes(&bytes);
+            assert_eq!(decoded.is_ok(), valid, "{name:?}");
+            if let Ok(layer) = decoded {
+                assert!(layer.relative_paths().eq([name]));
+            }
+        }
+    }
+
+    #[test]
     fn checked_load_rejects_wrong_partition_and_unsorted_files() {
         let mut snap = snapshot(&["a", "b", "c"]);
         snap.indexable_count = 2;
@@ -682,24 +728,74 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn nonadjacent_duplicates_across_two_sorted_partitions_are_rejected() {
-        let mut snap = snapshot(&["a", "b", "c"]);
-        snap.files[0].size = 1;
-        snap.files[2].size = 0;
-        snap.files[2].path = snap.files[0].path.clone();
-        snap.indexable_count = 2;
+    fn checked_snapshot_accepts_exactly_disjoint_partitions() {
+        let mut snap = snapshot(&["a", "dir/a", "dir/b", "z/b"]);
+        let files = std::mem::take(&mut snap.files);
+        assert_eq!(files.len(), 4);
+        let subsets = 0..1u32 << files.len();
         let mut bytes = Vec::new();
-        snap.write_to(&mut bytes).unwrap();
-        assert!(LayerSnapshot::from_bytes(&bytes).is_err());
+        for left in subsets.clone() {
+            for right in subsets.clone() {
+                snap.files.clear();
+                snap.indexable_count = left.count_ones() as usize;
+                for (mask, size) in [(left, 1), (right, 0)] {
+                    for (i, file) in files.iter().enumerate() {
+                        if mask & (1 << i) != 0 {
+                            let mut entry = file.clone();
+                            entry.size = size;
+                            snap.files.push(entry);
+                        }
+                    }
+                }
+                bytes.clear();
+                snap.write_to(&mut bytes).unwrap();
+                let result = LayerSnapshot::from_bytes(&bytes);
+                assert_eq!(result.is_ok(), left & right == 0, "{left:b} {right:b}");
+            }
+        }
     }
 
     #[test]
-    fn oversized_label_is_rejected_before_writing() {
+    fn archive_bound_accounts_for_all_sections_without_allocating_them() {
+        let arena = rkyv::primitive::FixedIsize::MAX as usize
+            - size_of::<ArchivedDiskSnapshot>()
+            - size_of::<[ArchivedDiskPath; 3]>()
+            - size_of::<[ArchivedDiskFile; 5]>()
+            - 32
+            - 17;
+        assert!(fits_archive(arena, 17, 3, 5));
+        assert!(!fits_archive(arena + 1, 17, 3, 5));
+        assert!(!fits_archive(arena, 18, 3, 5));
+        assert!(!fits_archive(arena, 17, 4, 5));
+        assert!(!fits_archive(arena, 17, 3, 6));
+        assert!(!fits_archive(0, 0, usize::MAX, usize::MAX));
+    }
+
+    #[test]
+    fn label_limit_is_inclusive_and_checked_before_writing() {
         let mut snap = snapshot(&[]);
-        snap.label = Some("a".repeat(u16::MAX as usize + 1).into());
+        snap.label = Some("a".repeat(u16::MAX as usize).into());
         let mut bytes = Vec::new();
+        snap.write_to(&mut bytes).unwrap();
+        let back = LayerSnapshot::from_bytes(&bytes).unwrap();
+        assert_eq!(back.label(), snap.label());
+
+        snap.label = Some("a".repeat(u16::MAX as usize + 1).into());
+        bytes.clear();
         assert!(snap.write_to(&mut bytes).is_err());
         assert!(bytes.is_empty());
+
+        let oversized = DiskSnapshot {
+            format: FORMAT,
+            indexable_count: 0,
+            chunks: &[],
+            indices: &[],
+            label: snap.label().unwrap(),
+            dirs: Vec::new(),
+            files: Vec::new(),
+        };
+        let raw = rkyv::to_bytes::<ArchiveError>(&oversized).unwrap();
+        assert!(LayerSnapshot::from_bytes(&raw).is_err());
     }
 
     #[test]
