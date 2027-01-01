@@ -541,7 +541,7 @@ impl FileItem {
     }
 
     pub(crate) fn detect_binary_per_byte(&self, path: &Path, chunk: &mut [u8]) {
-        if !self.is_binary() && self.size != 0 && file_io::is_binary(path, chunk) {
+        if !self.is_binary() && self.size != 0 && file_io::is_binary(path, chunk, None) {
             self.set_binary(true);
         }
     }
@@ -889,8 +889,13 @@ impl FileReader<'_> {
                     } else if item.size > limit && literal.is_some() && lines.has_context() {
                         // A windowed scan can remember a miss without losing the previous hit.
                         promote = Some((cached, None));
-                    } else {
+                    } else if item.size <= files.cache_limit
+                        || !matches!(lines, CachedLines::Blocks(_))
+                    {
                         item.discard_cached(files.budget, &cached);
+                    } else if literal.is_some() && item.size <= files.budget.max_bytes {
+                        // A line too long for the scanner needs a full read. Cache that fallback.
+                        promote = Some((cached, None));
                     }
                 }
                 cache::Storage::Owned(_) => {

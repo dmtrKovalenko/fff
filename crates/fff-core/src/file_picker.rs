@@ -594,7 +594,7 @@ impl FileItem {
 /// Options for creating a [`FilePicker`].
 pub struct FilePickerOptions {
     pub base_path: String,
-    /// Keep a bounded set of high-priority files for grep during content indexing on Unix.
+    /// Cache high-priority files and summaries of larger files during content indexing on Unix.
     pub enable_mmap_cache: bool,
     /// Build content index after the initial scan for faster content-aware filtering
     pub enable_content_indexing: bool,

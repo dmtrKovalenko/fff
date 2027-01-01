@@ -12,6 +12,7 @@ use crate::index::{build_bigram_index, sniff_binary_for_non_indexable};
 use crate::parallelism::{BACKGROUND_THREAD_POOL, indexing_pool};
 use crate::shared::{SharedFilePicker, SharedFrecency};
 use crate::types::ContentCacheBudget;
+use crate::types::file_io::ScanFile;
 use crate::watch::{BackgroundWatcher, WatcherOptions};
 
 #[derive(Clone, Default)]
@@ -362,7 +363,7 @@ impl ScanJob {
         drop(previous);
         if config.content_indexing {
             #[cfg(not(windows))]
-            let selected = snapshot.warmup.select(indexable);
+            snapshot.warmup.select(indexable, rest);
             let pool = indexing_pool();
             let index = build_bigram_index(
                 indexable,
@@ -371,29 +372,25 @@ impl ScanJob {
                 pool,
                 config.follow_symlinks,
             );
-            let binaries = detected_binaries(indexable, 0);
+            let updates = pending_updates(indexable);
             if let Ok(mut guard) = shared_picker.write()
                 && let Some(picker) = guard.as_mut()
                 && signals.owns(picker)
                 && picker.base_path() == snapshot.base_path
             {
-                mark_binaries(picker, binaries);
-                #[cfg(not(windows))]
-                for i in selected {
-                    indexable[i].install(&picker.get_files()[i], picker.cache_budget());
-                }
+                install_updates(picker, indexable, 0, updates);
                 picker.set_bigram_index(index);
             }
             crate::file_picker::hint_allocator_collect(pool);
         }
 
         sniff_binary_for_non_indexable(rest, &snapshot.base_path, arena, &signals.cancelled);
-        let binaries = detected_binaries(rest, split);
-        if !binaries.is_empty()
+        let updates = pending_updates(rest);
+        if !updates.is_empty()
             && let Ok(guard) = shared_picker.read()
             && let Some(picker) = guard.as_ref().filter(|picker| signals.owns(picker))
         {
-            mark_binaries(picker, binaries);
+            install_updates(picker, rest, split, updates);
         }
     }
 }
@@ -435,17 +432,28 @@ fn resubscribe_watcher_post_scan(shared_picker: &SharedFilePicker, signals: &Sca
     });
 }
 
-fn detected_binaries(files: &[crate::types::file_io::ScanFile], offset: usize) -> Vec<usize> {
+fn pending_updates(files: &[ScanFile]) -> Vec<usize> {
     files
         .iter()
         .enumerate()
-        .filter_map(|(i, f)| f.detected_binary.then_some(i + offset))
+        .filter_map(|(i, f)| f.has_update().then_some(i))
         .collect()
 }
 
-fn mark_binaries(picker: &FilePicker, binaries: Vec<usize>) {
-    for i in binaries {
-        picker.get_files()[i].mark_scanned_binary();
+fn install_updates(
+    picker: &FilePicker,
+    files: &mut [ScanFile],
+    offset: usize,
+    updates: Vec<usize>,
+) {
+    for i in updates {
+        let file = &picker.get_files()[offset + i];
+        if files[i].detected_binary {
+            file.mark_scanned_binary();
+            continue;
+        }
+        #[cfg(not(windows))]
+        files[i].install(file, picker.cache_budget());
     }
 }
 
@@ -706,13 +714,13 @@ mod tests {
             snapshot.arena.as_arena_ptr(),
             &AtomicBool::new(false),
         );
-        let binaries = detected_binaries(&snapshot.files, 0);
+        let binaries = pending_updates(&snapshot.files);
         assert_eq!(binaries, [0]);
 
         // Same-size writes can also share the same modification timestamp.
         std::fs::write(&path, "text").unwrap();
         picker.handle_create_or_modify(&path).unwrap();
-        mark_binaries(&picker, binaries);
+        install_updates(&picker, &mut snapshot.files, 0, binaries);
         assert!(!picker.get_file_by_path(path).unwrap().is_binary());
     }
 
@@ -799,5 +807,50 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(picker.grep(&query, &options).matches.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn indexed_large_files_recheck_possible_matches_and_same_size_replacements() {
+        use crate::grep::{GrepSearchOptions, parse_grep_query};
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("large.txt");
+        let mut bytes = b"filler text\n".repeat(crate::constants::MAX_INDEXABLE_FILE_SIZE / 12 + 1);
+        let at = crate::types::BINARY_CLASSIFICATION_CHUNK_SIZE - 5;
+        bytes[at..at + 10].copy_from_slice(b"MixedToken");
+        std::fs::write(&path, &bytes).unwrap();
+        std::fs::write(root.path().join("unchanged.txt"), &bytes).unwrap();
+        let picker = FilePicker::new(FilePickerOptions {
+            base_path: root.path().to_string_lossy().into_owned(),
+            enable_mmap_cache: true,
+            enable_content_indexing: true,
+            watch: false,
+            ..Default::default()
+        })
+        .unwrap();
+        let shared = SharedFilePicker::default();
+        *shared.write().unwrap() = Some(picker);
+        ScanJob::new_rescan(&shared, &SharedFrecency::default(), None)
+            .unwrap()
+            .unwrap()
+            .run();
+        let guard = shared.read().unwrap();
+        let picker = guard.as_ref().unwrap();
+        let opts = GrepSearchOptions {
+            time_budget_ms: 0,
+            ..Default::default()
+        };
+        let hits = |term: &str| picker.grep(&parse_grep_query(term), &opts).matches.len();
+        let cached = || picker.cache_budget().cached_bytes.load(Ordering::Relaxed);
+        let size = cached();
+        assert_eq!(size, 2 * 128 * 1024);
+        assert_eq!(hits("anotherterm"), 0);
+        assert_eq!(cached(), size);
+        let new = root.path().join("replacement");
+        bytes[at..at + 10].copy_from_slice(b"otherToken");
+        std::fs::write(&new, &bytes).unwrap();
+        std::fs::rename(new, &path).unwrap();
+        assert_eq!(hits("othertoken"), 1);
+        assert_eq!(hits("mixedtoken"), 1);
     }
 }

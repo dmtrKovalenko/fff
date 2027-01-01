@@ -1099,13 +1099,15 @@ The optional content index filters candidates before grep reads files. It uses a
 
 ### What this means in practice
 
-On Unix, the first search reads files into memory. Repeated searches can reuse those bytes, and an edit or truncation can no longer invalidate a buffer while a search is reading it. The watcher discards cached entries on edits. Without an active watcher, grep checks the file's metadata before reusing a cached copy. Rescan to pick up changes to the file list or to rebuild the content index.
+On Unix, grep owns the bytes it searches. An edit or truncation cannot invalidate a buffer in use. The watcher discards entries on edits. Without a watcher, grep checks file metadata before reusing a cached copy. Rescan to pick up changes to the file list or to rebuild the content index.
 
-The automatic cache holds up to 30,000 files. The byte limit is 512 MiB for up to 10,000 files, 256 MiB through 50,000 files and 128 MiB above that. Broad searches favor small files when the byte budget is tight. These limits cover cached file contents. The index, worker buffers and results use additional memory.
+The automatic cache holds up to 30,000 files. The byte limit is 512 MiB for up to 10,000 files, 256 MiB through 50,000 files and 128 MiB above that. Broad searches favor small files when space is tight. The index, worker buffers and results use additional memory.
 
-On Unix, grep can scan files in 96 KiB windows. It uses up to 1 MiB per window when you request surrounding lines. A regex like `Controller[0-9]+` only needs to check lines containing `Controller`. Grep can save those lines, their original positions and the requested context. After checking file identity, size and timestamps, it can reuse them when you extend the term or change its case. The original matcher checks each result.
+With content indexing and `enable_mmap_cache` enabled on Unix, fff can save up to 1,024 high-priority files and summarize up to 2,048 other files of at least 32 KiB. It uses bytes already read during indexing and binary detection. Each group uses at most 8 MiB or one sixteenth of the cache budget, whichever is smaller. For literals of seven bytes or more, a summary can rule out a file before grep opens it. The matcher checks every possible hit.
 
-Each entry uses one file slot. A saved literal miss takes zero content bytes. When you change the term during a context search, grep can remember one missing four-byte prefix and keep the previous lines. Saved lines and context share a limit of 1,024 lines and 1 MiB per file. Grep can also keep the first line for a file anchor or the entire file for unrelated searches. All saved text counts toward the same byte budget. If the cache cannot answer the query, grep reads the file again.
+On Unix, grep can scan a file in 96 KiB windows, retrying with 256 KiB for long lines. Searches with surrounding context can use up to 1 MiB per window. For example, `Controller[0-9]+` only needs to check lines containing `Controller`. Grep can save those lines with their original positions and context, then reuse them when you edit the query. It checks file identity, size and timestamps before reusing saved lines or summaries.
+
+Each entry uses one file slot. The byte limit covers saved text and summaries. A cached literal miss stores no text. Saved lines and context share a limit of 1,024 lines and 1 MiB per file. Grep can also keep the first line for an anchor or the entire file for unrelated searches.
 
 For a long-running process, compare the first search and repeated searches separately. To disable persistent file caching while keeping grep available, pass `--max-cached-files 0` to `fff-mcp` or set `cache_budget` to `Some(ContentCacheBudget::with_max_files(0))` in Rust.
 

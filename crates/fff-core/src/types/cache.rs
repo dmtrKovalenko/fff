@@ -157,6 +157,9 @@ impl Handle {
     }
 
     fn insert(&self, stamp: Option<Stamp>, contents: impl FnOnce() -> Storage) -> bool {
+        if self.0.load(Ordering::Relaxed) != EMPTY {
+            return false;
+        }
         let Some(slot) = CONTENTS.vacant_entry() else {
             return false;
         };
