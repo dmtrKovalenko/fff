@@ -259,8 +259,8 @@ impl Constrainable for DirItem {
     }
 
     #[inline]
-    fn write_relative_path(&self, arena: ArenaPtr, out: &mut String) {
-        self.path.write_to_string(arena, out);
+    fn append_relative_path(&self, arena: ArenaPtr, out: &mut String) {
+        self.path.append_to_string(arena, out);
     }
 
     #[inline]
@@ -767,8 +767,8 @@ impl Constrainable for FileItem {
     }
 
     #[inline]
-    fn write_relative_path(&self, arena: ArenaPtr, out: &mut String) {
-        self.path.write_to_string(arena, out);
+    fn append_relative_path(&self, arena: ArenaPtr, out: &mut String) {
+        self.path.append_to_string(arena, out);
     }
 
     #[inline]

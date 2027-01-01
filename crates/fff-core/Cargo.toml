@@ -86,7 +86,6 @@ libc = "0.2"
 git2 = { workspace = true, optional = true }
 gitoxide = { package = "gix", version = "0.81", default-features = false, optional = true, features = ["status", "parallel", "sha1", "revision"] }
 bitflags = "2"
-glidesort = { workspace = true }
 globset = { workspace = true, optional = true }
 fff-grep = { workspace = true }
 aho-corasick = "1"

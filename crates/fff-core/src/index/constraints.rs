@@ -13,7 +13,11 @@ const PAR_THRESHOLD: usize = 10_000;
 pub(crate) trait Constrainable {
     fn write_file_name(&self, arena: ArenaPtr, out: &mut String);
     fn git_status(&self) -> Option<crate::git::Status>;
-    fn write_relative_path(&self, arena: ArenaPtr, out: &mut String);
+    fn append_relative_path(&self, arena: ArenaPtr, out: &mut String);
+    fn write_relative_path(&self, arena: ArenaPtr, out: &mut String) {
+        out.clear();
+        self.append_relative_path(arena, out);
+    }
     fn layer_id(&self) -> LayerId;
 
     fn has_extension(&self, arena: ArenaPtr, extension: &str, scratch: &mut String) -> bool {
@@ -435,8 +439,17 @@ fn build_glob_strategy<T: Constrainable>(
     if has_pre_filter {
         return GlobStrategy::Inline(compile_globs(rest));
     }
-    let buf = PathBuffer::collect(items, arenas);
-    let path_refs = buf.as_strs();
+    let mut paths = String::new();
+    let mut ends = Vec::with_capacity(items.len() + 1);
+    ends.push(0);
+    for item in items {
+        item.append_relative_path(arenas.get(item.layer_id()), &mut paths);
+        ends.push(paths.len());
+    }
+    let path_refs: Vec<_> = ends
+        .windows(2)
+        .map(|pair| &paths[pair[0]..pair[1]])
+        .collect();
     GlobStrategy::Prepass(precompute_masks(rest, &path_refs))
 }
 
@@ -452,39 +465,6 @@ fn is_glob_node(c: &Constraint<'_>) -> bool {
 
 fn contains_glob(rest: &[&Constraint<'_>]) -> bool {
     rest.iter().any(|c| is_glob_node(c))
-}
-
-/// Contiguous byte buffer holding every item's `relative_path`. Single allocation
-/// instead of N `String`s. On Windows the in-place pass folds `\\` -> `/` so the
-/// glob library sees a canonical separator.
-struct PathBuffer {
-    bytes: Vec<u8>,
-    offsets: Vec<(usize, usize)>,
-}
-
-impl PathBuffer {
-    fn collect<T: Constrainable>(items: &[T], arenas: LayerArenas) -> Self {
-        let mut bytes = Vec::<u8>::new();
-        let mut offsets = Vec::with_capacity(items.len());
-        let mut tmp = String::with_capacity(64);
-        for item in items {
-            let item_arena = arenas.get(item.layer_id());
-            let start = bytes.len();
-            item.write_relative_path(item_arena, &mut tmp);
-            bytes.extend_from_slice(tmp.as_bytes());
-            offsets.push((start, bytes.len() - start));
-        }
-        Self { bytes, offsets }
-    }
-
-    fn as_strs(&self) -> Vec<&str> {
-        self.offsets
-            .iter()
-            .map(|&(off, len)| unsafe {
-                std::str::from_utf8_unchecked(&self.bytes[off..off + len])
-            })
-            .collect()
-    }
 }
 
 fn precompute_masks(rest: &[&Constraint<'_>], paths: &[&str]) -> Vec<Vec<bool>> {
@@ -621,8 +601,7 @@ mod tests {
             out.push_str(self.file_name);
         }
 
-        fn write_relative_path(&self, _arena: ArenaPtr, out: &mut String) {
-            out.clear();
+        fn append_relative_path(&self, _arena: ArenaPtr, out: &mut String) {
             out.push_str(self.relative_path);
         }
 

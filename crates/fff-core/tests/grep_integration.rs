@@ -1399,6 +1399,24 @@ fn fuzzy_finds_scattered_characters() {
 }
 
 #[test]
+fn fuzzy_preserves_offsets_across_invalid_lines_and_crlf() {
+    for prefix in [b"\xffneedle\r\n\n".as_slice(), "雪\r\n\n".as_bytes()] {
+        let tmp = TempDir::new().unwrap();
+        let line = "é needle";
+        let bytes = [prefix, line.as_bytes(), b"\r\n"].concat();
+        fs::write(tmp.path().join("test.txt"), bytes).unwrap();
+        let picker = create_picker(tmp.path(), &[]);
+        let parsed = parse_grep_query("needle");
+        let result = picker.grep(&parsed, &fuzzy_opts());
+        assert_eq!(result.matches.len(), 1);
+        let matched = &result.matches[0];
+        assert_eq!(matched.line_number, 3);
+        assert_eq!(matched.byte_offset, prefix.len() as u64);
+        assert_eq!(matched.line_content, line);
+    }
+}
+
+#[test]
 fn fuzzy_highlight_offsets_correct() {
     let tmp = TempDir::new().unwrap();
     let picker = create_picker(tmp.path(), &[("a.txt", "hello world\n")]);

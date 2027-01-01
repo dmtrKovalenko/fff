@@ -194,10 +194,8 @@ pub(super) fn fuzzy_grep_search<'a>(
                         }
                     }
 
-                    // Validate the whole file as UTF-8 once upfront. Source code
-                    // files are virtually always valid UTF-8; this single check
-                    // replaces per-line from_utf8 calls (~8% of fuzzy grep time)
-                    let file_is_utf8 = std::str::from_utf8(file_bytes).is_ok();
+                    // A malformed line should not exclude valid lines in the same file.
+                    let text = std::str::from_utf8(file_bytes).ok();
 
                     let mut stepper = LineStep::new(b'\n', 0, file_bytes.len());
                     let estimated_lines = (file_bytes.len() / 40).max(64);
@@ -206,23 +204,18 @@ pub(super) fn fuzzy_grep_search<'a>(
 
                     let mut line_number: u64 = 1;
                     while let Some(line_match) = stepper.next_match(file_bytes) {
-                        let byte_offset = line_match.start() as u64;
+                        let start = line_match.start();
                         let trimmed = strip_line_terminators(&file_bytes[line_match]);
-
                         if !trimmed.is_empty() {
-                            // we know for sure that the file is UTF-8 at this point
-                            let line_str = if file_is_utf8 {
-                                unsafe { std::str::from_utf8_unchecked(trimmed) }
-                            } else if let Ok(s) = std::str::from_utf8(trimmed) {
-                                s
-                            } else {
-                                line_number += 1;
-                                continue;
+                            let line = match text {
+                                Some(text) => Some(&text[start..start + trimmed.len()]),
+                                None => std::str::from_utf8(trimmed).ok(),
                             };
-                            file_lines.push(line_str);
-                            line_meta.push((line_number, byte_offset));
+                            if let Some(line) = line {
+                                file_lines.push(line);
+                                line_meta.push((line_number, start as u64));
+                            }
                         }
-
                         line_number += 1;
                     }
 

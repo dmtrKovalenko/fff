@@ -29,7 +29,6 @@ dunce = "1.0"
 git2 = { version = "0.21.0", default-features = false, features = [
   "vendored-libgit2",
 ] }
-glidesort = "0.1"
 globset = "0.4"
 heed = "0.22.0"
 ignore = "0.4.33"
