@@ -1,4 +1,5 @@
-use std::path::{Components, Path, PathBuf};
+use smallvec::SmallVec;
+use std::path::{Component, Path, PathBuf};
 
 #[cfg(windows)]
 pub fn canonicalize(path: impl AsRef<Path>) -> std::io::Result<PathBuf> {
@@ -79,74 +80,35 @@ pub fn expand_tilde(path: &str) -> PathBuf {
 /// Calculate the directory proximity penalty without allocating.
 /// `candidate_dir` may include a trailing separator.
 pub fn calculate_distance_penalty(current_file: Option<&str>, candidate_dir: &str) -> i32 {
-    let Some(current_path) = current_file else {
+    let Some(dir) = current_file.and_then(|path| Path::new(path).parent()) else {
         return 0;
     };
-
-    let current_dir = Path::new(current_path).parent().unwrap_or(Path::new(""));
-    let candidate = Path::new(candidate_dir);
-
-    if current_dir == candidate {
+    if dir.as_os_str() == candidate_dir {
         return 0;
     }
-
-    let mut current_parts = current_dir.components();
-    let mut candidate_parts = candidate.components();
-
-    let mut common_len = 0usize;
-    let mut current_total = 0usize;
-
-    loop {
-        match (current_parts.next(), candidate_parts.next()) {
-            (Some(a), Some(b)) => {
-                current_total += 1;
-                if a == b {
-                    common_len += 1;
-                } else {
-                    current_total += current_parts.count();
-                    break;
-                }
-            }
-            (Some(_), None) => {
-                current_total += 1 + current_parts.count();
-                break;
-            }
-            (None, _) => {
-                break;
-            }
-        }
-    }
-
-    let depth_from_common = current_total - common_len;
-    if depth_from_common == 0 {
-        return 0;
-    }
-
-    (-(depth_from_common as i32)).max(-20)
+    component_penalty(dir.components(), candidate_dir)
 }
 
-pub(crate) struct DirectoryDistance<'a> {
-    components: Components<'a>,
-    depth: usize,
-}
+pub(crate) struct DirectoryDistance<'a>(SmallVec<[Component<'a>; 8]>);
 
 impl<'a> DirectoryDistance<'a> {
     pub(crate) fn new(current_file: &'a str) -> Self {
         let directory = Path::new(current_file).parent().unwrap_or(Path::new(""));
-        let components = directory.components();
-        let depth = components.clone().count();
-        Self { components, depth }
+        Self(directory.components().collect())
     }
 
     pub(crate) fn penalty(&self, candidate_dir: &str) -> i32 {
-        let common = self
-            .components
-            .clone()
-            .zip(Path::new(candidate_dir).components())
-            .take_while(|(a, b)| a == b)
-            .count();
-        -((self.depth - common).min(20) as i32)
+        component_penalty(self.0.iter().copied(), candidate_dir)
     }
+}
+
+fn component_penalty<'a>(current: impl Iterator<Item = Component<'a>>, candidate_dir: &str) -> i32 {
+    let mut other = Path::new(candidate_dir).components();
+    let distance = current
+        .skip_while(|&part| Some(part) == other.next())
+        .take(20)
+        .count();
+    -(distance as i32)
 }
 
 pub(crate) fn path_in_base<'a>(path: &'a str, subdir: Option<&str>) -> Option<&'a str> {
@@ -161,7 +123,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn prepared_distance_matches_existing_scoring() {
+    fn distance_counts_components_outside_the_common_prefix() {
         let paths = [
             "",
             "/",
@@ -177,13 +139,21 @@ mod tests {
             "\\\\server\\share\\lib.rs",
         ];
         for current in paths {
+            let dir = Path::new(current).parent().unwrap_or(Path::new(""));
+            let parts: Vec<_> = dir.components().collect();
             let distance = DirectoryDistance::new(current);
             for candidate in paths {
+                let target: Vec<_> = Path::new(candidate).components().collect();
+                let mut prefix = parts.as_slice();
+                while !target.starts_with(prefix) {
+                    prefix = &prefix[..prefix.len() - 1];
+                }
+                let expected = -((parts.len() - prefix.len()) as i32);
                 assert_eq!(
-                    distance.penalty(candidate),
                     calculate_distance_penalty(Some(current), candidate),
-                    "{current:?}, {candidate:?}"
+                    expected
                 );
+                assert_eq!(distance.penalty(candidate), expected);
             }
         }
         assert_eq!(

@@ -34,7 +34,7 @@ pub(crate) fn indexing_pool() -> &'static rayon::ThreadPool {
     }
 }
 
-fn logical_threads() -> usize {
+pub(crate) fn logical_threads() -> usize {
     std::thread::available_parallelism().map_or(4, usize::from)
 }
 

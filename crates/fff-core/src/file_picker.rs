@@ -43,13 +43,13 @@ use crate::scan::{ScanConfig, ScanJob, ScanSignals};
 use crate::scm::ScmWorkspace;
 use crate::scm::{ScmBackend, ScmStatusWorker};
 use crate::scm::{ScmStatusCache, StatusMap};
-use crate::score::{fuzzy_match_and_score_files, fuzzy_match_byte_offsets_for_page};
+use crate::score::FileQuery;
 use crate::shared::{SharedFilePicker, SharedFrecency};
 use crate::simd_path::ArenaView;
 use crate::types::file_io::{self, ScanFile};
 use crate::types::{
     ContentCacheBudget, DirItem, DirSearchResult, FileItem, MixedItemRef, MixedSearchResult,
-    PaginationArgs, Score, ScoringContext, SearchResult,
+    PaginationArgs, ScoringContext, SearchResult,
 };
 use crate::walk::WalkOutput;
 use crate::watch::BackgroundWatcher;
@@ -1281,302 +1281,133 @@ impl FilePicker {
         Ok(())
     }
 
-    /// Perform fuzzy search on files with a pre-parsed query.
-    ///
-    /// The query should be parsed using [`crate::FFFQuery`] before calling
-    /// this function. If a [`crate::QueryTracker`] is provided, the search will
-    /// automatically look up the last selected file for this query and boost it
-    #[tracing::instrument(skip_all, name = "Fuzzy file search", fields(query = query.raw_query))]
+    /// Search files, optionally boosting the previous selection for this query.
     pub fn fuzzy_search<'q>(
         &self,
         query: &'q FFFQuery<'q>,
         query_tracker: Option<&QueryTracker>,
         options: FuzzySearchOptions<'q>,
     ) -> SearchResult<'_> {
+        self.search_files(&options.context(query, query_tracker), true)
+    }
+
+    #[tracing::instrument(skip_all, name = "Fuzzy file search", fields(query = context.query.raw_query))]
+    fn search_files(&self, context: &ScoringContext, highlights: bool) -> SearchResult<'_> {
         let files = self.get_files();
-        let max_threads = if options.max_threads == 0 {
-            std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(4)
-        } else {
-            options.max_threads
-        };
-
-        debug!(
-            raw_query = ?query.raw_query,
-            pagination = ?options.pagination,
-            ?max_threads,
-            current_file = ?options.current_file,
-            "Fuzzy search",
-        );
-
-        let total_files = self.live_file_count();
-        let location = query.location;
-
-        // Get effective query for max_typos calculation (without location suffix)
-        let effective_query = match &query.fuzzy_query {
-            fff_query_parser::FuzzyQuery::Text(t) => *t,
-            fff_query_parser::FuzzyQuery::Parts(parts) if !parts.is_empty() => parts[0],
-            _ => query.raw_query.trim(),
-        };
-
-        // small queries with a large number of results can match absolutely everything
-        let max_typos = (effective_query.len() as u16 / 4).clamp(2, 6);
-        // Look up the last file selected for this query (combo-boost scoring)
-        let last_same_query_entry =
-            query_tracker
-                .zip(options.project_path)
-                .and_then(|(tracker, project_path)| {
-                    tracker
-                        .get_last_query_entry(
-                            query.raw_query,
-                            project_path,
-                            options.min_combo_count,
-                        )
-                        .ok()
-                        .flatten()
-                });
-
-        let context = ScoringContext {
-            query,
-            max_typos,
-            max_threads,
-            project_path: options.project_path,
-            current_file: options.current_file,
-            last_same_query_match: last_same_query_entry,
-            combo_boost_score_multiplier: options.combo_boost_score_multiplier,
-            min_combo_count: options.min_combo_count,
-            pagination: options.pagination,
-        };
-
         let time = std::time::Instant::now();
-
         let arenas = self.sync_data.layer_arenas();
         let overlay_ranges = self.sync_data.layers.file_ranges(files.len());
-
-        let (items, scores, total_matched) = fuzzy_match_and_score_files(
-            files,
-            &context,
-            self.sync_data.base_count,
-            arenas,
-            &overlay_ranges,
-        );
-        let match_byte_offsets =
-            fuzzy_match_byte_offsets_for_page(query, &items, max_typos, arenas);
-
+        let mut query = FileQuery::new(context);
+        let (items, scores, total_matched) =
+            query.search(files, self.sync_data.base_count, arenas, &overlay_ranges);
+        let match_byte_offsets = if highlights {
+            query.highlights(&items, arenas)
+        } else {
+            Vec::new()
+        };
         info!(
-            ?query,
+            query = ?context.query,
             completed_in = ?time.elapsed(),
             total_matched,
             returned_count = items.len(),
-            pagination = ?options.pagination,
+            pagination = ?context.pagination,
             "Fuzzy search completed",
         );
-
         SearchResult {
             items,
             scores,
             match_byte_offsets,
             total_matched,
-            total_files,
-            location,
+            total_files: self.live_file_count(),
+            location: context.query.location,
         }
     }
 
-    /// Perform fuzzy search on indexed directories.
-    ///
-    /// Returns directories ranked by fuzzy match quality + frecency.
+    /// Search directories by fuzzy match quality and frecency.
     pub fn fuzzy_search_directories<'q>(
         &self,
         query: &'q FFFQuery<'q>,
         options: FuzzySearchOptions<'q>,
     ) -> DirSearchResult<'_> {
-        let dirs = self.get_dirs();
-        let max_threads = if options.max_threads == 0 {
-            std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(4)
-        } else {
-            options.max_threads
-        };
+        self.search_dirs(&options.context(query, None))
+    }
 
-        let total_dirs = self.sync_data.live_dirs_count;
-
-        let effective_query = match &query.fuzzy_query {
-            fff_query_parser::FuzzyQuery::Text(t) => *t,
-            fff_query_parser::FuzzyQuery::Parts(parts) if !parts.is_empty() => parts[0],
-            _ => query.raw_query.trim(),
-        };
-
-        let max_typos = (effective_query.len() as u16 / 4).clamp(2, 6);
-
-        let context = ScoringContext {
-            query,
-            max_typos,
-            max_threads,
-            project_path: options.project_path,
-            current_file: options.current_file,
-            last_same_query_match: None,
-            combo_boost_score_multiplier: 0,
-            min_combo_count: 0,
-            pagination: options.pagination,
-        };
-
-        let arenas = self.sync_data.layer_arenas();
+    fn search_dirs(&self, context: &ScoringContext) -> DirSearchResult<'_> {
         let time = std::time::Instant::now();
-
-        let (items, scores, total_matched) =
-            crate::score::fuzzy_match_and_score_dirs(dirs, &context, arenas);
-
+        let (items, scores, total_matched) = crate::score::fuzzy_match_and_score_dirs(
+            self.get_dirs(),
+            context,
+            self.sync_data.layer_arenas(),
+        );
         info!(
-            ?query,
+            query = ?context.query,
             completed_in = ?time.elapsed(),
             total_matched,
             returned_count = items.len(),
             "Directory search completed",
         );
-
         DirSearchResult {
             items,
             scores,
             total_matched,
-            total_dirs,
+            total_dirs: self.sync_data.live_dirs_count,
         }
     }
 
-    /// Perform a mixed fuzzy search across both files and directories.
-    ///
-    /// Returns a single flat list where files and directories are interleaved
-    /// by total score in descending order.
-    ///
-    /// If the raw query ends with a path separator (`/`), only directories
-    /// are searched — files are skipped entirely. The caller should parse the
-    /// query with `DirSearchConfig` so that trailing `/` is kept as fuzzy
-    /// text instead of becoming a `PathSegment` constraint.
+    /// Search files and directories together. A trailing separator selects only directories.
+    /// Use `DirSearchConfig` to keep a trailing slash in the fuzzy query.
     pub fn fuzzy_search_mixed<'q>(
         &self,
         query: &'q FFFQuery<'q>,
         query_tracker: Option<&QueryTracker>,
         options: FuzzySearchOptions<'q>,
     ) -> MixedSearchResult<'_> {
-        let location = query.location;
-        let page_offset = options.pagination.offset;
-        let page_limit = if options.pagination.limit > 0 {
-            options.pagination.limit
-        } else {
-            100
+        let offset = options.pagination.offset;
+        let limit = match options.pagination.limit {
+            0 => 100,
+            n => n,
         };
-
         let dirs_only =
             query.raw_query.ends_with(std::path::MAIN_SEPARATOR) || query.raw_query.ends_with('/');
-
-        // Run file search and dir search with no pagination (we merge then paginate).
-        let internal_limit = page_offset.saturating_add(page_limit).saturating_mul(2);
-
-        let dir_options = FuzzySearchOptions {
-            pagination: PaginationArgs {
-                offset: 0,
-                limit: internal_limit,
-            },
-            ..options
+        let mut context = options.context(query, query_tracker.filter(|_| !dirs_only));
+        // Preserve the candidate window and file-first input order used to break ties.
+        context.pagination = PaginationArgs {
+            offset: 0,
+            limit: offset.saturating_add(limit).saturating_mul(2),
         };
-        let dir_results = self.fuzzy_search_directories(query, dir_options);
-
-        if dirs_only {
-            let total_matched = dir_results.total_matched;
-            let total_dirs = dir_results.total_dirs;
-
-            let mut merged: Vec<(MixedItemRef<'_>, Score)> =
-                Vec::with_capacity(dir_results.items.len());
-            for (dir, score) in dir_results.items.into_iter().zip(dir_results.scores) {
-                merged.push((MixedItemRef::Dir(dir), score));
-            }
-
-            if page_offset >= merged.len() {
-                return MixedSearchResult {
-                    items: vec![],
-                    scores: vec![],
-                    total_matched,
-                    total_files: self.live_file_count(),
-                    total_dirs,
-                    location,
-                };
-            }
-
-            let end = (page_offset + page_limit).min(merged.len());
-            let page = merged.drain(page_offset..end);
-            let (items, scores): (Vec<_>, Vec<_>) = page.unzip();
-
-            return MixedSearchResult {
-                items,
-                scores,
-                total_matched,
-                total_files: self.live_file_count(),
-                total_dirs,
-                location,
-            };
-        }
-
-        let file_options = FuzzySearchOptions {
-            pagination: PaginationArgs {
-                offset: 0,
-                limit: internal_limit,
-            },
-            ..options
+        let dirs = self.search_dirs(&context);
+        let files = if dirs_only {
+            SearchResult::default()
+        } else {
+            self.search_files(&context, false)
         };
-        let file_results = self.fuzzy_search(query, query_tracker, file_options);
-
-        // Merge by score descending.
-        let total_matched = file_results.total_matched + dir_results.total_matched;
-        let total_files = file_results.total_files;
-        let total_dirs = dir_results.total_dirs;
-
-        let mut merged: Vec<(MixedItemRef<'_>, Score)> =
-            Vec::with_capacity(file_results.items.len() + dir_results.items.len());
-
-        for (file, score) in file_results.items.into_iter().zip(file_results.scores) {
-            merged.push((MixedItemRef::File(file), score));
+        let mut merged: Vec<_> = files
+            .items
+            .into_iter()
+            .map(MixedItemRef::File)
+            .zip(files.scores)
+            .chain(
+                dirs.items
+                    .into_iter()
+                    .map(MixedItemRef::Dir)
+                    .zip(dirs.scores),
+            )
+            .collect();
+        if !dirs_only {
+            merged.sort_unstable_by_key(|(_, score)| std::cmp::Reverse(score.total));
         }
-        for (dir, score) in dir_results.items.into_iter().zip(dir_results.scores) {
-            merged.push((MixedItemRef::Dir(dir), score));
-        }
-
-        // Sort merged results by total score descending.
-        merged.sort_unstable_by_key(|b| std::cmp::Reverse(b.1.total));
-
-        // Paginate.
-        if page_offset >= merged.len() {
-            return MixedSearchResult {
-                items: vec![],
-                scores: vec![],
-                total_matched,
-                total_files,
-                total_dirs,
-                location,
-            };
-        }
-
-        let end = (page_offset + page_limit).min(merged.len());
-        let page = merged.drain(page_offset..end);
-        let (items, scores): (Vec<_>, Vec<_>) = page.unzip();
-
+        let (items, scores) = merged.into_iter().skip(offset).take(limit).unzip();
         MixedSearchResult {
             items,
             scores,
-            total_matched,
-            total_files,
-            total_dirs,
-            location,
+            total_matched: files.total_matched + dirs.total_matched,
+            total_files: self.live_file_count(),
+            total_dirs: dirs.total_dirs,
+            location: query.location,
         }
     }
 
-    /// Glob search: filter indexed files by a single glob pattern, rank by
-    /// frecency, and paginate. Bypasses the regular query parser entirely —
-    /// useful when callers already have a literal glob (`*.rs`, `**/*.test.ts`)
-    /// and want neither fuzzy matching nor multi-token constraint parsing.
-    ///
-    /// Pipeline: `apply_constraints(Glob) → score_filtered_by_frecency → sort_and_paginate`.
-    /// Same ranking semantics as `fuzzy_search` when the fuzzy query is empty.
+    /// Filter by one literal glob and rank the matches by frecency.
     pub fn glob<'p>(
         &'p self,
         pattern: &'p str,
@@ -1589,10 +1420,6 @@ impl FilePicker {
             location: None,
         };
 
-        // `fuzzy_search` short-circuits to `score_filtered_by_frecency` when
-        // `fuzzy_query` is `Empty`, then runs the same `sort_and_paginate`
-        // path. Reusing it keeps the ranking guarantees identical without
-        // exposing the private scoring helpers.
         self.fuzzy_search(&query, None, options)
     }
 
@@ -2172,6 +1999,37 @@ impl FilePicker {
     }
 }
 
+impl<'a> FuzzySearchOptions<'a> {
+    fn context(
+        self,
+        query: &'a FFFQuery<'a>,
+        tracker: Option<&QueryTracker>,
+    ) -> ScoringContext<'a> {
+        let last_same_query_match = tracker.zip(self.project_path).and_then(|(tracker, path)| {
+            tracker
+                .get_last_query_entry(query.raw_query, path, self.min_combo_count)
+                .ok()
+                .flatten()
+        });
+        let mut context = ScoringContext {
+            query,
+            max_typos: 0,
+            max_threads: match self.max_threads {
+                0 => crate::parallelism::logical_threads(),
+                n => n,
+            },
+            project_path: self.project_path,
+            current_file: self.current_file,
+            last_same_query_match,
+            combo_boost_score_multiplier: self.combo_boost_score_multiplier,
+            min_combo_count: self.min_combo_count,
+            pagination: self.pagination,
+        };
+        context.max_typos = (context.effective_query().len() / 4).clamp(2, 6) as u16;
+        context
+    }
+}
+
 /// Resolve a possibly-short-name Windows path to the picker's canonical base.
 /// Used by the Windows-only fallbacks in `to_relative_path` and
 /// `find_file_index` so events still match tombstoned entries.
@@ -2685,6 +2543,54 @@ fn read_overlay_bigrams(path: &Path, item: &FileItem) -> Option<Vec<u16>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixed_search_preserves_pages_and_skips_files_for_trailing_slashes() {
+        let root = tempfile::tempdir().unwrap();
+        for dir in ["src", "tests"] {
+            std::fs::create_dir(root.path().join(dir)).unwrap();
+            std::fs::write(root.path().join(dir).join("src.rs"), "text").unwrap();
+        }
+        let mut picker = FilePicker::new(FilePickerOptions {
+            base_path: root.path().to_string_lossy().into_owned(),
+            watch: false,
+            ..Default::default()
+        })
+        .unwrap();
+        picker.collect_files().unwrap();
+
+        let search = |text: &str, offset, limit| {
+            let query = FFFQuery::parse(text, fff_query_parser::DirSearchConfig);
+            picker.fuzzy_search_mixed(
+                &query,
+                None,
+                FuzzySearchOptions {
+                    pagination: PaginationArgs { offset, limit },
+                    ..Default::default()
+                },
+            )
+        };
+        let full = search("src", 0, 0);
+        assert_eq!(full.total_matched, full.items.len());
+        assert!(
+            full.items
+                .iter()
+                .any(|i| matches!(i, MixedItemRef::File(_)))
+        );
+        assert!(full.items.iter().any(|i| matches!(i, MixedItemRef::Dir(_))));
+        assert!(full.scores.windows(2).all(|s| s[0].total >= s[1].total));
+        let page = search("src", 1, usize::MAX);
+        assert_eq!(page.total_matched, full.total_matched);
+        assert_eq!(page.scores.len(), full.scores.len() - 1);
+        assert_eq!(page.scores[0].total, full.scores[1].total);
+        assert!(search("src", usize::MAX, 10).items.is_empty());
+
+        let dirs = search("src/", 0, 0);
+        assert!(!dirs.items.is_empty());
+        assert!(dirs.items.iter().all(|i| matches!(i, MixedItemRef::Dir(_))));
+        assert_eq!(dirs.total_files, full.total_files);
+        assert_eq!(dirs.total_dirs, full.total_dirs);
+    }
 
     #[test]
     fn rescan_skips_only_unchanged_text_in_the_same_directory() {
