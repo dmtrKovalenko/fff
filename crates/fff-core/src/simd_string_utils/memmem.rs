@@ -54,8 +54,8 @@ fn select_rare_pair(needle_lower: &[u8]) -> (usize, usize) {
     (first.1, second.1)
 }
 
-// Search only valid starting positions. SIMD blocks and the scalar tail share the same verifier.
 #[cfg(any(
+    test,
     target_arch = "x86_64",
     all(
         target_arch = "aarch64",
@@ -77,11 +77,13 @@ fn find_in_blocks<const N: usize>(
     let (right, other) = right.as_chunks::<2>();
     let verify = |mut bits: u64, start: usize| {
         while bits != 0 {
-            let pos = start + bits.trailing_zeros() as usize;
+            let lane = bits.trailing_zeros();
+            let pos = start + lane as usize;
             if eq_lowered_case(&haystack[pos..], needle) {
                 return Some(pos);
             }
             bits &= bits - 1;
+            debug_assert!(bits.trailing_zeros() > lane);
         }
         None
     };
@@ -161,8 +163,8 @@ fn find_candidates(haystack: &[u8], needle: &[u8], rare: usize, start: usize) ->
 #[doc(hidden)]
 #[inline]
 pub fn find(haystack: &[u8], needle_lower: &[u8]) -> Option<usize> {
-    if needle_lower.len() > haystack.len() {
-        return None;
+    if haystack.len() <= needle_lower.len() {
+        return haystack.eq_ignore_ascii_case(needle_lower).then_some(0);
     }
     Finder::new(needle_lower).find(haystack)
 }
@@ -187,24 +189,31 @@ impl<'a> Finder<'a> {
     }
 
     #[inline]
+    pub(crate) fn first_candidate(&self, haystack: &[u8]) -> Option<usize> {
+        let i = self.pair.0;
+        let Some(&byte) = self.needle.get(i) else {
+            return Some(0);
+        };
+        // Offset the slice so a hit gives the possible start of the whole needle.
+        let last = haystack.len().checked_sub(self.needle.len())?;
+        let starts = &haystack[i..=last + i];
+        if byte.is_ascii_lowercase() {
+            memchr::memchr2(byte, ascii_swap_case(byte), starts)
+        } else {
+            memchr::memchr(byte, starts)
+        }
+    }
+
+    #[inline]
     pub(crate) fn find(&self, haystack: &[u8]) -> Option<usize> {
         let needle_lower = self.needle;
         let pair = self.pair;
         let n = needle_lower.len();
-        if n == 0 {
-            return Some(0);
+        if n <= 1 {
+            return self.first_candidate(haystack);
         }
         if n > haystack.len() {
             return None;
-        }
-
-        if n == 1 {
-            let first = needle_lower[0];
-            return if first.is_ascii_lowercase() {
-                memchr::memchr2(first, ascii_swap_case(first), haystack)
-            } else {
-                memchr::memchr(first, haystack)
-            };
         }
 
         #[cfg(target_arch = "x86_64")]
@@ -255,6 +264,18 @@ mod tests {
         assert_eq!(find(b"NOMORE bugs", b"nomore"), Some(0));
         assert_eq!(find(b"Hello World", b"xyz"), None);
         assert!(find(b"Hello World", b"o w").is_some());
+    }
+
+    #[test]
+    fn short_search_normalizes_inline_and_spilled_needles() {
+        for len in [1, 64, 65] {
+            let needle = vec![b'A'; len];
+            let mut hay = b"src/".to_vec();
+            hay.resize(4 + len, b'a');
+            assert_eq!(find_case_insensitive_short(&hay, &needle), Some(4));
+            hay.pop();
+            assert_eq!(find_case_insensitive_short(&hay, &needle), None);
+        }
     }
 
     #[test]
@@ -352,12 +373,15 @@ mod tests {
         for len in [2, 3, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127] {
             let mut needle = vec![b'a'; len];
             needle[len - 1] = b'{';
+            let finder = Finder::new(&needle);
             for start in 0..=130 {
                 for trailing in [0, 1, 16, 31, 32, 63, 64] {
                     let mut hay = vec![b'A'; start + len + trailing];
                     hay[start + len - 1] = b'{';
+                    assert_eq!(finder.first_candidate(&hay), Some(start));
                     assert_eq!(find(&hay, &needle), Some(start));
                     hay[start + len - 1] = b'[';
+                    assert_eq!(finder.first_candidate(&hay), None);
                     assert_eq!(find(&hay, &needle), None);
                 }
             }
@@ -370,15 +394,72 @@ mod tests {
     }
 
     #[test]
-    fn rare_pair_selection() {
-        assert_eq!(select_rare_pair(b"q\xff"), (0, 1));
-        let (i1, i2) = select_rare_pair(b"nomore");
-        let ranks: Vec<u8> = b"nomore".iter().map(|&b| rank(b)).collect();
-        let (r1, r2) = (ranks[i1], ranks[i2]);
-        for (i, &r) in ranks.iter().enumerate() {
-            if i != i1 && i != i2 {
-                assert!(r1 <= r || r2 <= r, "pair ({i1},{i2}) not optimal");
+    fn packed_pairs_skip_false_positives_before_the_first_match() {
+        let finder = Finder::new(b"xax");
+        assert_eq!(finder.pair, (0, 2));
+        let mut hay = [b'x'; 163];
+        assert_eq!(finder.find(&hay), None);
+        hay[161] = b'a';
+        for start in 0..=157 {
+            hay[start + 1] = b'A';
+            assert_eq!(finder.find(&hay), Some(start));
+            hay[start + 1] = b'x';
+        }
+        assert_eq!(finder.find(&hay), Some(160));
+    }
+
+    #[test]
+    fn complete_blocks_cover_every_full_group_of_starts_once() {
+        fn check<const N: usize>() {
+            let bytes: Vec<_> = (0..=u8::MAX).collect();
+            for starts in 1..=4 * N + 1 {
+                let hay = &bytes[..starts + 2];
+                let seen = std::cell::Cell::new(0);
+                let result = find_in_blocks::<N>(hay, b"zzz", (2, 0), |a, b| {
+                    let i = seen.get();
+                    assert_eq!(a, &hay[i + 2..i + 2 + N]);
+                    assert_eq!(b, &hay[i..i + N]);
+                    seen.set(i + N);
+                    0
+                });
+                assert_eq!(result, None);
+                assert_eq!(seen.get(), starts - starts % N);
             }
+        }
+        check::<16>();
+        check::<32>();
+    }
+
+    #[test]
+    fn every_byte_pair_matches_ascii_folding_in_blocks_and_tail() {
+        for byte in 0..=u8::MAX {
+            let marker = if byte == b' ' { b'e' } else { b' ' };
+            let mut hay = [b'#'; 67];
+            for pos in [31, 63, 65] {
+                hay[pos..pos + 2].copy_from_slice(&[marker, byte]);
+                for other in 0..=u8::MAX {
+                    let needle = [marker, other.to_ascii_lowercase()];
+                    let expected = byte.eq_ignore_ascii_case(&other).then_some(pos);
+                    assert_eq!(find(&hay, &needle), expected, "{pos} {byte} {other}");
+                }
+                hay[pos..pos + 2].fill(b'#');
+            }
+        }
+    }
+
+    #[test]
+    fn rare_pair_selection() {
+        for needle in [
+            b"q\xff".as_slice(),
+            b"nomore",
+            b"aaa",
+            b"xax",
+            b"aaqq",
+            b"abcd",
+        ] {
+            let mut positions: Vec<_> = (0..needle.len()).collect();
+            positions.sort_by_key(|&i| rank(needle[i]));
+            assert_eq!(select_rare_pair(needle), (positions[0], positions[1]));
         }
     }
 }

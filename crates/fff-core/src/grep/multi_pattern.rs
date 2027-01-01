@@ -101,7 +101,7 @@ pub(crate) fn multi_grep_search<'a>(
         options,
         ctx,
         filtered_file_count,
-        FileSearch::Multi,
+        FileSearch::WholeFile,
         |file, file_bytes| {
             let state = SinkState::new(file, options, options.after_context);
             let mut sink = AhoCorasickSink { state, ac: &ac };

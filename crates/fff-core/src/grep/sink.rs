@@ -70,7 +70,7 @@ impl<'a> SinkState<'a> {
             line_number: mat.line_number().unwrap_or(0),
             col: match_byte_offsets.first().map_or(0, |span| span.0 as usize),
             byte_offset: mat.absolute_byte_offset(),
-            line_content: String::from_utf8_lossy(display).into_owned(),
+            line_content: display_text(display),
             match_byte_offsets,
             fuzzy_score: None,
             is_definition,
@@ -86,13 +86,15 @@ impl<'a> SinkState<'a> {
         mat: &SinkMatch<'_>,
         extra_after: Option<&[u8]>,
     ) -> (Vec<String>, Vec<String>) {
-        let mut before = Vec::new();
-        let mut after = Vec::new();
         if self.options.before_context == 0 && self.after_context == 0 && extra_after.is_none() {
-            return (before, after);
+            return Default::default();
         }
         let buffer = mat.buffer();
         let range = mat.bytes_range_in_buffer();
+        // Most requests need only one or two lines. Bound the reservation even for unlimited context.
+        let context = |lines: usize, bytes: usize| Vec::with_capacity(lines.min(bytes).min(8));
+        let mut before = context(self.options.before_context, range.start);
+        let mut after = context(self.after_context, buffer.len() - range.end);
 
         let mut start = range.start;
         for _ in 0..self.options.before_context {
@@ -109,7 +111,7 @@ impl<'a> SinkState<'a> {
             after.extend(
                 extra
                     .split(|&b| b == b'\n')
-                    .map(|line| String::from_utf8_lossy(strip_line_terminators(line)).into_owned()),
+                    .map(|line| display_text(strip_line_terminators(line))),
             );
         }
         let mut start = range.end;
@@ -128,7 +130,7 @@ impl<'a> SinkState<'a> {
 
 fn context_line(line: &[u8]) -> String {
     let line = line.strip_suffix(b"\r").unwrap_or(line);
-    String::from_utf8_lossy(truncate_display_bytes(line)).into_owned()
+    display_text(truncate_display_bytes(line))
 }
 
 /// Truncate a byte slice for display, respecting UTF-8 char boundaries.
@@ -149,4 +151,12 @@ pub(super) fn truncate_display_bytes(bytes: &[u8]) -> &[u8] {
 #[inline]
 const fn is_utf8_char_boundary(b: u8) -> bool {
     (b as i8) >= -0x40
+}
+
+#[inline]
+pub(super) fn display_text(line: &[u8]) -> String {
+    match str::from_utf8(line) {
+        Ok(text) => text.to_owned(),
+        Err(_) => String::from_utf8_lossy(line).into_owned(),
+    }
 }

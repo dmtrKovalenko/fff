@@ -874,6 +874,7 @@ dependencies = [
  "smallvec",
  "tempfile",
  "thiserror 2.0.18",
+ "thread_local",
  "tracing",
  "tracing-appender",
  "tracing-subscriber",

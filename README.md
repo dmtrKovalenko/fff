@@ -1088,20 +1088,26 @@ Algorithm for fuzzy matching is much more comprehensive than fzf's algorithm. It
 - SIMD first algorithms for everything. Efficinet & non-allocating sorting.
 - Platform specific optimizations for FS ([getdents64](https://linux.die.net/man/2/getdents64), NTFS api on windows and others)
 - Lightweight on the flight content index for realtime even typo resistant grep
-- Memory mapped content cache. We store some of the files in virtual memory (the amount is limited)
+- A bounded cache keeps file contents in owned buffers on Unix. Searches reuse scratch buffers for uncached files.
 - Single contiguous arena storage of string chunks. Significantly reduces the amount of memory to work with and dramatically increases CPU cache hits.
 
 ### Memory allocation
 
 Yes, fff fundamentally requires more memory than calling a single child process. That is the primary source of the speedup. In practice, alongside one of the most popular file search pickers for Neovim, [fff ends up using less RAM than a burst of ripgrep invocations](https://x.com/0xfflock/status/2041606853155811442).
 
-FFF also keeps a content index, around 360 bytes per indexed file, so roughly 36 MB for a 100k-file repo. Not every file is indexed - binaries, oversized files, and anything not eligible for grep are skipped. If even that footprint is too much, the index can be backed by a memory-mapped file instead of anonymous RAM.
+The optional content index filters candidates before grep reads files. It uses about 360 bytes per indexed file, or roughly 36 MB for 100,000 files. FFF skips binaries and oversized files when building it.
 
 ### What this means in practice
 
-If you are building an agent, an IDE extension, a pre-commit check, or any long-running tool that searches the same repository many times, calling FFF as a library is dramatically cheaper than shelling out to ripgrep. The tradeoff is real memory: FFF keeps the index in RAM and warms the content cache. On a 14k-file repo that costs about 26 MB resident. On a 500k-file repo like Chromium, expect a few hundred MB. In exchange, every single search is enriched with git status, frecency ranking, file metadata, timestamps of last access and edit and so on.
+On Unix, the first search reads files into memory. Repeated searches can reuse those bytes, and an edit or truncation can no longer invalidate a buffer while a search is reading it. The watcher discards cached entries on edits. Without an active watcher, grep checks the file's metadata before reusing a cached copy. Rescan to pick up changes to the file list or to rebuild the content index.
 
-If you are running one grep from a terminal, `rg` is still the right tool. If you run dozens of them inside the same process, FFF will pay for itself starting from the second call. If you work on AI agent fff will finish preparation work before your AI will have a chance to call it.
+The automatic cache holds up to 30,000 files. The byte limit is 512 MiB for up to 10,000 files, 256 MiB through 50,000 files and 128 MiB above that. Broad searches favor small files when the byte budget is tight. These limits cover cached file contents. The index, worker buffers and results use additional memory.
+
+On Unix, grep can scan files in 96 KiB windows. It uses up to 1 MiB per window when you request surrounding lines. A regex like `Controller[0-9]+` only needs to check lines containing `Controller`. Grep can save those lines, their original positions and the requested context. After checking file identity, size and timestamps, it can reuse them when you extend the term or change its case. The original matcher checks each result.
+
+Each entry uses one file slot. A saved literal miss takes zero content bytes. When you change the term during a context search, grep can remember one missing four-byte prefix and keep the previous lines. Saved lines and context share a limit of 1,024 lines and 1 MiB per file. Grep can also keep the first line for a file anchor or the entire file for unrelated searches. All saved text counts toward the same byte budget. If the cache cannot answer the query, grep reads the file again.
+
+For a long-running process, compare the first search and repeated searches separately. To disable persistent file caching while keeping grep available, pass `--max-cached-files 0` to `fff-mcp` or set `cache_budget` to `Some(ContentCacheBudget::with_max_files(0))` in Rust.
 
 ### How it compares
 

@@ -77,7 +77,7 @@ impl ScanFile {
 
         let file = self
             .path
-            .open_for_search(arena, base_path, base_dir)
+            .open_for_search(arena, base_path, base_dir, &mut [0; PATH_BUF_SIZE])
             .ok_or(self.size)?;
         let expected = self.size.min(MAX_INDEXABLE_FILE_SIZE as u64);
         #[cfg(not(windows))]
@@ -157,7 +157,7 @@ impl ChunkedString {
         buf: &'a mut Vec<u8>,
     ) -> Option<&'a [u8]> {
         let file = if follow_symlinks {
-            self.open_for_search(arena, base_path, base_dir)?
+            self.open_for_search(arena, base_path, base_dir, &mut [0; PATH_BUF_SIZE])?
         } else {
             self.open_without_symlinks(arena, base_path, base_dir)?
         };
@@ -173,16 +173,16 @@ impl ChunkedString {
         arena: ArenaView,
         base_path: &Path,
         #[cfg_attr(not(unix), allow(unused_variables))] base_dir: Option<&std::fs::File>,
+        path_buf: &mut [u8; PATH_BUF_SIZE],
     ) -> Option<std::fs::File> {
-        let mut path_buf = [0u8; PATH_BUF_SIZE];
         #[cfg(unix)]
         if let Some(dir) = base_dir
             && usize::from(self.byte_len) < path_buf.len()
         {
-            let path = self.write_relative_cstr(arena, &mut path_buf)?;
+            let path = self.write_relative_cstr(arena, path_buf)?;
             return open_file_at(dir, path, 0);
         }
-        open_read_only(&self.write_absolute_path(arena, base_path, &mut path_buf)).ok()
+        open_read_only(&self.write_absolute_path(arena, base_path, path_buf)).ok()
     }
 
     #[cfg(unix)]

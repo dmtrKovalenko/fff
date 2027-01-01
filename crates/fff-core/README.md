@@ -17,13 +17,23 @@ The FFF workspace sets this flag when `CFLAGS` is unset. Cargo ignores a depende
 - Advanced ranking 
 - Grep functionality with SIMD optimized plain matcher and regex
 - Multi grep using aho-corasick algorithm
-- Efficient memory mapping for file system
+- Bounded grep cache with owned file contents on Unix
 - Cross platform support (Linux, Windows, MacOS)
 - Advnaced constraints syntax allowing to prefilter based on git status, glob, extension, size, timing and more
 
 ## Performance
 
-FFF is designed for high performance and low latency. SIMD optimized where needed, parallelized for multi core systems, efficient sorting and ranking algorithms, memaps and much more.
+FFF uses parallel search, SIMD matching and an optional content index. On Unix, grep caches owned bytes.
+
+On Unix, grep can scan a file in 96 KiB windows, retrying with 256 KiB for long lines. Searches with surrounding context can use up to 1 MiB per window. Even when a file exceeds the cache budget, grep can keep a subset of up to 2,048 lines and 1 MiB of text, including context. Smart-case searches can reuse these lines across changes in capitalization.
+
+For a regex such as `export.*class`, grep can check both required words before saving a line. It reuses that subset only if the second word still applies. A file anchor may only require checking the first line to rule out a file. Multiline matches use the full input.
+
+Each entry uses one file slot. The byte limit covers saved text. A subset uses up to 32 KiB more for line numbers and byte offsets. Grep checks file identity, size and timestamps before reusing saved lines. If the cache cannot answer the query, grep reads the file again within the configured limit.
+
+For searches without a time limit, workers can start large files early. Results and page boundaries still follow the file ranking.
+
+For a one-off search, set `FilePickerOptions::cache_budget` to `Some(ContentCacheBudget::with_max_files(0))` to read through reusable buffers without retaining file contents.
 
 On MacOS FFF is about 20-50 times faster than ripgrep for content search and around 10 times faster than fzf for file name search.
 

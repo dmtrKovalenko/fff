@@ -213,6 +213,12 @@ impl<'a> GrepResult<'a> {
         candidate_count: usize,
         first_skipped: usize,
     ) -> bool {
+        // Only reserve the whole batch when every result will be returned.
+        if batch.len() > 1 && options.page_limit == usize::MAX && first_skipped >= candidate_count {
+            self.files.reserve(batch.len());
+            self.matches
+                .reserve(batch.iter().map(|(_, _, matches)| matches.len()).sum());
+        }
         for (index, file, matches) in batch {
             if index >= first_skipped {
                 break;
@@ -222,7 +228,7 @@ impl<'a> GrepResult<'a> {
             self.files.push(file);
             self.files_with_matches += 1;
             let start = self.matches.len();
-            if start == 0 {
+            if self.matches.capacity() == 0 {
                 self.matches = matches;
             } else {
                 self.matches.extend(matches);

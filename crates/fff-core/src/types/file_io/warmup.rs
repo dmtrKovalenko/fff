@@ -137,10 +137,6 @@ mod tests {
         std::fs::write(&replacement, b"other").unwrap();
         std::fs::rename(replacement, path).unwrap();
         let reader = SearchFiles::new(root.path(), &budget, 1, 5, false, true);
-        let mut scratch = crate::types::SearchBuffer::default();
-        assert_eq!(
-            reader.read(&files[0], arena, &mut scratch).unwrap(),
-            b"other"
-        );
+        assert_eq!(reader.read(&files[0], arena).unwrap(), b"other");
     }
 }
