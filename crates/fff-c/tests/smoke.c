@@ -12,51 +12,47 @@
  * compilers.
  */
 
-/* expose mkdtemp/usleep under -std=c99 on glibc; harmless on musl/darwin */
+/* expose mkdtemp/usleep in strict C modes on glibc; harmless on musl/darwin */
 #define _DEFAULT_SOURCE
 #define _BSD_SOURCE
 
 #include <fff.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
-// simple mock function to make sure that both globbing patterns and dir based pattern work
-static int watch_glob_hits = 0;
-static int watch_dir_hits = 0;
-static int watch_all_hits = 0;
-static int watch_ignored_leaks = 0;
-static int watch_rename_hits = 0;
-static int watch_rename_bad_source = 0;
-static uint64_t watch_glob_id = 0;
-static uint64_t watch_dir_id = 0;
-static uint64_t watch_all_id = 0;
+struct WatchState {
+    _Atomic uint64_t glob_id, dir_id, all_id;
+    atomic_int glob_hits, dir_hits, all_hits;
+    atomic_int ignored_leaks, rename_hits, rename_bad_source;
+};
 
 static void on_watch_batch(uint64_t watch_id, struct FffWatchEventBatch *batch, void *user_data) {
-    (void)user_data;
+    struct WatchState *state = user_data;
     /* route by id like real SDKs do; unknown ids are benign no-ops */
     for (uint32_t i = 0; i < batch->count; i++) {
         const char *path = batch->events[i].path;
         if (!path) continue;
-        if (watch_id == watch_glob_id && strstr(path, "hello.txt")) {
-            watch_glob_hits++;
+        if (watch_id == state->glob_id && strstr(path, "hello.txt")) {
+            state->glob_hits++;
         }
-        if (watch_id == watch_dir_id) {
-            if (strstr(path, "hello.txt")) watch_dir_hits++;
-            if (strstr(path, "noise.log")) watch_ignored_leaks++;
+        if (watch_id == state->dir_id) {
+            if (strstr(path, "hello.txt")) state->dir_hits++;
+            if (strstr(path, "noise.log")) state->ignored_leaks++;
         }
-        if (watch_id == watch_all_id && strstr(path, "hello.txt")) {
-            watch_all_hits++;
+        if (watch_id == state->all_id && strstr(path, "hello.txt")) {
+            state->all_hits++;
         }
         /* kind 4 = renamed: the source rides in the parallel array */
-        if (watch_id == watch_all_id && fff_watch_events_get_kind(batch, i) == 4 &&
+        if (watch_id == state->all_id && fff_watch_events_get_kind(batch, i) == 4 &&
             strstr(path, "renamed.txt")) {
             const char *from = fff_watch_events_get_from_path(batch, i);
             if (from && strstr(from, "to_rename.txt")) {
-                watch_rename_hits++;
+                state->rename_hits++;
             } else {
-                watch_rename_bad_source++;
+                state->rename_bad_source++;
             }
         }
     }
@@ -94,8 +90,8 @@ static int watch_smoke(void) {
     fff_free_result(r);
     usleep(300 * 1000); /* let the FSEvents stream settle */
 
-    /* instance-wide callback, then two subscriptions routed by id */
-    r = fff_set_watch_callback(picker, on_watch_batch, NULL);
+    struct WatchState state = {0};
+    r = fff_set_watch_callback(picker, on_watch_batch, &state);
     if (!r->success) {
         fprintf(stderr, "watch_smoke: fff_set_watch_callback failed: %s\n",
                 r->error ? r->error : "?");
@@ -112,7 +108,7 @@ static int watch_smoke(void) {
         fff_destroy(picker);
         return 1;
     }
-    watch_glob_id = (uint64_t)r->int_value;
+    state.glob_id = (uint64_t)r->int_value;
     fff_free_result(r);
 
     /* whole-tree dir subscription with an ignore glob */
@@ -127,7 +123,7 @@ static int watch_smoke(void) {
         fff_destroy(picker);
         return 1;
     }
-    watch_dir_id = (uint64_t)r->int_value;
+    state.dir_id = (uint64_t)r->int_value;
     fff_free_result(r);
 
     /* NULL pattern subscribes to the entire indexed tree */
@@ -139,7 +135,7 @@ static int watch_smoke(void) {
         fff_destroy(picker);
         return 1;
     }
-    watch_all_id = (uint64_t)r->int_value;
+    state.all_id = (uint64_t)r->int_value;
     fff_free_result(r);
 
     char file_path[512];
@@ -163,7 +159,7 @@ static int watch_smoke(void) {
     }
 
     for (int attempt = 0;
-         attempt < 100 && (watch_glob_hits == 0 || watch_dir_hits == 0 || watch_all_hits == 0);
+         attempt < 100 && (state.glob_hits == 0 || state.dir_hits == 0 || state.all_hits == 0);
          attempt++) {
         usleep(100 * 1000);
     }
@@ -184,18 +180,18 @@ static int watch_smoke(void) {
         fff_destroy(picker);
         return 1;
     }
-    for (int attempt = 0; attempt < 100 && watch_rename_hits == 0; attempt++) {
+    for (int attempt = 0; attempt < 100 && state.rename_hits == 0; attempt++) {
         usleep(100 * 1000);
     }
 
-    r = fff_unwatch(picker, watch_glob_id);
+    r = fff_unwatch(picker, state.glob_id);
     fff_free_result(r);
-    r = fff_unwatch(picker, watch_dir_id);
+    r = fff_unwatch(picker, state.dir_id);
     fff_free_result(r);
-    r = fff_unwatch(picker, watch_all_id);
+    r = fff_unwatch(picker, state.all_id);
     fff_free_result(r);
     /* unwatch of an unknown id reports 0, not an error */
-    r = fff_unwatch(picker, watch_dir_id);
+    r = fff_unwatch(picker, state.dir_id);
     int unwatch_idempotent = r->success && r->int_value == 0;
     fff_free_result(r);
 
@@ -203,38 +199,38 @@ static int watch_smoke(void) {
      * will never run again and could be freed (ours is static). */
     fff_destroy(picker);
 
-    if (watch_glob_hits == 0) {
+    if (state.glob_hits == 0) {
         fprintf(stderr, "watch_smoke FAIL: glob subscriber saw no events\n");
         return 1;
     }
-    if (watch_dir_hits == 0) {
+    if (state.dir_hits == 0) {
         fprintf(stderr, "watch_smoke FAIL: dir subscriber saw no events\n");
         return 1;
     }
-    if (watch_all_hits == 0) {
+    if (state.all_hits == 0) {
         fprintf(stderr, "watch_smoke FAIL: NULL-pattern subscriber saw no events\n");
         return 1;
     }
-    if (watch_ignored_leaks > 0) {
-        fprintf(stderr, "watch_smoke FAIL: ignore glob leaked %d events\n", watch_ignored_leaks);
+    if (state.ignored_leaks > 0) {
+        fprintf(stderr, "watch_smoke FAIL: ignore glob leaked %d events\n", state.ignored_leaks);
         return 1;
     }
     if (!unwatch_idempotent) {
         fprintf(stderr, "watch_smoke FAIL: repeated unwatch was not a no-op\n");
         return 1;
     }
-    if (watch_rename_hits == 0) {
+    if (state.rename_hits == 0) {
         fprintf(stderr, "watch_smoke FAIL: no renamed event with a source path\n");
         return 1;
     }
-    if (watch_rename_bad_source > 0) {
+    if (state.rename_bad_source > 0) {
         fprintf(stderr, "watch_smoke FAIL: %d renamed events had a wrong source\n",
-                watch_rename_bad_source);
+                state.rename_bad_source);
         return 1;
     }
 
-    fprintf(stderr, "watch_smoke PASS (glob=%d dir=%d all=%d rename=%d)\n", watch_glob_hits,
-            watch_dir_hits, watch_all_hits, watch_rename_hits);
+    fprintf(stderr, "watch_smoke PASS (glob=%d dir=%d all=%d rename=%d)\n", state.glob_hits,
+            state.dir_hits, state.all_hits, state.rename_hits);
     return 0;
 }
 

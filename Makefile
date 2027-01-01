@@ -119,7 +119,7 @@ test-rescan-known-defects:
 		--lib --test rescan_regression -- --ignored --nocapture
 
 CC ?= cc
-CFLAGS ?= -O0 -g -Wall -Wextra -std=c99
+CFLAGS ?= -O0 -g -Wall -Wextra -std=c11
 TARGET_DIR ?= target/release
 SMOKE_BIN := $(TARGET_DIR)/fff_c_smoke
 SMOKE_SRC := crates/fff-c/tests/smoke.c

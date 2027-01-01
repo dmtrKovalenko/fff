@@ -1466,8 +1466,8 @@ struct FffResult *fff_base_load(void * fff_handle, const char * path);
  *
  * ## Safety
  * * `fff_handle` must be a valid instance pointer from `fff_create_instance`.
- * * `callback` must remain callable until fff_unwatch called
- *   `fff_destroy(fff_handle)` returns.
+ * * `callback` and `user_data` must be safe to use on the dispatch thread
+ *   until `fff_destroy(fff_handle)` returns, including calls already in flight.
  */
 struct FffResult *fff_set_watch_callback(void * fff_handle,
                                          FffWatchCallback callback,
