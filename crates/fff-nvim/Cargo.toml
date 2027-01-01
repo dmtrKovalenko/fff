@@ -31,7 +31,7 @@ fff = { package = "fff-search", path = "../fff-core", version = "0.12.1", defaul
 	"definitions",
 ] }
 fff-query-parser = { path = "../fff-query-parser", version = "0.12.1", default-features = false }
-jiff = "0.2"
+jiff = "1"
 ctrlc.workspace = true
 git2 = { workspace = true, optional = true }
 ignore = { version = "0.4.22", optional = true }
