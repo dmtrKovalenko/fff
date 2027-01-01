@@ -1,3 +1,5 @@
+#![cfg(any(feature = "libgit2", feature = "gitoxide"))]
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -26,6 +28,39 @@ fn collect_files_applies_recency_scores() {
     assert_eq!(recency_score(&picker, &base, "hot.rs"), 2);
     assert_eq!(recency_score(&picker, &base, "cold.rs"), 1);
     assert_eq!(recency_score(&picker, &base, "src/hot_nested.rs"), 1);
+}
+
+#[test]
+fn recency_keeps_literal_directories_empty_commits_and_bulk_limits() {
+    let (_tmp, base) = init_repo();
+    commit_file(&base, "pkg/pkg[1]/src/lib.rs", "1", "seed");
+    commit_file(&base, "pkg.other/pkg1/src/lib.rs", "1", "sibling");
+    commit_file(&base, "pkg/pkg[1]/src/lib.rs", "2", "nested");
+    fs::write(base.join("pkg.other/pkg1/src/lib.rs"), "2").unwrap();
+    commit_file(&base, "pkg/pkg[1]/src/lib.rs", "3", "bulk");
+    git(
+        &base,
+        &["commit", "--allow-empty", "--no-gpg-sign", "-m", "empty"],
+    );
+
+    let mut picker = FilePicker::new(FilePickerOptions {
+        base_path: base.to_string_lossy().into_owned(),
+        watch: false,
+        git_recency: fff_search::GitRecencyConfig {
+            max_commits: 2,
+            max_files_per_commit: 1,
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .unwrap();
+    picker.collect_files().unwrap();
+
+    assert_eq!(recency_score(&picker, &base, "pkg/pkg[1]/src/lib.rs"), 1);
+    assert_eq!(
+        recency_score(&picker, &base, "pkg.other/pkg1/src/lib.rs"),
+        0
+    );
 }
 
 /// Git reports repo-relative paths while the index is relative to base_path,
