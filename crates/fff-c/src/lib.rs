@@ -139,7 +139,8 @@ pub unsafe extern "C" fn fff_create_instance_with(
     if opts.is_null() {
         return FffResult::err("opts is null");
     }
-    let version = unsafe { opts.cast::<u32>().read() };
+    // SAFETY: even a short options buffer starts with the four-byte version.
+    let version = unsafe { opts.cast::<u32>().read_unaligned() };
     if version == 0 || version > FFF_CREATE_OPTIONS_VERSION {
         return FffResult::err(&format!(
             "Unsupported FffCreateOptions version {} (library understands up to {})",
