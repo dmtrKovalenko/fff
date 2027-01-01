@@ -123,19 +123,29 @@ fn bench_grep(c: &mut Criterion) {
 }
 
 fn bench_repo(c: &mut Criterion, picker: &FilePicker) {
+    const RARE: &str = "FFF_BENCH_absent_f891c75d";
     let mut group = c.benchmark_group("grep_repo");
     group.sample_size(10);
     group.sampling_mode(criterion::SamplingMode::Flat);
     group.warm_up_time(std::time::Duration::from_secs(1));
     group.measurement_time(std::time::Duration::from_secs(3));
+    group.bench_function("first_plain_rare", |b| {
+        let query = parse_grep_query(RARE);
+        let options = GrepSearchOptions {
+            mode: GrepMode::PlainText,
+            ..Default::default()
+        };
+        // Time the first lookup and cache fill, excluding the file walk and picker teardown.
+        b.iter_batched_ref(
+            || support::unindexed_picker(picker.base_path()),
+            |fresh| std::hint::black_box(fresh.grep(&query, &options).total_files_searched),
+            criterion::BatchSize::PerIteration,
+        );
+    });
     for (name, text, mode) in [
         ("plain_sensitive", "Controller", GrepMode::PlainText),
         ("plain_insensitive", "controller", GrepMode::PlainText),
-        (
-            "plain_no_matches",
-            "FFF_BENCH_absent_f891c75d",
-            GrepMode::PlainText,
-        ),
+        ("plain_no_matches", RARE, GrepMode::PlainText),
         ("regex", "Contr[a-z]+ller", GrepMode::Regex),
         ("fuzzy_exact", "controller", GrepMode::Fuzzy),
         ("fuzzy_typo", "contrller", GrepMode::Fuzzy),
