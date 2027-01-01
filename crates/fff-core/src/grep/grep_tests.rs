@@ -87,6 +87,38 @@ fn large_literal_search_keeps_window_boundary_and_eof_matches() {
 
 #[cfg(unix)]
 #[test]
+fn rescan_keeps_runtime_cache_limits_and_resets_usage() {
+    use crate::types::ContentCacheBudget;
+
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("test.txt"), "needle").unwrap();
+    let mut picker = unindexed_picker(&root);
+    assert!(!picker.has_explicit_cache_budget());
+    let find = |picker: &FilePicker| {
+        let result = picker.grep(&parse_grep_query("needle"), &GrepSearchOptions::default());
+        assert_eq!(result.matches.len(), 1);
+        assert_eq!(cached(picker), (1, 6));
+    };
+    find(&picker);
+    picker.set_cache_budget(ContentCacheBudget::from_overrides(1, 6, 6).unwrap());
+    assert_eq!(cached(&picker), (0, 0));
+    find(&picker);
+    let snapshot = picker.export_layer(0).unwrap();
+    picker.collect_files().unwrap();
+    let check = |picker: &FilePicker| {
+        let b = picker.cache_budget();
+        assert_eq!((b.max_files, b.max_bytes, b.max_file_size), (1, 6, 6));
+        assert!(picker.has_explicit_cache_budget());
+        assert_eq!(cached(picker), (0, 0));
+    };
+    check(&picker);
+    find(&picker);
+    picker.import_base(snapshot, None).unwrap();
+    check(&picker);
+}
+
+#[cfg(unix)]
+#[test]
 fn cached_lines_respect_casing_and_invalidate_on_replacement() {
     for rows in [300, 6_000, 10_000] {
         let dir = tempfile::tempdir().unwrap();
