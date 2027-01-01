@@ -3,7 +3,7 @@ use sharded_slab::{Config, Entry, Slab};
 use std::os::unix::fs::MetadataExt;
 use std::sync::{
     LazyLock,
-    atomic::{AtomicU32, Ordering},
+    atomic::{AtomicU8, AtomicU32, Ordering},
 };
 
 pub(crate) struct Keys;
@@ -19,21 +19,49 @@ static CONTENTS: LazyLock<Slab<Snapshot, Keys>> = LazyLock::new(Slab::new_with_c
 const EMPTY: u32 = u32::MAX;
 pub(crate) type Cached = Entry<'static, Snapshot, Keys>;
 
+pub(super) enum Storage {
+    #[cfg(unix)]
+    Lines(crate::grep::CachedLines),
+    Owned(Box<[u8]>),
+}
+
 pub(crate) struct Snapshot {
-    bytes: Box<[u8]>,
+    pub(super) bytes: Storage,
     pub(super) stamp: Option<Stamp>,
+    absent: AtomicU8,
+}
+
+impl Snapshot {
+    // Remember a missing byte for subsequent searches, including longer queries as the user types.
+    pub(super) fn may_contain(&self, byte: u8) -> bool {
+        if byte == 0 {
+            return true;
+        }
+        if self.absent.load(Ordering::Relaxed) == byte {
+            return false;
+        }
+        if memchr::memchr(byte, self).is_some() {
+            return true;
+        }
+        self.absent.store(byte, Ordering::Relaxed);
+        false
+    }
 }
 
 impl std::ops::Deref for Snapshot {
     type Target = [u8];
 
     fn deref(&self) -> &[u8] {
-        &self.bytes
+        match &self.bytes {
+            Storage::Owned(bytes) => bytes,
+            #[cfg(unix)]
+            Storage::Lines(lines) => lines.bytes(),
+        }
     }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct Stamp {
+pub(crate) struct Stamp {
     #[cfg(not(unix))]
     modified: std::time::SystemTime,
     #[cfg(unix)]
@@ -41,11 +69,20 @@ pub(super) struct Stamp {
     #[cfg(unix)]
     inode: u64,
     #[cfg(unix)]
+    device: u64,
+    #[cfg(unix)]
     changed: (i64, i64),
 }
 
 impl Stamp {
-    pub(super) fn for_file(file: &std::fs::File, size: u64) -> Option<Self> {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn for_file(file: &std::fs::File, size: u64) -> Option<Self> {
+        let stat = rustix::fs::fstat(file).ok()?;
+        (stat.st_size as u64 == size).then(|| Self::from_stat(&stat))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn for_file(file: &std::fs::File, size: u64) -> Option<Self> {
         let metadata = file.metadata().ok()?;
         if metadata.len() != size {
             return None;
@@ -62,6 +99,8 @@ impl Stamp {
             #[cfg(unix)]
             inode: metadata.ino(),
             #[cfg(unix)]
+            device: metadata.dev(),
+            #[cfg(unix)]
             changed: (metadata.ctime(), metadata.ctime_nsec()),
         })
     }
@@ -71,6 +110,7 @@ impl Stamp {
         Self {
             modified: (stat.st_mtime as _, stat.st_mtime_nsec as _),
             inode: stat.st_ino as _,
+            device: stat.st_dev as _,
             changed: (stat.st_ctime as _, stat.st_ctime_nsec as _),
         }
     }
@@ -89,7 +129,23 @@ impl Handle {
         if key == EMPTY {
             return None;
         }
-        CONTENTS.get(key as usize)
+        let entry = CONTENTS.get(key as usize)?;
+        // A competing search may have replaced this entry before the slot was pinned.
+        (self.0.load(Ordering::Acquire) == key).then_some(entry)
+    }
+
+    #[cfg(unix)]
+    pub(super) fn discard(&self, entry: &Cached) -> Option<u64> {
+        let key = entry.key();
+        self.0
+            .compare_exchange(key as u32, EMPTY, Ordering::AcqRel, Ordering::Acquire)
+            .ok()?;
+        Self::remove(key)
+    }
+
+    #[cfg(unix)]
+    pub(super) fn install_lines(&self, stamp: Stamp, lines: crate::grep::CachedLines) -> bool {
+        self.insert(Some(stamp), || Storage::Lines(lines))
     }
 
     pub(super) fn install(
@@ -97,6 +153,10 @@ impl Handle {
         stamp: Option<Stamp>,
         contents: impl FnOnce() -> Box<[u8]>,
     ) -> bool {
+        self.insert(stamp, || Storage::Owned(contents()))
+    }
+
+    fn insert(&self, stamp: Option<Stamp>, contents: impl FnOnce() -> Storage) -> bool {
         let Some(slot) = CONTENTS.vacant_entry() else {
             return false;
         };
@@ -107,6 +167,7 @@ impl Handle {
         slot.insert(Snapshot {
             bytes: contents(),
             stamp,
+            absent: AtomicU8::new(0),
         });
         if self
             .0
@@ -119,8 +180,65 @@ impl Handle {
         true
     }
 
-    pub(super) fn clear(&mut self) -> bool {
-        let key = std::mem::replace(self.0.get_mut(), EMPTY);
-        key != EMPTY && CONTENTS.remove(key as usize)
+    #[inline]
+    pub(super) fn clear(&mut self) -> Option<u64> {
+        let key = self.0.get_mut();
+        if *key == EMPTY {
+            return None;
+        }
+        Self::remove(std::mem::replace(key, EMPTY) as usize)
+    }
+
+    fn remove(key: usize) -> Option<u64> {
+        let bytes = CONTENTS.get(key)?.len() as u64;
+        CONTENTS.remove(key).then_some(bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn absent_bytes_belong_only_to_the_current_snapshot() {
+        let mut handle = Handle::empty();
+        assert!(handle.install(None, || b"Abc".as_slice().into()));
+        let old = handle.get().unwrap();
+        assert!(!old.may_contain(b'a'));
+        assert!(old.may_contain(0));
+        assert!(old.may_contain(b'A'));
+        assert!(!old.may_contain(b'a'));
+        assert_eq!(handle.clear(), Some(3));
+        assert!(handle.install(None, || b"abc".as_slice().into()));
+        assert!(handle.get().unwrap().may_contain(b'a'));
+        assert!(!old.may_contain(b'a'));
+        assert_eq!(handle.clear(), Some(3));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn racing_readers_only_discard_their_own_snapshot_once() {
+        let mut handle = Handle::empty();
+        assert!(handle.install(None, || b"old".as_slice().into()));
+        let old = handle.get().unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let read = || {
+                let pinned = handle.get().unwrap();
+                barrier.wait();
+                if let Some(len) = handle.discard(&pinned) {
+                    assert_eq!(len, 3);
+                    assert!(handle.install(None, || b"latest".as_slice().into()));
+                    return true;
+                }
+                false
+            };
+            let other = scope.spawn(read);
+            assert_ne!(read(), other.join().unwrap());
+        });
+        assert_eq!(handle.discard(&old), None);
+        assert_eq!(&old[..], b"old");
+        assert_eq!(&handle.get().unwrap()[..], b"latest");
+        assert_eq!(handle.clear(), Some(6));
     }
 }

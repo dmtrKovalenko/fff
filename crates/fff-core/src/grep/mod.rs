@@ -9,6 +9,10 @@ pub use grep::*;
 
 mod definition_mode;
 mod fuzzy_grep;
+#[cfg(unix)]
+mod large_file;
+#[cfg(unix)]
+pub(crate) use large_file::{CachedLines, LiteralFilter};
 mod multi_pattern;
 mod prefilter;
 mod regex;

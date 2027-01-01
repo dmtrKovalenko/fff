@@ -6,7 +6,7 @@ use fff_query_parser::Constraint;
 use std::cmp::Ordering;
 use std::ops::Range;
 
-const FIRST_RANKED: usize = 512;
+pub(super) const FIRST_RANKED: usize = 512;
 
 pub(super) struct RankedFiles<'a> {
     files: Vec<&'a FileItem>,

@@ -1,5 +1,5 @@
-use super::prefilter::prefilter_with_filepath_retry;
-use super::regex::{RegexMatcher, RegexSink, build_regex};
+use super::prefilter::{FIRST_RANKED, prefilter_with_filepath_retry};
+use super::regex::{RegexMatcher, RegexSink, Scope, build_regex};
 use super::sink::{SinkState, prepare_line};
 use super::types::{GrepMatch, GrepMode, GrepResult, GrepSearchOptions};
 use crate::file_picker::FilePicker;
@@ -7,7 +7,7 @@ use crate::index::{
     BigramOverlay, bigram_boundary, fuzzy_candidates, literal_candidates, regex_candidates,
 };
 use crate::simd_string_utils::memmem;
-use crate::types::{FileItem, SearchBuffer, SearchFiles};
+use crate::types::{FileItem, SearchFiles};
 use fff_grep::{
     Searcher, SearcherBuilder, Sink, SinkMatch,
     matcher::{Match, Matcher, NoError},
@@ -19,13 +19,13 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tracing::Level;
 
 #[allow(clippy::large_enum_variant)]
-pub(super) enum NeedleFinder<'a> {
+pub(crate) enum NeedleFinder<'a> {
     CaseSensitive(memchr::memmem::Finder<'a>),
     CaseInsensitive(memmem::Finder<'a>),
 }
 
 impl<'a> NeedleFinder<'a> {
-    fn new(needle: &'a [u8], case_insensitive: bool) -> Self {
+    pub(super) fn new(needle: &'a [u8], case_insensitive: bool) -> Self {
         if case_insensitive {
             Self::CaseInsensitive(memmem::Finder::new(needle))
         } else {
@@ -34,7 +34,7 @@ impl<'a> NeedleFinder<'a> {
     }
 
     #[inline]
-    fn find(&self, haystack: &[u8]) -> Option<usize> {
+    pub(super) fn find(&self, haystack: &[u8]) -> Option<usize> {
         match self {
             Self::CaseSensitive(finder) => finder.find(haystack),
             Self::CaseInsensitive(finder) => finder.find(haystack),
@@ -42,7 +42,7 @@ impl<'a> NeedleFinder<'a> {
     }
 
     #[inline]
-    fn needle(&self) -> &[u8] {
+    pub(super) fn needle(&self) -> &[u8] {
         match self {
             Self::CaseSensitive(finder) => finder.needle(),
             Self::CaseInsensitive(finder) => finder.needle(),
@@ -291,18 +291,36 @@ fn grep_search_parsed<'a>(
     if case_insensitive {
         effective_pattern.make_ascii_lowercase();
     }
-    let finder = NeedleFinder::new(effective_pattern.as_bytes(), case_insensitive);
+    let literal = match &regex {
+        None => Some(effective_pattern.as_str()),
+        Some(_) if !is_multiline => super::regex::literal_body(&effective_pattern),
+        _ => None,
+    };
+    let required = regex
+        .as_ref()
+        .filter(|_| literal.is_none() && !is_multiline)
+        .and_then(|re| super::regex::required_text(re.as_str(), case_insensitive));
+    let literal = literal
+        .map(str::as_bytes)
+        .or_else(|| required.as_ref().map(|t| t.first.as_slice()));
+    let finder = NeedleFinder::new(
+        literal.unwrap_or(effective_pattern.as_bytes()),
+        case_insensitive,
+    );
 
     let searcher = SearcherBuilder::new()
         .line_number(true)
         .multi_line(is_multiline)
         .build();
 
-    let strategy = if regex.is_some() {
-        FileSearch::Regex
+    let strategy = if let Some(text) = &required {
+        FileSearch::Literal(&finder, text.scope, &text.second)
+    } else if literal.is_some() {
+        FileSearch::Literal(&finder, Scope::Lines, &[])
     } else {
-        FileSearch::Literal(&finder)
+        FileSearch::WholeFile
     };
+    let worker_regex = thread_local::ThreadLocal::new();
     let mut result = perform_grep(
         &mut files_to_search,
         options,
@@ -313,6 +331,8 @@ fn grep_search_parsed<'a>(
             let state = SinkState::new(file, options, after_context);
             match regex {
                 Some(ref re) => {
+                    // Share the compiled pattern, with a separate scratch buffer per worker.
+                    let re = worker_regex.get_or(|| re.clone());
                     let regex_matcher = RegexMatcher {
                         regex: re,
                         is_multiline,
@@ -341,44 +361,24 @@ fn grep_search_parsed<'a>(
     result
 }
 
-/// Replace unescaped `\n` escapes with real newlines in a single pass.
-///
-/// Returns `Some((replaced, first_newline_pos))` when the pattern contained at
-/// least one real `\n` escape (the user wants multiline search), where
-/// `first_newline_pos` is the byte offset of the first inserted newline in the
-/// replaced string. Returns `None` when nothing had to be replaced: `\\n` is
-/// preserved as-is (escaped backslash + literal `n`, e.g. `\\nvim-data`).
+// A newline escape is active after an even number of preceding backslashes.
 pub(super) fn replace_newline_escapes(text: &str) -> Option<(String, usize)> {
-    let bytes = text.as_bytes();
-    let mut result = Vec::with_capacity(bytes.len());
-    let mut first_newline_pos: Option<usize> = None;
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 1 < bytes.len() {
-            if bytes[i + 1] == b'n' {
-                // Odd number of consecutive backslashes before 'n' -> real \n escape
-                let mut backslash_count = 1;
-                while backslash_count <= i && bytes[i - backslash_count] == b'\\' {
-                    backslash_count += 1;
-                }
-                if backslash_count % 2 == 1 {
-                    first_newline_pos.get_or_insert(result.len());
-                    result.push(b'\n');
-                    i += 2;
-                    continue;
-                }
-            }
-            result.push(bytes[i]);
-            i += 1;
-        } else {
-            result.push(bytes[i]);
-            i += 1;
+    let mut result = String::new();
+    let mut first = None;
+    let mut start = 0;
+    for (i, _) in text.match_indices(r"\n") {
+        let part = &text[start..i];
+        let slashes = part.bytes().rev().take_while(|&b| b == b'\\').count();
+        if slashes.is_multiple_of(2) {
+            first.get_or_insert(i);
+            result.push_str(part);
+            result.push('\n');
+            start = i + 2;
         }
     }
-
-    let first_newline_pos = first_newline_pos?;
-    let replaced = String::from_utf8(result).unwrap_or_else(|_| text.to_string());
-    Some((replaced, first_newline_pos))
+    let first = first?;
+    result.push_str(&text[start..]);
+    Some((result, first))
 }
 
 pub fn parse_grep_query(query: &str) -> FFFQuery<'_> {
@@ -415,9 +415,8 @@ pub(crate) struct GrepContext<'a, 'b> {
 }
 
 pub(super) enum FileSearch<'a> {
-    Literal(&'a NeedleFinder<'a>),
-    Regex,
-    Multi,
+    Literal(&'a NeedleFinder<'a>, Scope, &'a [u8]),
+    WholeFile,
     Fuzzy,
 }
 
@@ -437,7 +436,7 @@ pub(super) fn perform_grep<'a>(
     let count = files_to_search.len();
     let total_files = ctx.picker.live_file_count();
     let mut result = GrepResult::empty(total_files, filtered_file_count);
-    let reader = SearchFiles::new(
+    let files = SearchFiles::new(
         ctx.picker.base_path(),
         ctx.picker.cache_budget(),
         count,
@@ -451,12 +450,41 @@ pub(super) fn perform_grep<'a>(
     let first_skipped = AtomicUsize::new(usize::MAX);
     let fuzzy = matches!(strategy, FileSearch::Fuzzy);
     let selective = count * 2 < total_files;
-    let base_chunk = rayon::current_num_threads() * 4;
+    let literal = match strategy {
+        FileSearch::Literal(finder, scope, second) => Some((finder, scope, second)),
+        _ => None,
+    };
+    let required_byte = match literal {
+        Some((NeedleFinder::CaseSensitive(finder), ..)) => {
+            finder.needle().first().copied().unwrap_or(0)
+        }
+        _ => 0,
+    };
+    #[cfg(unix)]
+    let folded = literal
+        .filter(|_| !selective)
+        .and_then(|(f, ..)| f.smart_case_needle(options, ctx.picker.cache_budget()));
+    #[cfg(unix)]
+    let candidate = folded.as_ref().map(|word| NeedleFinder::new(word, true));
+    #[cfg(unix)]
+    let filter = literal.map(|(finder, scope, second)| {
+        super::large_file::LiteralFilter::new(
+            candidate.as_ref().unwrap_or(finder),
+            options,
+            scope,
+            second,
+            ctx.picker.bigram_index().is_some(),
+        )
+    });
+    let readers = thread_local::ThreadLocal::new();
+    let small = count <= FIRST_RANKED && !selective && !fuzzy;
+    let workers = rayon::current_num_threads();
+    let base_chunk = workers * if small { 4 } else { 8 };
     // Limit speculative work when a selective filter leaves expensive fuzzy candidates.
-    let max_chunk = match (selective, fuzzy) {
-        (true, true) => base_chunk,
-        (true, false) => base_chunk * 8,
-        (false, _) => (base_chunk * 256).max(8 * 1024),
+    let max_chunk = if selective && fuzzy {
+        base_chunk
+    } else {
+        (base_chunk * 256).max(8 * 1024)
     };
     let mut chunk_size = if options.page_limit == usize::MAX && time_budget.is_none() {
         max_chunk
@@ -469,41 +497,92 @@ pub(super) fn perform_grep<'a>(
         let chunk = files_to_search.batch(start..end);
         let budget = time_budget
             .filter(|_| fuzzy || options.enforce_time_budget || result.matches.len() > 1);
-        let batch: Vec<_> = chunk
-            .par_iter()
-            .enumerate()
+        // Start large tail files early. Restore the ranked order before applying the page limit.
+        let order = (workers > 1
+            && time_budget.is_none()
+            && (!selective || chunk.len() <= 2 * workers)
+            && chunk
+                .last()
+                .is_some_and(|file| file.size >= crate::constants::MAX_INDEXABLE_FILE_SIZE as u64))
+        .then(|| {
+            let mut indices: Vec<_> = (0..chunk.len()).collect();
+            indices.sort_unstable_by_key(|&i| std::cmp::Reverse(chunk[i].size));
+            indices
+        });
+        let next = AtomicUsize::new(0);
+        let mut batch: Vec<_> = (0..chunk.len())
+            .into_par_iter()
             .map_init(
-                || (search_file.clone(), SearchBuffer::default(), false),
-                |(search, scratch, aborted), (local_idx, &file)| {
+                || {
+                    (
+                        search_file.clone(),
+                        readers
+                            .get_or(|| std::cell::RefCell::new(files.reader(required_byte)))
+                            .borrow_mut(),
+                        result.matches.len(),
+                    )
+                },
+                |(search, reader, found), i| {
+                    let local_idx = order
+                        .as_ref()
+                        .map_or(i, |indices| indices[next.fetch_add(1, Ordering::Relaxed)]);
+                    let file = chunk[local_idx];
                     let idx = start + local_idx;
-                    // Always consume file zero. The zero cursor means there is no next page.
-                    if idx > 0 && !*aborted && (fuzzy || local_idx % 8 == 0) {
-                        *aborted = ctx.abort_signal.load(Ordering::Relaxed)
-                            || budget.is_some_and(|b| search_start.elapsed() > b);
+                    if idx >= first_skipped.load(Ordering::Relaxed) {
+                        return None;
                     }
-                    if *aborted {
+                    // Always consume file zero. The zero cursor means there is no next page.
+                    if idx > 0
+                        && (ctx.abort_signal.load(Ordering::Relaxed)
+                            || (fuzzy || i % 8 == 0)
+                                && budget.is_some_and(|b| search_start.elapsed() > b))
+                    {
                         first_skipped.fetch_min(idx, Ordering::Relaxed);
                         return None;
                     }
-                    let bytes = reader.read(file, ctx.arenas.get(file.layer_id()), scratch)?;
-                    if let FileSearch::Literal(finder) = strategy {
-                        finder.find(bytes)?;
+                    let matches = reader.search(
+                        file,
+                        ctx.arenas.get(file.layer_id()),
+                        #[cfg(unix)]
+                        filter.as_ref(),
+                        |bytes| {
+                            #[cfg(not(unix))]
+                            if literal.is_some_and(|(finder, ..)| finder.find(bytes).is_none()) {
+                                return Vec::new();
+                            }
+                            search(file, bytes)
+                        },
+                    )?;
+                    if matches.is_empty() {
+                        return None;
                     }
-                    let matches = search(file, bytes);
-                    (!matches.is_empty()).then_some((idx, file, matches))
+                    // Each forward job visits files in order. Once it fills a page, later files
+                    // cannot contribute even if every earlier job returns no matches.
+                    *found += matches.len();
+                    if order.is_none() && *found >= options.page_limit {
+                        first_skipped.fetch_min(idx + 1, Ordering::Relaxed);
+                    }
+                    Some((idx, file, matches))
                 },
             )
             .flatten_iter()
             .collect();
+        if order.is_some() {
+            batch.sort_unstable_by_key(|&(index, _, _)| index);
+        }
 
-        chunk_size = if selective && !batch.is_empty() {
+        let found = !batch.is_empty();
+        if result.append_batch(batch, options, count, first_skipped.load(Ordering::Relaxed)) {
+            return result;
+        }
+
+        // Grow gradually so a few misses cannot schedule the entire tree.
+        let shrink = (selective || small) && result.matches.len() >= options.page_limit / 4;
+        chunk_size = if found && shrink {
             base_chunk
         } else {
             (chunk_size * 2).min(max_chunk)
         };
-        if result.append_batch(batch, options, count, first_skipped.load(Ordering::Relaxed)) {
-            return result;
-        }
         start = end;
     }
 

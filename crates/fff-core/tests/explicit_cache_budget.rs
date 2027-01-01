@@ -72,21 +72,26 @@ fn changing_the_budget_discards_old_entries() {
     .unwrap();
     picker.collect_files().unwrap();
     let opts = GrepSearchOptions::default();
-    picker.grep(&parse_grep_query("missing"), &opts);
-    assert_eq!(
-        picker.cache_budget().cached_count.load(Ordering::Relaxed),
-        1
-    );
+    let matching_files = |picker: &FilePicker, text| {
+        picker
+            .grep(&parse_grep_query(text), &opts)
+            .files_with_matches
+    };
+    let cached = |picker: &FilePicker| {
+        let budget = picker.cache_budget();
+        (
+            budget.cached_count.load(Ordering::Relaxed),
+            budget.cached_bytes.load(Ordering::Relaxed),
+        )
+    };
+
+    assert_eq!(matching_files(&picker, "missing"), 0);
+    assert_eq!(cached(&picker), (1, 0));
+    assert_eq!(matching_files(&picker, "original"), 1);
+    assert_eq!(cached(&picker), (1, path.metadata().unwrap().len()));
+
     picker.set_cache_budget(ContentCacheBudget::with_max_files(0));
     fs::write(&path, "replaced\n".repeat(4096)).unwrap();
-    assert_eq!(
-        picker
-            .grep(&parse_grep_query("replaced"), &opts)
-            .files_with_matches,
-        1
-    );
-    assert_eq!(
-        picker.cache_budget().cached_count.load(Ordering::Relaxed),
-        0
-    );
+    assert_eq!(matching_files(&picker, "replaced"), 1);
+    assert_eq!(cached(&picker), (0, 0));
 }

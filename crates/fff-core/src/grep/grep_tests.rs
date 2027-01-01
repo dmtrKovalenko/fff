@@ -7,20 +7,904 @@ use std::io::Write;
 use std::sync::atomic::AtomicBool;
 
 #[test]
+fn large_literal_search_keeps_window_boundary_and_eof_matches() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("large.txt");
+    let mut data = vec![b'a'; 2 * 1024 * 1024 + 129];
+    for chunk in data.as_chunks_mut::<64>().0 {
+        chunk[63] = b'\n';
+    }
+    let needle = b"NeedleHere";
+    let end = data.len() - needle.len();
+    let start = 96 * 1024 - 3;
+    data[start..start + needle.len()].copy_from_slice(needle);
+    data[end..].copy_from_slice(needle);
+    std::fs::write(&path, &data).unwrap();
+    let picker = unindexed_picker(&root);
+
+    let mut options = GrepSearchOptions {
+        mode: GrepMode::PlainText,
+        casing: Some(Casing::Insensitive),
+        max_file_size: data.len() as u64 - 1,
+        ..Default::default()
+    };
+    let query = parse_grep_query("needlehere");
+    assert!(picker.grep(&query, &options).matches.is_empty());
+    options.max_file_size += 1;
+    let other = parse_grep_query("added");
+    assert!(picker.grep(&other, &options).matches.is_empty());
+    #[cfg(unix)]
+    assert_eq!(cached(&picker), (1, 0));
+    let result = picker.grep(&query, &options);
+    let offsets: Vec<_> = result
+        .matches
+        .iter()
+        .map(|hit| hit.byte_offset as usize + hit.col)
+        .collect();
+    assert_eq!(offsets, [start, end]);
+    for (hit, offset) in result.matches.iter().zip([start, end]) {
+        let lines = memchr::memchr_iter(b'\n', &data[..offset]).count();
+        assert_eq!(hit.line_number, 1 + lines as u64);
+    }
+    #[cfg(unix)]
+    {
+        let needed = data
+            .split_inclusive(|&b| b == b'\n')
+            .filter(|line| line.windows(needle.len()).any(|slice| slice == needle))
+            .map(|line| line.len() as u64)
+            .sum::<u64>();
+        assert_eq!(cached(&picker), (1, needed));
+    }
+    options.max_matches_per_file = 1;
+    options.before_context = 1;
+    let repeated = picker.grep(&query, &options);
+    assert_eq!(repeated.matches.len(), 1);
+    assert_eq!(repeated.matches[0].context_before, ["a".repeat(63)]);
+    #[cfg(unix)]
+    {
+        assert_eq!(cached(&picker), (1, 4 * 64));
+        options.max_matches_per_file = 0;
+        assert_eq!(picker.grep(&query, &options).matches.len(), 2);
+        assert_eq!(cached(&picker), (1, 4 * 64 + 129));
+        options.max_matches_per_file = 1;
+    }
+
+    let cold = unindexed_picker(&root);
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(path)
+        .unwrap()
+        .write_all(b"\nadded")
+        .unwrap();
+    for picker in [&picker, &cold] {
+        assert!(picker.grep(&other, &options).matches.is_empty());
+    }
+    options.max_file_size += 6;
+    for picker in [&picker, &cold] {
+        assert_eq!(picker.grep(&other, &options).matches.len(), 1);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn cached_lines_respect_casing_and_invalidate_on_replacement() {
+    for rows in [300, 6_000, 10_000] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("case.txt");
+        let data = format!("{}NEEDLE\n", "filler\n".repeat(rows));
+        std::fs::write(&path, &data).unwrap();
+        let mut picker = FilePicker::new(FilePickerOptions {
+            base_path: dir.path().to_string_lossy().into_owned(),
+            enable_content_indexing: false,
+            cache_budget: Some(crate::types::ContentCacheBudget::with_max_files(1)),
+            watch: false,
+            ..Default::default()
+        })
+        .unwrap();
+        picker.collect_files().unwrap();
+        let find = |pattern: &str, casing| {
+            let options = GrepSearchOptions {
+                mode: GrepMode::PlainText,
+                casing: Some(casing),
+                ..Default::default()
+            };
+            picker
+                .grep(&parse_grep_query(pattern), &options)
+                .matches
+                .len()
+        };
+        use Casing::{Insensitive, Sensitive};
+        assert_eq!(find("needle", Sensitive), 0);
+        assert_eq!(find("needles", Sensitive), 0);
+        assert_eq!(cached(&picker), (1, 0));
+
+        assert_eq!(find("needle", Insensitive), 1);
+        assert_eq!(find("needle", Sensitive), 0);
+        assert_eq!(cached(&picker), (1, 7));
+        let replacement = dir.path().join("other");
+        std::fs::write(&replacement, data.replace("NEEDLE", "needle")).unwrap();
+        let modified = path.metadata().unwrap().modified().unwrap();
+        std::fs::File::open(&replacement)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        std::fs::rename(&replacement, &path).unwrap();
+        assert_eq!(find("needle", Sensitive), 1);
+        assert_eq!(find("NEEDLE", Sensitive), 0);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn smart_case_reuses_candidates_and_checks_the_original_spelling() {
+    let root = tempfile::tempdir().unwrap();
+    let content = format!("{}needle\nNEEDLE\nNeedle\n", "pad\n".repeat(600));
+    std::fs::write(root.path().join("mixed.txt"), content).unwrap();
+    let picker = unindexed_picker(&root);
+    for word in ["NoSuchWord", "nosuchword", "NOSUCHWORD"] {
+        let result = picker.grep(&parse_grep_query(word), &GrepSearchOptions::default());
+        assert!(result.matches.is_empty());
+        assert_eq!(cached(&picker), (1, 0));
+    }
+    let picker = unindexed_picker(&root);
+    for (word, limit, expected) in [
+        ("Needle", 0, &[603][..]),
+        ("needle", 2, &[601, 602]),
+        ("NEEDLE", 1, &[602]),
+        ("NeeDle", 1, &[]),
+    ] {
+        let options = GrepSearchOptions {
+            max_matches_per_file: limit,
+            ..Default::default()
+        };
+        let result = picker.grep(&parse_grep_query(word), &options);
+        let lines: Vec<_> = result.matches.iter().map(|hit| hit.line_number).collect();
+        assert_eq!(lines, expected, "{word}");
+        assert_eq!(cached(&picker), (1, 21));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_changed_query_can_use_spare_cache_space_after_a_miss() {
+    let root = tempfile::tempdir().unwrap();
+    for (i, kib) in [2, 2, 2, 2, 2, 12, 24, 40].into_iter().enumerate() {
+        std::fs::write(root.path().join(format!("{i}.txt")), vec![b'a'; kib * 1024]).unwrap();
+    }
+    let mut picker = unindexed_picker(&root);
+    picker.set_cache_budget(
+        crate::types::ContentCacheBudget::from_overrides(8, 64 * 1024, 0).unwrap(),
+    );
+    let options = GrepSearchOptions::default();
+    for (word, kib) in [
+        ("Missing", 0),
+        ("MissingMore", 0),
+        ("Miss", 0),
+        ("Other", 46),
+    ] {
+        assert!(
+            picker
+                .grep(&parse_grep_query(word), &options)
+                .matches
+                .is_empty()
+        );
+        assert_eq!(cached(&picker), (8, kib * 1024));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn keep_context_lines_until_an_unrelated_hit() {
+    let root = tempfile::tempdir().unwrap();
+    let open = |text: &str| {
+        std::fs::write(root.path().join("context.txt"), text).unwrap();
+        let mut picker = unindexed_picker(&root);
+        picker.set_cache_budget(
+            crate::types::ContentCacheBudget::from_overrides(1, 64 * 1024, 0).unwrap(),
+        );
+        picker
+    };
+    let mut text = "a\nfirst\nb\nsecond\nc\n".to_owned();
+    text.push_str(&"x".repeat(16 * 1024 - text.len()));
+    let picker = open(&text);
+    let options = GrepSearchOptions {
+        before_context: 1,
+        after_context: 1,
+        ..Default::default()
+    };
+    let first = parse_grep_query("first");
+    assert_eq!(picker.grep(&first, &options).matches[0].line_number, 2);
+    assert_eq!(cached(&picker), (1, text.len() as u64));
+
+    text.push('x');
+    let picker = open(&text);
+    assert_eq!(picker.grep(&first, &options).matches[0].line_number, 2);
+    let lines = (1, b"a\nfirst\nb\n".len() as u64);
+    assert_eq!(cached(&picker), lines);
+    for term in ["MissingTerm", "miss", "isMISSINGNow"] {
+        assert!(
+            picker
+                .grep(&parse_grep_query(term), &options)
+                .matches
+                .is_empty()
+        );
+        assert_eq!(cached(&picker), lines);
+    }
+    assert_eq!(
+        picker.grep(&first, &options).matches[0].context_after,
+        ["b"]
+    );
+    assert_eq!(cached(&picker), lines);
+
+    let next = picker.grep(&parse_grep_query("second"), &options);
+    assert_eq!(next.matches[0].context_before, ["b"]);
+    assert_eq!(next.matches[0].context_after, ["c"]);
+    assert_eq!(cached(&picker), (1, text.len() as u64));
+    assert_eq!(picker.grep(&first, &options).matches[0].line_number, 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn broadening_a_search_can_replace_context_at_the_cache_boundary() {
+    let root = tempfile::tempdir().unwrap();
+    let size = crate::constants::FRESH_MMAP_THRESHOLD;
+    let mut data = vec![b'x'; size as usize];
+    for line in data.as_chunks_mut::<4096>().0 {
+        line[..6].copy_from_slice(b"search");
+        line[4095] = b'\n';
+    }
+    data[6..10].copy_from_slice(b"_one");
+    std::fs::write(root.path().join("context.txt"), data).unwrap();
+    let mut picker = unindexed_picker(&root);
+    picker.set_cache_budget(crate::types::ContentCacheBudget::from_overrides(1, size, 0).unwrap());
+    let options = GrepSearchOptions {
+        after_context: 1,
+        max_matches_per_file: 0,
+        ..Default::default()
+    };
+    let first = picker.grep(&parse_grep_query("search_one"), &options);
+    assert_eq!(first.matches.len(), 1);
+    assert_eq!(cached(&picker), (1, 8192));
+    let all = picker.grep(&parse_grep_query("search"), &options);
+    assert_eq!(all.matches.len() as u64, size / 4096);
+    assert_eq!(cached(&picker), (1, size));
+}
+
+#[cfg(unix)]
+#[test]
+fn large_context_survives_a_miss_and_moves_to_the_next_hit() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("context.txt");
+    let mut data = String::from("a\nfirst\nb\nFilePickerOther\nc\n");
+    data.push_str(&"pad\n".repeat(512 * 1024));
+    let size = data.len() as u64;
+    for budget in [64 * 1024, size - 1, size, size + 1] {
+        std::fs::write(&path, &data).unwrap();
+        let mut picker = unindexed_picker(&root);
+        picker.set_cache_budget(
+            crate::types::ContentCacheBudget::from_overrides(1, budget, 0).unwrap(),
+        );
+        let find = |word, casing| {
+            let options = GrepSearchOptions {
+                casing: Some(casing),
+                before_context: 1,
+                after_context: 1,
+                ..Default::default()
+            };
+            picker.grep(&parse_grep_query(word), &options).matches
+        };
+
+        let first = find("first", Casing::Insensitive);
+        assert_eq!(first[0].line_number, 2);
+        let initial = (1, b"a\nfirst\nb\n".len() as u64);
+        assert_eq!(cached(&picker), initial);
+        for miss in ["FilePickerOpt", "FILEPICKEROPTIONS"] {
+            assert!(find(miss, Casing::Insensitive).is_empty());
+            assert_eq!(cached(&picker), initial);
+        }
+        assert_eq!(find("first", Casing::Insensitive)[0].context_after, ["b"]);
+        let other = find("FilePickerOther", Casing::Insensitive);
+        assert_eq!(other[0].line_number, 4);
+        assert_eq!(
+            cached(&picker),
+            (1, b"b\nFilePickerOther\nc\n".len() as u64)
+        );
+
+        assert!(find("FIRST", Casing::Sensitive).is_empty());
+        assert_eq!(find("FIRST", Casing::Insensitive)[0].line_number, 2);
+        assert!(find("missing", Casing::Insensitive).is_empty());
+        let replacement = root.path().join("replacement");
+        std::fs::write(&replacement, data.replacen("pad\npad", "missing", 1)).unwrap();
+        std::fs::rename(replacement, &path).unwrap();
+        assert_eq!(find("missing", Casing::Insensitive)[0].line_number, 6);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn cached_context_miss_does_not_hide_a_same_size_replacement() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("example.txt");
+    let text = format!("start\nend\n{}", "pad\n".repeat(5000));
+    std::fs::write(&path, &text).unwrap();
+    let picker = unindexed_picker(&root);
+    let options = GrepSearchOptions {
+        after_context: 1,
+        ..Default::default()
+    };
+    let find = |term| picker.grep(&parse_grep_query(term), &options).matches;
+    assert_eq!(find("start").len(), 1);
+    assert!(find("later").is_empty());
+    assert_eq!(cached(&picker), (1, b"start\nend\n".len() as u64));
+
+    let new = root.path().join("replacement.txt");
+    std::fs::write(&new, text.replace("start", "LATER")).unwrap();
+    let modified = path.metadata().unwrap().modified().unwrap();
+    std::fs::File::open(&new)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    std::fs::rename(new, path).unwrap();
+    assert_eq!(find("late")[0].context_after, ["end"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn matching_every_line_keeps_one_copy_for_unrelated_queries() {
+    let root = tempfile::tempdir().unwrap();
+    let data = "Controller\n".repeat(512);
+    std::fs::write(root.path().join("dense.txt"), &data).unwrap();
+    let picker = unindexed_picker(&root);
+    let options = GrepSearchOptions {
+        mode: GrepMode::PlainText,
+        max_matches_per_file: 512,
+        page_limit: usize::MAX,
+        ..Default::default()
+    };
+    for (query, count) in [("Controller", 512), ("Absent", 0), ("troller", 512)] {
+        let result = picker.grep(&parse_grep_query(query), &options);
+        assert_eq!(result.matches.len(), count);
+        assert_eq!(cached(&picker), (1, data.len() as u64));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn concurrent_literal_searches_charge_only_the_surviving_entry() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("shared.txt");
+    let rows = crate::constants::FRESH_MMAP_THRESHOLD as usize / 4;
+    let data = format!("{}Alpha\nBeta\nBetaTail\n", "pad\n".repeat(rows));
+    std::fs::write(&path, data).unwrap();
+    let mut picker = unindexed_picker(&root);
+    let check = |word: &str, expected| {
+        let options = GrepSearchOptions {
+            mode: GrepMode::PlainText,
+            max_matches_per_file: 0,
+            ..Default::default()
+        };
+        let result = picker.grep(&parse_grep_query(word), &options);
+        assert_eq!(result.matches.len(), expected);
+        for hit in result.matches {
+            assert!(hit.line_content.starts_with(word));
+        }
+    };
+    check("Missing", 0);
+    std::thread::scope(|scope| {
+        for (word, hits) in [("Beta", 2), ("BetaTail", 1), ("Alpha", 1), ("Missing", 0)] {
+            scope.spawn(move || {
+                for _ in 0..16 {
+                    check(word, hits);
+                }
+            });
+        }
+    });
+    check("Alpha", 1);
+    assert_eq!(cached(&picker), (1, 6));
+    picker.handle_create_or_modify(&path).unwrap();
+    assert_eq!(cached(&picker), (0, 0));
+}
+
+#[cfg(unix)]
+#[test]
+fn partial_literal_results_must_cover_the_current_query_and_limit() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("matches.txt");
+    let row = format!("{:<127}\n", "RegularHit");
+    let rows = 1996;
+    let data = format!(
+        "{}{:<127}\nLastRecord\n",
+        row.repeat(rows - 1),
+        "RegularHitTail"
+    );
+    let query = parse_grep_query("RegularHit");
+    for cap in [3, 200] {
+        std::fs::write(&path, &data).unwrap();
+        let mut picker = unindexed_picker(&root);
+        let mut options = GrepSearchOptions {
+            mode: GrepMode::PlainText,
+            max_matches_per_file: cap,
+            page_limit: usize::MAX,
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            let result = picker.grep(&query, &options);
+            assert_eq!(result.matches.len(), cap);
+            let last = &result.matches[cap - 1];
+            assert_eq!(last.line_number, cap as u64);
+            assert_eq!(last.byte_offset, ((cap - 1) * row.len()) as u64);
+        }
+        assert_eq!(cached(&picker), (1, (cap * row.len()) as u64));
+        for (limit, expected) in [(cap + 600, cap + 600), (0, rows)] {
+            options.max_matches_per_file = limit;
+            assert_eq!(picker.grep(&query, &options).matches.len(), expected);
+            assert_eq!(cached(&picker), (1, (expected * row.len()) as u64));
+        }
+        let tail = picker.grep(&parse_grep_query("LastRecord"), &options);
+        assert_eq!(tail.matches[0].byte_offset, (rows * row.len()) as u64);
+        assert_eq!(cached(&picker), (1, 11));
+
+        options.max_matches_per_file = cap;
+        assert_eq!(picker.grep(&query, &options).matches.len(), cap);
+        let narrow = picker.grep(&parse_grep_query("RegularHitTail"), &options);
+        assert_eq!(narrow.matches.len(), 1);
+        assert_eq!(narrow.matches[0].line_number, rows as u64);
+        assert_eq!(
+            narrow.matches[0].byte_offset,
+            ((rows - 1) * row.len()) as u64
+        );
+        assert_eq!(picker.grep(&query, &options).matches.len(), cap);
+        std::fs::write(&path, data.replace("RegularHit", "NoMoreHits")).unwrap();
+        assert!(picker.grep(&query, &options).matches.is_empty());
+        picker.handle_create_or_modify(&path).unwrap();
+        assert_eq!(cached(&picker), (0, 0));
+    }
+
+    // The last candidate fits as context. Its own following line does not.
+    std::fs::write(&path, &data).unwrap();
+    let mut picker = unindexed_picker(&root);
+    let budget = (rows * row.len()) as u64;
+    picker
+        .set_cache_budget(crate::types::ContentCacheBudget::from_overrides(1, budget, 0).unwrap());
+    let mut options = GrepSearchOptions {
+        max_matches_per_file: rows - 1,
+        page_limit: usize::MAX,
+        after_context: 1,
+        ..Default::default()
+    };
+    assert_eq!(picker.grep(&query, &options).matches.len(), rows - 1);
+    assert_eq!(cached(&picker), (1, budget));
+    options.max_matches_per_file = 1;
+    let hits = picker
+        .grep(&parse_grep_query("RegularHitTail"), &options)
+        .matches;
+    assert_eq!(hits[0].context_after, ["LastRecord"]);
+
+    options.mode = GrepMode::Regex;
+    options.after_context = 0;
+    // The hit fits in the last scan, even though all the candidates would not.
+    std::fs::write(&path, format!("{data}{}", row.repeat(100))).unwrap();
+    let mut picker = unindexed_picker(&root);
+    let budget = (2048 * row.len()) as u64;
+    picker
+        .set_cache_budget(crate::types::ContentCacheBudget::from_overrides(1, budget, 0).unwrap());
+    for (word, expected) in [
+        ("RegularHit.*Tail", 1),
+        ("RegularHit.*[TZ][ab][ij][lm]", 2048),
+    ] {
+        let hits = picker.grep(&parse_grep_query(word), &options).matches;
+        assert_eq!(hits[0].line_number, rows as u64);
+        assert_eq!(cached(&picker), (1, (row.len() * expected) as u64));
+    }
+    let hits = picker
+        .grep(&parse_grep_query("RegularHit.+"), &options)
+        .matches;
+    assert_eq!(hits[0].line_number, 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn cached_lines_keep_their_positions_as_a_literal_grows() {
+    let root = tempfile::tempdir().unwrap();
+    let line = "No match here\r\n";
+    let gap = line.repeat(7000);
+    let mut data = String::new();
+    let mut offsets = Vec::new();
+    for name in ["Pear", "Pearl", "Peach", "Peanut", "Pearl"] {
+        data.push_str(&gap);
+        offsets.push(data.len() as u64);
+        data.push_str(name);
+        data.push_str("\r\n");
+    }
+    std::fs::write(root.path().join("fruit.txt"), data).unwrap();
+    let mut picker = unindexed_picker(&root);
+    let mut options = GrepSearchOptions {
+        mode: GrepMode::PlainText,
+        max_matches_per_file: 0,
+        ..Default::default()
+    };
+    for (pattern, limit, positions) in [
+        ("Pea", 0, &[0, 1, 2, 3, 4][..]),
+        ("Pear", 2, &[0, 1]),
+        ("Pearl", 0, &[1, 4]),
+        ("Peanuts", 0, &[]),
+        ("Pea", 0, &[0, 1, 2, 3, 4]),
+    ] {
+        options.max_matches_per_file = limit;
+        let result = picker.grep(&parse_grep_query(pattern), &options);
+        assert_eq!(result.matches.len(), positions.len());
+        for (hit, &i) in result.matches.iter().zip(positions) {
+            assert_eq!(hit.byte_offset, offsets[i]);
+            assert_eq!(hit.line_number, (i as u64 + 1) * 7001);
+        }
+        assert_eq!(cached(&picker), (1, 35));
+    }
+    assert!(picker.remove_file_by_path(root.path().join("fruit.txt")));
+    assert_eq!(cached(&picker), (0, 0));
+}
+
+#[cfg(unix)]
+#[test]
+fn cached_lines_cover_a_more_specific_term_anywhere_in_the_word() {
+    let root = tempfile::tempdir().unwrap();
+    let hits = "FooBar\nFOOBAR\nbar!\n";
+    let data = format!("{}{hits}", "padding\n".repeat(500));
+    std::fs::write(root.path().join("words.txt"), data).unwrap();
+    let picker = unindexed_picker(&root);
+    for (word, expected) in [
+        ("bar", 3),
+        ("FooBar", 1),
+        ("foobar", 2),
+        ("oBar", 1),
+        ("bar!", 1),
+    ] {
+        let result = picker.grep(&parse_grep_query(word), &GrepSearchOptions::default());
+        assert_eq!(result.matches.len(), expected, "{word}");
+        assert_eq!(cached(&picker), (1, hits.len() as u64));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn regex_prefilter_preserves_file_anchors_and_alternatives() {
+    let root = tempfile::tempdir().unwrap();
+    let mut data = format!("{}Controller1\nController2\ntail\n", "pad\n".repeat(700));
+    data.push_str(&"x".repeat(8 * 1024 - data.len()));
+    let path = root.path().join("words.txt");
+    std::fs::write(&path, &data).unwrap();
+    let options = GrepSearchOptions {
+        mode: GrepMode::Regex,
+        max_matches_per_file: 0,
+        ..Default::default()
+    };
+    let count = |picker: &FilePicker, pattern: &str| {
+        picker
+            .grep(&parse_grep_query(pattern), &options)
+            .matches
+            .len()
+    };
+
+    let picker = unindexed_picker(&root);
+    assert_eq!(count(&picker, "Controller[12]"), 2);
+    assert_eq!(cached(&picker), (1, data.len() as u64));
+
+    std::fs::write(&path, data + "x").unwrap();
+    let picker = unindexed_picker(&root);
+    assert_eq!(count(&picker, "Controller[12]"), 2);
+    assert_eq!(cached(&picker), (1, 24));
+    assert_eq!(count(&picker, r"\AController[12]"), 0);
+    assert_eq!(count(&picker, r"Controller[12]\n\z"), 0);
+    assert_eq!(count(&picker, r"^Controller[12]$"), 2);
+
+    let picker = unindexed_picker(&root);
+    assert_eq!(count(&picker, r"\AAbsent[0-9]+"), 0);
+    assert_eq!(cached(&picker), (1, 4));
+    assert_eq!(count(&picker, r"(?-m)^Controller.*"), 0);
+    assert_eq!(cached(&picker), (1, 4));
+    assert_eq!(count(&picker, r"\Apad.*"), 700);
+
+    let picker = unindexed_picker(&root);
+    assert_eq!(count(&picker, r"Other\s+Word"), 0);
+    assert_eq!(cached(&picker), (1, 0));
+    assert_eq!(count(&picker, "Other[0-9]+"), 0);
+    assert_eq!(cached(&picker), (1, 0));
+    assert_eq!(count(&picker, "Absent|Controller[12]"), 2);
+    assert_eq!(count(&picker, "(?i)conTrolLer[12]"), 2);
+
+    // Regex queries skip rare pairs. Keep Controller in two of three files.
+    let size = std::fs::copy(&path, root.path().join("copy.txt")).unwrap();
+    std::fs::write(root.path().join("other.txt"), "unrelated").unwrap();
+    let mut picker = unindexed_picker(&root);
+    index_fixture(&mut picker);
+    assert_eq!(count(&picker, r"\AController[12]"), 0);
+    assert_eq!(cached(&picker), (2, 8));
+    assert_eq!(count(&picker, r"Controller(?:Z)?$"), 0);
+    assert_eq!(cached(&picker), (2, 2 * size));
+    assert_eq!(count(&picker, r"^Controller[12]$"), 4);
+}
+
+#[cfg(unix)]
+#[test]
+fn file_anchor_misses_require_a_complete_current_first_line() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("words.txt");
+    let data = format!("none\r\nword\n{}\n", "z".repeat(2048));
+    std::fs::write(&path, &data).unwrap();
+    let options = GrepSearchOptions {
+        mode: GrepMode::Regex,
+        after_context: 1,
+        max_matches_per_file: 1,
+        ..Default::default()
+    };
+    let picker = unindexed_picker(&root);
+    let query = parse_grep_query(r"\Aword.*");
+    assert!(picker.grep(&query, &options).matches.is_empty());
+    assert_eq!(cached(&picker), (1, 6));
+
+    let new = root.path().join("replacement.txt");
+    std::fs::write(&new, data.replacen("none", "word", 1)).unwrap();
+    std::fs::rename(&new, &path).unwrap();
+    let hits = picker.grep(&query, &options).matches;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].context_after, ["word"]);
+
+    let query = parse_grep_query(r"\A.*word");
+    for suffix in ["", "\nend"] {
+        std::fs::write(&path, format!("{}word{suffix}", "z".repeat(2048))).unwrap();
+        let picker = unindexed_picker(&root);
+        assert_eq!(picker.grep(&query, &options).matches.len(), 1);
+    }
+
+    let mut first = "z".repeat(8191);
+    let tail = "z".repeat(1024 * 1024);
+    std::fs::write(&path, format!("{first}\nword\n{tail}")).unwrap();
+    let picker = unindexed_picker(&root);
+    assert!(picker.grep(&query, &options).matches.is_empty());
+    assert_eq!(cached(&picker), (1, 8192));
+
+    first.push('z');
+    std::fs::write(&path, format!("{first}word\n{tail}")).unwrap();
+    let picker = unindexed_picker(&root);
+    assert_eq!(picker.grep(&query, &options).matches.len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn regex_classes_cannot_match_across_omitted_lines() {
+    let root = tempfile::tempdir().unwrap();
+    let mut data = "padding\n".repeat(1200);
+    data.push_str("import\nskip\n{open}\nimport\t{\r\nimport\n{\nimport {");
+    std::fs::write(root.path().join("code.txt"), data).unwrap();
+    let picker = unindexed_picker(&root);
+    let options = GrepSearchOptions {
+        mode: GrepMode::Regex,
+        max_matches_per_file: 0,
+        ..Default::default()
+    };
+    for pattern in [r"import\s+\{", r"import[^a-z]+\{", r"import(?s:.+)\{"] {
+        let query = parse_grep_query(pattern);
+        let result = picker.grep(&query, &options);
+        let lines: Vec<_> = result.matches.iter().map(|m| m.line_number).collect();
+        assert_eq!(lines, [1204, 1207], "{pattern}");
+        assert_eq!(cached(&picker), (1, 7 + 10 + 7 + 8));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn regex_boundaries_still_apply_to_cached_literal_lines() {
+    let root = tempfile::tempdir().unwrap();
+    let data = format!(
+        "{}FooBar\r\n#Foo\nFoo\r\nFoo\nFoo",
+        "padding\n".repeat(10_000)
+    );
+    std::fs::write(root.path().join("words.txt"), data).unwrap();
+    let picker = unindexed_picker(&root);
+    let mut options = GrepSearchOptions {
+        mode: GrepMode::Regex,
+        max_matches_per_file: 1,
+        ..Default::default()
+    };
+    for (pattern, cap, lines) in [
+        ("Foo", 1, &[1][..]),
+        (r"\bFoo\b", 1, &[2]),
+        (r"^Foo$", 0, &[4, 5]),
+        (r"^Foo", 0, &[1, 3, 4, 5]),
+        (r"Foo$", 0, &[2, 4, 5]),
+        (r"\bfoo\b", 0, &[2, 3, 4, 5]),
+        (r"\BFoo", 0, &[]),
+        (r"Foo\B", 0, &[1]),
+        (r"^Foo(Bar)?\r?$", 0, &[1, 3, 4, 5]),
+    ] {
+        options.max_matches_per_file = cap;
+        let result = picker.grep(&parse_grep_query(pattern), &options);
+        let actual: Vec<_> = result
+            .matches
+            .iter()
+            .map(|hit| hit.line_number - 10_000)
+            .collect();
+        assert_eq!(actual, lines, "{pattern}");
+    }
+}
+
+#[test]
+fn sparse_literal_hits_keep_absolute_offsets_and_context_as_the_query_grows() {
+    let root = tempfile::tempdir().unwrap();
+    let prefix = "before\r\n".repeat(40_000);
+    let line = "雪 UniqueByte and UniqueBytes aAaAa";
+    std::fs::write(
+        root.path().join("sparse.txt"),
+        format!("{prefix}{line}\r\nafter\n"),
+    )
+    .unwrap();
+    let picker = unindexed_picker(&root);
+    let mut options = GrepSearchOptions {
+        mode: GrepMode::PlainText,
+        casing: Some(Casing::Sensitive),
+        ..Default::default()
+    };
+    for needle in ["Unique", "UniqueByte", "UniqueBytes"] {
+        let result = picker.grep(&parse_grep_query(needle), &options);
+        assert_eq!(result.matches.len(), 1);
+        let hit = &result.matches[0];
+        assert_eq!(hit.byte_offset, prefix.len() as u64);
+        assert_eq!(hit.line_number, 40_001);
+        assert_eq!(hit.line_content, line);
+        assert_eq!(hit.col, line.find(needle).unwrap());
+        assert_eq!(hit.match_byte_offsets.len(), line.matches(needle).count());
+    }
+    assert!(
+        picker
+            .grep(&parse_grep_query("UniqueBytesZ"), &options)
+            .matches
+            .is_empty()
+    );
+    let regex = GrepSearchOptions {
+        mode: GrepMode::Regex,
+        casing: Some(Casing::Insensitive),
+        ..Default::default()
+    };
+    let result = picker.grep(&parse_grep_query("aaa"), &regex);
+    let col = line.find("aAaAa").unwrap() as u32;
+    assert_eq!(result.matches.len(), 1);
+    assert_eq!(result.matches[0].line_number, 40_001);
+    assert_eq!(result.matches[0].byte_offset, prefix.len() as u64);
+    assert_eq!(
+        result.matches[0].match_byte_offsets.as_slice(),
+        &[(col, col + 3)]
+    );
+    #[cfg(unix)]
+    assert_eq!(cached(&picker), (1, (line.len() + 2) as u64));
+
+    let wildcard = picker.grep(&parse_grep_query("Uniq.eBytes"), &regex);
+    assert_eq!(wildcard.matches.len(), 1);
+
+    options.before_context = 1;
+    options.after_context = 1;
+    let result = picker.grep(&parse_grep_query("UniqueByte"), &options);
+    assert_eq!(result.matches[0].context_before, ["before"]);
+    assert_eq!(result.matches[0].context_after, ["after"]);
+    #[cfg(unix)]
+    assert_eq!(cached(&picker), (1, (8 + line.len() + 2 + 6) as u64));
+    options.before_context = 2;
+    let result = picker.grep(&parse_grep_query("UniqueBytes"), &options);
+    assert_eq!(result.matches[0].context_before, ["before", "before"]);
+    assert_eq!(result.matches[0].context_after, ["after"]);
+    assert_eq!(result.matches[0].byte_offset, prefix.len() as u64);
+}
+
+#[test]
+fn context_limits_can_exceed_the_available_text() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("short.txt"), "left\r\ncenter\nright").unwrap();
+    let picker = unindexed_picker(&root);
+    let options = GrepSearchOptions {
+        before_context: usize::MAX,
+        after_context: usize::MAX,
+        ..Default::default()
+    };
+    let hits = picker.grep(&parse_grep_query("center"), &options).matches;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].context_before, ["left"]);
+    assert_eq!(hits[0].context_after, ["right"]);
+}
+
+#[test]
+fn context_across_read_windows_uses_the_original_neighbours() {
+    let root = tempfile::tempdir().unwrap();
+    let data = format!(
+        "{}near1\nnear2\nnext\n",
+        "a\n".repeat((1024 * 1024 - 6) / 2)
+    );
+    std::fs::write(root.path().join("near.txt"), data).unwrap();
+    let options = GrepSearchOptions {
+        before_context: 1,
+        after_context: 1,
+        max_matches_per_file: 0,
+        ..Default::default()
+    };
+    let picker = unindexed_picker(&root);
+    for _ in 0..2 {
+        let hits = picker.grep(&parse_grep_query("near"), &options).matches;
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].context_before, ["a"]);
+        assert_eq!(hits[0].context_after, ["near2"]);
+        assert_eq!(hits[1].context_before, ["near1"]);
+        assert_eq!(hits[1].context_after, ["next"]);
+    }
+}
+
+#[test]
+fn large_tail_files_keep_rank_and_allow_resuming_after_cancellation() {
+    let root = tempfile::tempdir().unwrap();
+    let mut data = vec![b'x'; crate::constants::MAX_INDEXABLE_FILE_SIZE + 1];
+    data[..7].copy_from_slice(b"needle\n");
+    std::fs::write(root.path().join("small.txt"), b"needle\n").unwrap();
+    std::fs::write(root.path().join("medium.txt"), b"needle!\n").unwrap();
+    let path = root.path().join("large.txt");
+    std::fs::write(&path, &data).unwrap();
+    let mut picker = unindexed_picker(&root);
+    // Put the large file last and rank the other two in descending size order.
+    for i in 0..3 {
+        let (_, file) = picker.get_file_mut(i).unwrap();
+        file.modification_frecency_score = 0;
+        file.access_frecency_score = i16::try_from(file.size).unwrap_or(0);
+    }
+    let mut options = GrepSearchOptions {
+        mode: GrepMode::PlainText,
+        casing: Some(Casing::Sensitive),
+        ..Default::default()
+    };
+    let missing = parse_grep_query("updated");
+    assert!(picker.grep(&missing, &options).matches.is_empty());
+    data[7..15].copy_from_slice(b"updated\n");
+    let modified = path.metadata().unwrap().modified().unwrap();
+    let replacement = root.path().join("replacement.txt");
+    let mut output = std::fs::File::create(&replacement).unwrap();
+    output.write_all(&data).unwrap();
+    output.set_modified(modified).unwrap();
+    drop(output);
+    std::fs::rename(replacement, path).unwrap();
+    assert_eq!(picker.grep(&missing, &options).matches.len(), 1);
+    let uppercase = parse_grep_query("Needle");
+    assert!(picker.grep(&uppercase, &options).matches.is_empty());
+    options.casing = Some(Casing::Insensitive);
+    assert_eq!(picker.grep(&uppercase, &options).matches.len(), 3);
+    let query = parse_grep_query("needle");
+    let result = picker.grep(&query, &options);
+    assert_eq!(result.files.len(), 3);
+    for (i, name) in ["medium.txt", "small.txt", "large.txt"].iter().enumerate() {
+        assert_eq!(result.files[i].file_name(&picker), *name);
+        assert_eq!(result.matches[i].file_index, i);
+    }
+    options.page_limit = 2;
+    let page = picker.grep(&query, &options);
+    assert_eq!(page.matches.len(), 2);
+    assert_eq!(page.files[1].file_name(&picker), "small.txt");
+    assert_eq!(page.next_file_offset, 2);
+
+    options.abort_signal = Some(std::sync::Arc::new(AtomicBool::new(true)));
+    let first = picker.grep(&query, &options);
+    assert_eq!(first.matches.len(), 1);
+    assert_eq!(first.files[0].file_name(&picker), "medium.txt");
+    assert_eq!(first.next_file_offset, 1);
+    options.file_offset = first.next_file_offset;
+    options.abort_signal = None;
+    let remaining = picker.grep(&query, &options);
+    assert_eq!(remaining.matches.len(), 2);
+    assert_eq!(remaining.files[0].file_name(&picker), "small.txt");
+    assert_eq!(remaining.files[1].file_name(&picker), "large.txt");
+    assert_eq!(remaining.next_file_offset, 0);
+}
+
+#[test]
 fn highlights_and_context_keep_byte_positions_across_modes() {
     let root = tempfile::tempdir().unwrap();
     let prefix = "before\r\n\r\n";
-    let line = "λ aAaAa 🦀";
-    let source = format!("{prefix}{line}\r\nnext\r\nlast");
+    let mut source = format!("{prefix}λ aAaAa 🦀").into_bytes();
+    source.extend_from_slice(b"\xff\r\nnext\r\nlast\xe2\x82");
     std::fs::write(root.path().join("match.txt"), source).unwrap();
-    let mut picker = FilePicker::new(FilePickerOptions {
-        base_path: root.path().to_string_lossy().into_owned(),
-        enable_content_indexing: false,
-        watch: false,
-        ..Default::default()
-    })
-    .unwrap();
-    picker.collect_files().unwrap();
+    let picker = unindexed_picker(&root);
 
     for mode in [Some(GrepMode::PlainText), Some(GrepMode::Regex), None] {
         let options = GrepSearchOptions {
@@ -39,11 +923,11 @@ fn highlights_and_context_keep_byte_positions_across_modes() {
         assert_eq!(result.matches.len(), 1, "{mode:?}");
         let hit = &result.matches[0];
         assert_eq!(hit.line_number, 3);
-        assert_eq!(hit.line_content, line);
+        assert_eq!(hit.line_content, "λ aAaAa 🦀\u{fffd}");
         assert_eq!(hit.byte_offset, prefix.len() as u64);
         assert_eq!(hit.col, 3);
         assert_eq!(hit.context_before, ["before", ""]);
-        assert_eq!(hit.context_after, ["next", "last"]);
+        assert_eq!(hit.context_after, ["next", "last\u{fffd}"]);
         let expected: &[(u32, u32)] = if mode == Some(GrepMode::PlainText) {
             &[(3, 6), (4, 7), (5, 8)]
         } else {
@@ -81,13 +965,7 @@ fn invalid_regex_error_survives_empty_literal_prefilter() {
     assert!(before.matches.is_empty());
     assert!(before.regex_fallback_error.is_some());
 
-    let builder = BigramIndexBuilder::new(picker.get_files().len());
-    let skip = BigramIndexBuilder::new(picker.get_files().len());
-    for (index, file) in picker.get_files().iter().enumerate() {
-        let content = std::fs::read(root.path().join(file.relative_path(&picker))).unwrap();
-        builder.add_file_content(&skip, index, &content);
-    }
-    picker.set_bigram_index(builder.compress(None));
+    index_fixture(&mut picker);
     let after = picker.grep(&query, &options);
     assert!(after.matches.is_empty());
     assert_eq!(after.total_files_searched, 0);
@@ -96,12 +974,21 @@ fn invalid_regex_error_survives_empty_literal_prefilter() {
 
 #[test]
 fn sparse_matches_after_empty_batches_preserve_pagination() {
+    // The same 512 candidates exercise both small-tree and selective batching.
+    for total in [512, 1536] {
+        check_sparse_pages(total);
+    }
+}
+
+fn check_sparse_pages(total: usize) {
     let root = tempfile::tempdir().unwrap();
-    for index in 0..1536 {
+    for index in 0..total {
         let extension = if index < 512 { "rs" } else { "png" };
         let path = root.path().join(format!("file_{index}.{extension}"));
         let content = if [32, 100, 180, 240].contains(&index) {
             "needle\n"
+        } else if index == 479 {
+            "early\n"
         } else {
             "ordinary content\n"
         };
@@ -112,7 +999,8 @@ fn sparse_matches_after_empty_batches_preserve_pagination() {
             .open(path)
             .unwrap()
             .set_times(std::fs::FileTimes::new().set_modified(
-                std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000 + index),
+                std::time::UNIX_EPOCH
+                    + std::time::Duration::from_secs(1_700_000_000 + index as u64),
             ))
             .unwrap();
     }
@@ -123,6 +1011,35 @@ fn sparse_matches_after_empty_batches_preserve_pagination() {
     })
     .unwrap();
     picker.collect_files().unwrap();
+
+    #[cfg(unix)]
+    if total == 512 {
+        // On one worker, missing the first 12 files used to schedule the entire remaining tree.
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let options = GrepSearchOptions {
+            mode: GrepMode::PlainText,
+            page_limit: 1,
+            ..Default::default()
+        };
+        let page = pool.install(|| {
+            let ctx = GrepContext {
+                picker: &picker,
+                arenas: crate::index::layers::LayerViews::uniform(picker.arena_base_ptr()),
+                overlay: None,
+                abort_signal: &AtomicBool::new(false),
+            };
+            grep_search(ctx, &parse_grep_query("early"), &options)
+        });
+        assert_eq!(page.next_file_offset, 33);
+        let cached = picker
+            .cache_budget()
+            .cached_count
+            .load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(cached, page.next_file_offset);
+    }
 
     for mode in [GrepMode::PlainText, GrepMode::Regex] {
         let query = parse_grep_query("needle *.rs");
@@ -140,19 +1057,23 @@ fn sparse_matches_after_empty_batches_preserve_pagination() {
         assert_eq!(expected.len(), 4);
         assert_eq!(result.filtered_file_count, 512);
 
-        options.page_limit = 1;
-        let mut actual = Vec::new();
-        loop {
-            let page = picker.grep(&query, &options);
-            actual.extend(page.files.iter().map(|file| file.relative_path(&picker)));
-            assert_eq!(page.total_files, 1536);
-            if page.next_file_offset == 0 {
-                break;
+        for limit in [1, 3] {
+            options.page_limit = limit;
+            options.file_offset = 0;
+            let mut actual = Vec::new();
+            loop {
+                let page = picker.grep(&query, &options);
+                assert!(page.files.len() <= limit);
+                actual.extend(page.files.iter().map(|file| file.relative_path(&picker)));
+                assert_eq!(page.total_files, total);
+                if page.next_file_offset == 0 {
+                    break;
+                }
+                assert!(page.next_file_offset > options.file_offset);
+                options.file_offset = page.next_file_offset;
             }
-            assert!(page.next_file_offset > options.file_offset);
-            options.file_offset = page.next_file_offset;
+            assert_eq!(actual, expected);
         }
-        assert_eq!(actual, expected);
     }
 }
 
@@ -457,6 +1378,59 @@ fn definition_line_limit_uses_source_bytes_before_display_changes() {
 }
 
 #[test]
+fn multiline_plain_text_includes_only_the_requested_rows() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join("rows.txt"),
+        "before\n  head\nmid\ntail\nend\nlast",
+    )
+    .unwrap();
+    let picker = unindexed_picker(&root);
+    let query = parse_grep_query(r"head\nmid\ntail");
+    for after in [0, 1, 3] {
+        let options = GrepSearchOptions {
+            mode: GrepMode::PlainText,
+            after_context: after,
+            ..Default::default()
+        };
+        let hits = picker.grep(&query, &options).matches;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].line_number, 2);
+        assert_eq!(hits[0].match_byte_offsets.as_slice(), [(2, 6)]);
+        let count = if after == 0 { 2 } else { after };
+        assert_eq!(hits[0].context_after, ["mid", "tail", "end"][..count]);
+    }
+}
+
+#[test]
+fn multiline_regex_context_keeps_match_rows_before_following_rows() {
+    let root = tempfile::tempdir().unwrap();
+    let text = "first\r\n\r\nhead\r\nmid\r\ntail\r\nnext\nlast";
+    std::fs::write(root.path().join("rows.txt"), text).unwrap();
+    let picker = unindexed_picker(&root);
+    let query = parse_grep_query(r"head\r?\nmid\r?\ntail");
+    for context in 0..=2 {
+        let options = GrepSearchOptions {
+            mode: GrepMode::Regex,
+            before_context: context,
+            after_context: context,
+            ..Default::default()
+        };
+        let hits = picker.grep(&query, &options).matches;
+        assert_eq!(hits.len(), 1);
+        let hit = &hits[0];
+        assert_eq!(hit.line_content, "head");
+        assert_eq!(hit.line_number, 3);
+        assert_eq!(hit.match_byte_offsets.as_slice(), &[(0, 4)]);
+        assert_eq!(hit.context_before, ["first", ""][2 - context..]);
+        assert_eq!(
+            hit.context_after,
+            ["mid", "tail", "next", "last"][..2 + context]
+        );
+    }
+}
+
+#[test]
 fn definition_line_limit_counts_only_the_first_multiline_regex_line() {
     let root = tempfile::tempdir().unwrap();
     for length in [256, 257, 1024] {
@@ -496,35 +1470,28 @@ fn definition_line_limit_counts_only_the_first_multiline_regex_line() {
 
 #[test]
 fn test_replace_newline_escapes() {
-    // Single \n → multiline: replaced with a real newline at byte 3
-    assert_eq!(
-        replace_newline_escapes("foo\\nbar"),
-        Some(("foo\nbar".to_string(), 3))
-    );
-    // \\n → escaped backslash + literal n, NOT multiline
-    // (this is what the user types when grepping Rust source with `\\nvim`)
-    assert_eq!(replace_newline_escapes("foo\\\\nvim-data"), None);
-    // Real-world: source file has literal \\AppData\\Local\\nvim-data
-    // (double backslash in the file, so user types double backslash)
-    assert_eq!(
-        replace_newline_escapes(r#"format!("{}\\AppData\\Local\\nvim-data","#),
-        None
-    );
-    // No \n at all
-    assert_eq!(replace_newline_escapes("hello world"), None);
-    // \\\\n → even number of backslashes before n → NOT multiline
-    assert_eq!(replace_newline_escapes("foo\\\\\\\\nbar"), None);
-    // \\\n → 3 backslashes: first two pair up, third + n = \n → multiline,
-    // newline lands after "foo" + 2 kept backslashes = byte 5
-    assert_eq!(
-        replace_newline_escapes("foo\\\\\\nbar"),
-        Some(("foo\\\\\nbar".to_string(), 5))
-    );
-    // Position is for the FIRST newline when there are several
-    assert_eq!(
-        replace_newline_escapes("a\\nb\\nc"),
-        Some(("a\nb\nc".to_string(), 1))
-    );
+    for text in [
+        "",
+        "hello world",
+        r"foo\\nvim-data",
+        r"foo\\\\nbar",
+        r#"format!("{}\\AppData\\Local\\nvim-data","#,
+    ] {
+        assert_eq!(replace_newline_escapes(text), None);
+    }
+    // The first newline offset is in bytes, even after multibyte text and escaped slashes.
+    for (text, output, first) in [
+        (r"\n", "\n", 0),
+        (r"foo\nbar", "foo\nbar", 3),
+        (r"foo\\\nbar", "foo\\\\\nbar", 5),
+        (r"a\nb\nc", "a\nb\nc", 1),
+        (r"é\\n\n文\n", "é\\\\n\n文\n", 5),
+    ] {
+        assert_eq!(
+            replace_newline_escapes(text),
+            Some((output.to_string(), first))
+        );
+    }
 }
 
 #[test]
@@ -1327,4 +2294,84 @@ fn unwatched_search_notices_atomic_replacement_with_the_same_size_and_mtime() {
     std::fs::rename(replacement, path).unwrap();
     assert_eq!(count("before"), 0);
     assert_eq!(count("after"), 1);
+}
+
+fn index_fixture(picker: &mut FilePicker) {
+    let builder = BigramIndexBuilder::new(picker.get_files().len());
+    let skip = BigramIndexBuilder::new(picker.get_files().len());
+    for (index, file) in picker.get_files().iter().enumerate() {
+        let content = std::fs::read(picker.base_path().join(file.relative_path(&*picker))).unwrap();
+        builder.add_file_content(&skip, index, &content);
+    }
+    picker.set_bigram_index(builder.compress(None));
+}
+
+fn unindexed_picker(root: &tempfile::TempDir) -> FilePicker {
+    let mut picker = FilePicker::new(FilePickerOptions {
+        base_path: root.path().to_string_lossy().into_owned(),
+        enable_content_indexing: false,
+        watch: false,
+        ..Default::default()
+    })
+    .unwrap();
+    picker.collect_files().unwrap();
+    picker
+}
+
+#[cfg(unix)]
+fn cached(picker: &FilePicker) -> (usize, u64) {
+    use std::sync::atomic::Ordering;
+    let budget = picker.cache_budget();
+    (
+        budget.cached_count.load(Ordering::Relaxed),
+        budget.cached_bytes.load(Ordering::Relaxed),
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn minified_files_only_reuse_matches_inside_real_fragments() {
+    use crate::types::ContentCacheBudget;
+    let root = tempfile::tempdir().unwrap();
+    let mut data = vec![b'x'; 2 * 1024 * 1024 + 2];
+    data[..11].copy_from_slice(b"X test test");
+    data[512] = b'Q';
+    let at = 96 * 1024 - 3;
+    data[at..at + 8].copy_from_slice(b"LongWord");
+    data[at + 8..at + 11].copy_from_slice(b"End");
+    data.last_chunk_mut::<2>().unwrap().copy_from_slice(b"\r\n");
+    let path = root.path().join("min.js");
+    std::fs::write(&path, &data).unwrap();
+    let mut picker = unindexed_picker(&root);
+    picker.set_cache_budget(ContentCacheBudget::from_overrides(1, 1024, 0).unwrap());
+    let options = GrepSearchOptions {
+        casing: Some(Casing::Sensitive),
+        max_file_size: data.len() as u64,
+        max_matches_per_file: 1,
+        ..Default::default()
+    };
+    let run = |term: &str| picker.grep(&parse_grep_query(term), &options).matches;
+    let display = str::from_utf8(&data[..512]).unwrap();
+    for query in ["LongWord", "LongWord", "Word"] {
+        let hits = run(query);
+        assert_eq!(hits.len(), 1);
+        let hit = &hits[0];
+        assert_eq!((hit.line_number, hit.byte_offset, hit.col), (1, 0, 0));
+        assert_eq!(hit.line_content, display);
+        assert!(hit.match_byte_offsets.is_empty());
+        assert_eq!(cached(&picker), (1, 513 + 8));
+    }
+    let visible = run("test");
+    assert_eq!(visible[0].col, 2);
+    assert_eq!(visible[0].match_byte_offsets.as_slice(), &[(2, 6), (7, 11)]);
+    assert_eq!(cached(&picker), (1, 513 + 8));
+    assert!(run("QLongWord").is_empty());
+    assert_eq!(run("LongWordEnd").len(), 1);
+    assert!(run("longword").is_empty());
+    assert_eq!(run("LongWord").len(), 1);
+    data[at] = b'_';
+    let replacement = root.path().join("changed");
+    std::fs::write(&replacement, data).unwrap();
+    std::fs::rename(replacement, path).unwrap();
+    assert!(run("LongWord").is_empty());
 }
