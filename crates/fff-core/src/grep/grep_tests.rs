@@ -162,6 +162,14 @@ fn smart_case_reuses_candidates_and_checks_the_original_spelling() {
         assert_eq!(lines, expected, "{word}");
         assert_eq!(cached(&picker), (1, 21));
     }
+
+    let options = GrepSearchOptions {
+        smart_case: false,
+        ..Default::default()
+    };
+    let result = picker.grep(&parse_grep_query("needle"), &options);
+    assert_eq!(result.matches.len(), 1);
+    assert_eq!(result.matches[0].line_number, 601);
 }
 
 #[cfg(unix)]
@@ -1072,22 +1080,12 @@ fn check_sparse_pages(total: usize) {
     #[cfg(unix)]
     if total == 512 {
         // On one worker, missing the first 12 files used to schedule the entire remaining tree.
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(1)
-            .build()
-            .unwrap();
         let options = GrepSearchOptions {
             mode: GrepMode::PlainText,
             page_limit: 1,
             ..Default::default()
         };
-        let page = pool.install(|| {
-            let ctx = GrepContext {
-                picker: &picker,
-                arenas: crate::index::layers::LayerViews::uniform(picker.arena_base_ptr()),
-                overlay: None,
-                abort_signal: &AtomicBool::new(false),
-            };
+        let page = on_one_worker(&picker, |ctx| {
             grep_search(ctx, &parse_grep_query("early"), &options)
         });
         assert_eq!(page.next_file_offset, 33);
@@ -1239,37 +1237,177 @@ fn definition_only_keeps_empty_scopes_while_usage_only_retries() {
 }
 
 #[test]
+fn deadlines_resume_after_a_completed_file_and_allow_one_plain_hit() {
+    use super::grep::{FileSearch, perform_grep};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let root = tempfile::tempdir().unwrap();
+    for i in 0..24 {
+        std::fs::write(root.path().join(format!("{i}.txt")), "a").unwrap();
+    }
+    let picker = unindexed_picker(&root);
+    on_one_worker(&picker, |ctx| {
+        let hit = grep_search(ctx, &parse_grep_query("a"), &GrepSearchOptions::default())
+            .matches
+            .pop()
+            .unwrap();
+        for (strategy, enforce, ms, hits) in [
+            (FileSearch::WholeFile, false, 1, 0),
+            (FileSearch::WholeFile, false, 1, 1),
+            (FileSearch::WholeFile, false, 1, 2),
+            (FileSearch::WholeFile, true, 1, 0),
+            (FileSearch::Fuzzy, false, 1, 0),
+            (FileSearch::Fuzzy, true, u64::MAX, 0),
+        ] {
+            let fuzzy = matches!(strategy, FileSearch::Fuzzy);
+            let options = GrepSearchOptions {
+                enforce_time_budget: enforce,
+                time_budget_ms: ms,
+                file_offset: 2,
+                ..Default::default()
+            };
+            let (mut files, count) =
+                prefilter::prefilter_files(picker.get_files(), &[], None, 0, &options, ctx.arenas);
+            let visits = AtomicUsize::new(0);
+            let result = perform_grep(&mut files, &options, ctx, count, strategy, |_, _| {
+                let i = visits.fetch_add(1, Ordering::Relaxed);
+                if i == 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(3));
+                }
+                if i < hits {
+                    vec![hit.clone()]
+                } else {
+                    Vec::new()
+                }
+            });
+            let n = visits.into_inner();
+            assert_eq!(result.matches.len(), hits);
+            assert_eq!(result.total_files_searched, n);
+            if ms > 1 || !(fuzzy || enforce || hits > 1) {
+                assert_eq!(n, 22);
+                assert_eq!(result.next_file_offset, 0);
+            } else {
+                if fuzzy {
+                    assert_eq!(n, 1);
+                } else {
+                    assert!((2..22).contains(&n));
+                }
+                assert_eq!(result.next_file_offset, n + 2);
+            }
+        }
+    });
+}
+
+#[test]
 fn pagination_keeps_unreturned_files_before_abort() {
     let file = crate::types::FileItem::new_raw(0, 1, 0, None, false);
-    for (page_limit, next_offset) in [(1, 11), (2, 12), (10, 13)] {
+    let counts = [0, 1, 0, 3, 2, 0, 1];
+    let hit = GrepMatch {
+        file_index: usize::MAX,
+        line_number: 1,
+        col: 4,
+        byte_offset: 0,
+        line_content: "\u{2003}\tneedle".into(),
+        match_byte_offsets: smallvec::smallvec![(2, 4), (4, 10)],
+        fuzzy_score: None,
+        is_definition: false,
+        context_before: vec![" before".into()],
+        context_after: vec!["\tafter".into()],
+    };
+
+    for stop in 1..=counts.len() {
+        for page_limit in [0, 1, 2, 4, 5, 7, usize::MAX] {
+            let options = GrepSearchOptions {
+                file_offset: 10,
+                page_limit,
+                trim_whitespace: true,
+                ..Default::default()
+            };
+            let mut cursor = 0;
+            let mut hits = Vec::new();
+            let mut files = 0;
+            while cursor < stop && hits.len() < page_limit.max(1) {
+                let n = counts[cursor];
+                hits.extend(std::iter::repeat_n(files, n));
+                files += usize::from(n > 0);
+                cursor += 1;
+            }
+            let mut result = GrepResult::empty(17, 17);
+            for start in (0..counts.len()).step_by(3) {
+                let batch = counts
+                    .iter()
+                    .enumerate()
+                    .skip(start)
+                    .take(3)
+                    .filter(|(_, n)| **n > 0)
+                    .map(|(i, &n)| (i, &file, vec![hit.clone(); n]))
+                    .collect();
+                let skipped = if stop <= start + 3 { stop } else { usize::MAX };
+                if result.append_batch(batch, &options, counts.len(), skipped) {
+                    break;
+                }
+            }
+            let next = if cursor < counts.len() {
+                10 + cursor
+            } else {
+                0
+            };
+            assert_eq!(result.next_file_offset, next);
+            assert_eq!(result.files_with_matches, files);
+            assert_eq!(result.files.len(), files);
+            assert_eq!(result.matches.len(), hits.len());
+            for (m, index) in result.matches.iter().zip(hits) {
+                assert_eq!(m.file_index, index);
+                assert_eq!(m.line_content, "needle");
+                assert_eq!(m.col, 0);
+                assert_eq!(&m.match_byte_offsets[..], &[(0, 0), (0, 6)]);
+                assert_eq!(m.context_before, ["before"]);
+                assert_eq!(m.context_after, ["after"]);
+            }
+        }
+    }
+
+    // Neither a full page nor an abort should reserve space for a discarded file.
+    for (page_limit, first_skipped) in [(1, 2), (usize::MAX, 1)] {
         let options = GrepSearchOptions {
-            file_offset: 10,
             page_limit,
-            classify_definitions: DefinitionMode::DefinitionOnly,
             ..Default::default()
         };
-        let results = (0..3)
-            .map(|idx| {
-                let matched = GrepMatch {
-                    file_index: 0,
-                    line_number: 1,
-                    col: 3,
-                    byte_offset: 0,
-                    line_content: "fn needle() {}".into(),
-                    match_byte_offsets: smallvec::smallvec![(3, 9)],
-                    fuzzy_score: Some(100),
-                    is_definition: true,
-                    context_before: Vec::new(),
-                    context_after: Vec::new(),
-                };
-                (idx, &file, vec![matched])
-            })
-            .collect();
-        let mut result = GrepResult::empty(15, 15);
-        assert!(result.append_batch(results, &options, 5, 3));
-        assert_eq!(result.matches.len(), page_limit.min(3));
-        assert_eq!(result.next_file_offset, next_offset);
+        let mut result = GrepResult::default();
+        let batch = vec![
+            (0, &file, vec![hit.clone()]),
+            (1, &file, vec![hit.clone(); 64]),
+        ];
+        assert!(result.append_batch(batch, &options, 2, first_skipped));
+        assert_eq!(result.matches.len(), 1);
+        assert!(result.matches.capacity() < 64);
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_empty_filtered_page_bounds_the_literal_retry_probe() {
+    let root = tempfile::tempdir().unwrap();
+    for name in ["a.rs", "b.rs", "c.rs"] {
+        std::fs::write(root.path().join(name), "fn Needle() {}\n").unwrap();
+    }
+    let picker = unindexed_picker(&root);
+    let query = parse_grep_query("Needle *.rs");
+    on_one_worker(&picker, |ctx| {
+        for (mode, reads) in [
+            (DefinitionMode::DefinitionOnly, 0),
+            (DefinitionMode::UsageOnly, 1),
+        ] {
+            let options = GrepSearchOptions {
+                file_offset: 3,
+                classify_definitions: mode,
+                ..Default::default()
+            };
+            let result = grep_search(ctx, &query, &options);
+            assert!(!result.literal_fallback && result.matches.is_empty());
+            assert_eq!(cached(&picker).0, reads);
+        }
+    });
 }
 
 #[test]
@@ -2583,6 +2721,25 @@ fn index_fixture(picker: &mut FilePicker) {
         builder.add_file_content(&skip, index, &content);
     }
     picker.set_bigram_index(builder.compress(None));
+}
+
+fn on_one_worker<'a, T: Send>(
+    picker: &'a FilePicker,
+    run: impl FnOnce(GrepContext<'a, '_>) -> T + Send,
+) -> T {
+    // FilePicker::grep enters the shared search pool, even inside another pool.
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap()
+        .install(|| {
+            run(GrepContext {
+                picker,
+                arenas: crate::index::layers::LayerViews::uniform(picker.arena_base_ptr()),
+                overlay: None,
+                abort_signal: &AtomicBool::new(false),
+            })
+        })
 }
 
 fn unindexed_picker(root: &tempfile::TempDir) -> FilePicker {

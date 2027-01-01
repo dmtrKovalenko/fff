@@ -325,19 +325,17 @@ fn grep_search_parsed<'a>(
     } else {
         FileSearch::WholeFile
     };
-    let worker_regex = thread_local::ThreadLocal::new();
+    let finder = &finder;
     let mut result = perform_grep(
         &mut files_to_search,
         options,
         ctx,
         filtered_file_count,
         strategy,
-        |file, file_bytes| {
+        move |file, file_bytes| {
             let state = SinkState::new(file, options, after_context);
             match regex {
                 Some(ref re) => {
-                    // Share the compiled pattern, with a separate scratch buffer per worker.
-                    let re = worker_regex.get_or(|| re.clone());
                     let regex_matcher = RegexMatcher {
                         regex: re,
                         is_multiline,
@@ -351,10 +349,10 @@ fn grep_search_parsed<'a>(
                 None => {
                     let mut sink = PlainTextSink {
                         state,
-                        finder: &finder,
+                        finder,
                         multiline_segment_len,
                     };
-                    if let Err(e) = searcher.search_slice(&finder, file_bytes, &mut sink) {
+                    if let Err(e) = searcher.search_slice(finder, file_bytes, &mut sink) {
                         tracing::error!(error = %e, "Grep (plain text) search failed");
                     }
                     sink.state.matches
@@ -433,7 +431,7 @@ pub(super) fn perform_grep<'a>(
     ctx: GrepContext<'a, '_>,
     filtered_file_count: usize,
     strategy: FileSearch<'_>,
-    search_file: impl FnMut(&FileItem, &[u8]) -> Vec<GrepMatch> + Sync + Clone,
+    search_file: impl FnMut(&FileItem, &[u8]) -> Vec<GrepMatch> + Send + Sync + Clone,
 ) -> GrepResult<'a> {
     let count = files_to_search.len();
     let total_files = ctx.picker.live_file_count();
@@ -478,8 +476,8 @@ pub(super) fn perform_grep<'a>(
             ctx.picker.bigram_index().is_some(),
         )
     });
-    let readers = thread_local::ThreadLocal::new();
-    let small = count <= FIRST_RANKED && !selective && !fuzzy;
+    let states = thread_local::ThreadLocal::new();
+    let small = count <= FIRST_RANKED && !selective;
     let workers = rayon::current_num_threads();
     let base_chunk = workers * if small { 4 } else { 8 };
     // Limit speculative work when a selective filter leaves expensive fuzzy candidates.
@@ -496,19 +494,19 @@ pub(super) fn perform_grep<'a>(
     let mut start = 0;
     while start < count {
         let end = (start + chunk_size).min(count);
+        debug_assert!(end > start, "each grep batch must advance the cursor");
         let chunk = files_to_search.batch(start..end);
         let budget = time_budget
             .filter(|_| fuzzy || options.enforce_time_budget || result.matches.len() > 1);
-        // Start large tail files early. Restore the ranked order before applying the page limit.
+        // Start large tail files early, preserving directory locality within each size band.
+        const LARGE: u64 = crate::constants::MAX_INDEXABLE_FILE_SIZE as u64;
         let order = (workers > 1
             && time_budget.is_none()
             && (!selective || chunk.len() <= 2 * workers)
-            && chunk
-                .last()
-                .is_some_and(|file| file.size >= crate::constants::MAX_INDEXABLE_FILE_SIZE as u64))
+            && chunk.last().is_some_and(|file| file.size >= LARGE))
         .then(|| {
             let mut indices: Vec<_> = (0..chunk.len()).collect();
-            indices.sort_unstable_by_key(|&i| std::cmp::Reverse(chunk[i].size));
+            indices.sort_by_key(|&i| std::cmp::Reverse(chunk[i].size / LARGE));
             indices
         });
         let next = AtomicUsize::new(0);
@@ -516,15 +514,12 @@ pub(super) fn perform_grep<'a>(
             .into_par_iter()
             .map_init(
                 || {
-                    (
-                        search_file.clone(),
-                        readers
-                            .get_or(|| std::cell::RefCell::new(files.reader(required_byte)))
-                            .borrow_mut(),
-                        result.matches.len(),
-                    )
+                    let state = states.get_or(|| {
+                        std::cell::RefCell::new((files.reader(required_byte), search_file.clone()))
+                    });
+                    (state.borrow_mut(), result.matches.len())
                 },
-                |(search, reader, found), i| {
+                |(state, found), i| {
                     let local_idx = order
                         .as_ref()
                         .map_or(i, |indices| indices[next.fetch_add(1, Ordering::Relaxed)]);
@@ -542,6 +537,7 @@ pub(super) fn perform_grep<'a>(
                         first_skipped.fetch_min(idx, Ordering::Relaxed);
                         return None;
                     }
+                    let (reader, search) = &mut **state;
                     let matches = reader.search(
                         file,
                         ctx.arenas.get(file.layer_id()),
@@ -579,9 +575,11 @@ pub(super) fn perform_grep<'a>(
         }
 
         // Grow gradually so a few misses cannot schedule the entire tree.
-        let shrink = (selective || small) && result.matches.len() >= options.page_limit / 4;
+        let shrink = (selective || small) && result.matches.len() >= options.page_limit / 2;
         chunk_size = if found && shrink {
             base_chunk
+        } else if small && fuzzy {
+            chunk_size + base_chunk
         } else {
             (chunk_size * 2).min(max_chunk)
         };
