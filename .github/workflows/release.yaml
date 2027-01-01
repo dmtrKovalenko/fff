@@ -114,10 +114,27 @@ jobs:
         if: contains(matrix.os, 'ubuntu')
         run: cargo install cargo-zigbuild
 
-      - name: Build for Linux
-        if: contains(matrix.os, 'ubuntu') && !contains(matrix.target, 'android')
+      - name: Build for Linux (glibc)
+        if: endsWith(matrix.target, '-linux-gnu')
         run: |
-          cargo zigbuild --profile ci --target ${{ matrix.zigbuild_target || matrix.target }} -p fff-nvim --no-default-features --features zlob,gitoxide
+          target="${{ matrix.target }}"
+          # LuaJIT unwinds Lua errors through mlua. Zig's private libunwind can crash on a libgcc frame.
+          if [[ "$target" == aarch64-* ]]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y libgcc-s1-arm64-cross
+            libgcc=/usr/aarch64-linux-gnu/lib/libgcc_s.so.1
+          else
+            libgcc=$(gcc -print-file-name=libgcc_s.so.1)
+          fi
+          cargo-zigbuild rustc --locked --profile ci --target ${{ matrix.zigbuild_target }} \
+            -p fff-nvim --lib --no-default-features --features zlob,gitoxide -- -C "link-arg=$libgcc"
+          readelf -W --dyn-syms "${{ matrix.artifact_name }}" | grep -F 'UND _Unwind_GetLanguageSpecificData@GCC_'
+          mv "${{ matrix.artifact_name }}" "$target.${{ matrix.ext }}"
+
+      - name: Build for Linux (musl)
+        if: endsWith(matrix.target, '-linux-musl')
+        run: |
+          cargo zigbuild --profile ci --target ${{ matrix.target }} -p fff-nvim --no-default-features --features zlob,gitoxide
           mv "${{ matrix.artifact_name }}" "${{ matrix.target }}.${{ matrix.ext }}"
 
       - name: Build for Android (Termux)
