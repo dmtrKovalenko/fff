@@ -1702,7 +1702,8 @@ impl FilePicker {
         }
     }
 
-    pub(crate) fn set_bigram_index(&mut self, index: BigramFilter) {
+    pub(crate) fn set_bigram_index(&mut self, index: impl Into<Arc<BigramFilter>>) {
+        let index = index.into();
         self.ensure_bigram_overlay();
         if !index.incomplete.is_empty()
             && let Some(overlay) = &self.sync_data.bigram_overlay
@@ -1717,7 +1718,7 @@ impl FilePicker {
                 }
             }
         }
-        self.sync_data.bigram_index = Some(Arc::new(index));
+        self.sync_data.bigram_index = Some(index);
     }
 
     fn ensure_bigram_overlay(&mut self) {
@@ -2867,6 +2868,7 @@ mod tests {
                 picker.arena_base_ptr(),
                 crate::parallelism::indexing_pool(),
                 picker.follows_symlinks(),
+                false,
             );
             picker.set_bigram_index(index);
             assert_eq!(picker.grep(&query, &opts).files_with_matches, 1);
@@ -2924,6 +2926,7 @@ mod tests {
             picker.arena_base_ptr(),
             crate::parallelism::indexing_pool(),
             picker.follows_symlinks(),
+            false,
         );
         let path = picker.base_path().join("a.txt");
         std::fs::write(&path, "changed").unwrap();

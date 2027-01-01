@@ -64,7 +64,13 @@ jobs:
         env:
           RUSTC_WRAPPER: sccache
         # fff-python requires full python o3 machinery which is very slow
-        run: cargo test --locked --no-default-features --features zlob --workspace --exclude fff-nvim --exclude fff-python
+        run: cargo test --locked --no-default-features --features zlob,fff-rg/pcre2 --workspace --exclude fff-nvim --exclude fff-python
+
+      - name: Compare FFF with stock ripgrep and check filter mutations
+        if: runner.os == 'Linux'
+        env:
+          RUSTC_WRAPPER: sccache
+        run: python3 -B crates/fff-rg/checks mutants --fff target/debug/fff-rg --steps 16 --corpus crates/fff-core/src
 
       - name: Check Neovim's gitoxide-only build
         if: matrix.os == 'ubuntu-latest'

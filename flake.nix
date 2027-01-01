@@ -53,13 +53,14 @@
         commonArgs = {
           pname = cargoToml.package.name;
           version = cargoToml.package.version;
-          # Cargo sources plus the MCP instructions that fff-mcp embeds with include_str!.
+          # Keep the embedded MCP instructions and the CLI's upstream sources.
           src = pkgs.lib.cleanSourceWith {
             src = ./.;
             name = "source";
             filter =
               path: type:
               pkgs.lib.hasSuffix "/crates/fff-mcp/src/instructions.md" path
+              || pkgs.lib.hasInfix "/crates/fff-rg/vendor/" path
               || craneLib.filterCargoSources path type;
           };
           strictDeps = true;

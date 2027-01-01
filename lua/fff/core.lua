@@ -17,6 +17,13 @@ local state = {
 local function setup_global_autocmds(config)
   local group = vim.api.nvim_create_augroup('fff_file_tracking', { clear = true })
 
+  if vim.env.FFF_RG_SHARE == '1' then
+    vim.api.nvim_create_autocmd('VimLeave', {
+      group = group,
+      callback = function() pcall(fuzzy.cleanup_file_picker) end,
+    })
+  end
+
   if config.frecency.enabled then
     vim.api.nvim_create_autocmd({ 'BufEnter' }, {
       group = group,

@@ -1,10 +1,9 @@
-use crate::constants::MAX_INDEXABLE_FILE_SIZE;
 use ahash::AHashMap;
 use rayon::iter::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator};
 use rayon::slice::ParallelSlice;
 use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::index::ColumnSlab;
 use crate::{FileItem, constants};
@@ -593,6 +592,8 @@ impl BigramIndexBuilder {
             populated,
             skip_index: None,
             incomplete: Box::default(),
+            #[cfg(unix)]
+            share: None,
         }
     }
 }
@@ -685,6 +686,8 @@ pub struct BigramFilter {
     /// false positives.
     skip_index: Option<Box<BigramFilter>>,
     pub(crate) incomplete: Box<[(usize, u64)]>,
+    #[cfg(unix)]
+    pub(crate) share: Option<crate::rg::Host>,
 }
 
 /// SIMD-friendly bitwise AND of two equal-length bitsets.
@@ -943,6 +946,8 @@ impl BigramFilter {
             populated,
             skip_index: None,
             incomplete: Box::default(),
+            #[cfg(unix)]
+            share: None,
         }
     }
 }
@@ -1185,7 +1190,8 @@ pub(crate) fn build_bigram_index(
     arena: crate::simd_path::ArenaPtr,
     pool: &rayon::ThreadPool,
     follow_symlinks: bool,
-) -> BigramFilter {
+    share: bool,
+) -> Arc<BigramFilter> {
     let builder = BigramIndexBuilder::new(files.len());
     let skip_builder = BigramIndexBuilder::new(files.len());
 
@@ -1194,6 +1200,10 @@ pub(crate) fn build_bigram_index(
     #[cfg(not(unix))]
     let base_dir = None;
     let incomplete = parking_lot::Mutex::new(Vec::new());
+    #[cfg(unix)]
+    let share = share && files.len() <= crate::rg::MAX_FILES;
+    #[cfg(unix)]
+    let versions = share.then(|| parking_lot::Mutex::new(Vec::with_capacity(files.len())));
 
     // Use thread-local buffers because the watcher can invalidate cached mappings.
     pool.install(|| {
@@ -1202,6 +1212,8 @@ pub(crate) fn build_bigram_index(
             .enumerate()
             .for_each(|(chunk_idx, chunk)| {
                 let base_idx = chunk_idx * BIGRAM_CHUNK_FILES;
+                #[cfg(unix)]
+                let mut entries = Vec::new();
                 CHUNK_BUF.with_borrow_mut(|buffers| {
                     let [consec, skip] = buffers;
                     let chunk_words = BIGRAM_CHUNK_FILES / 64;
@@ -1223,28 +1235,15 @@ pub(crate) fn build_bigram_index(
 
                         READ_BUF.with(|read_cell| {
                             let mut buf = read_cell.borrow_mut();
-                            let result = if file.size_needs_stat() {
-                                file.read_current_file(
-                                    arena,
-                                    base_path,
-                                    base_dir.as_ref(),
-                                    follow_symlinks,
-                                    MAX_INDEXABLE_FILE_SIZE as u64,
-                                    &mut buf,
-                                )
-                                .map(|()| buf.as_slice())
-                                .ok_or(file.size)
-                            } else {
-                                let want = (file.size as usize).min(MAX_INDEXABLE_FILE_SIZE);
-                                if buf.len() < want {
-                                    buf.resize(want, 0);
-                                }
-                                let bytes = &mut buf[..want];
-                                file.read_for_index(base_path, arena, base_dir.as_ref(), bytes)
-                                    .map(|()| &*bytes)
-                            };
-                            let bytes = match result {
-                                Ok(bytes) => bytes,
+                            let (bytes, _metadata) = match file.read_for_index(
+                                base_path,
+                                arena,
+                                base_dir.as_ref(),
+                                follow_symlinks,
+                                share,
+                                &mut buf,
+                            ) {
+                                Ok(read) => read,
                                 Err(size) => {
                                     incomplete.lock().push((base_idx + offset, size));
                                     return;
@@ -1256,6 +1255,14 @@ pub(crate) fn build_bigram_index(
                                 && builder.add_file_content_to(&skip_builder, offset, bytes, bases)
                             {
                                 populated += 1;
+                                #[cfg(unix)]
+                                if let Some(version) =
+                                    _metadata.as_ref().and_then(crate::rg::version)
+                                    && !bytes.starts_with(b"\xff\xfe")
+                                    && !bytes.starts_with(b"\xfe\xff")
+                                {
+                                    entries.push(crate::rg::entry(version, base_idx + offset));
+                                }
                             }
                         });
                     }
@@ -1271,6 +1278,10 @@ pub(crate) fn build_bigram_index(
                             .fetch_add(populated, Ordering::Relaxed);
                     }
                 });
+                #[cfg(unix)]
+                if let Some(versions) = &versions {
+                    versions.lock().extend(entries);
+                }
             });
     });
 
@@ -1281,7 +1292,11 @@ pub(crate) fn build_bigram_index(
     index.set_skip_index(skip_index);
     index.incomplete = incomplete.into_inner().into_boxed_slice();
 
-    index
+    #[cfg(unix)]
+    if let Some(versions) = versions {
+        return crate::rg::publish(base_path, index, versions.into_inner());
+    }
+    Arc::new(index)
 }
 
 #[tracing::instrument(skip_all, name = "Sniffing Large Files Binary", level = tracing::Level::DEBUG)]
@@ -1830,6 +1845,7 @@ mod tests {
             base,
             store.as_arena_ptr(),
             &crate::parallelism::BACKGROUND_THREAD_POOL,
+            false,
             false,
         );
         let reference = BigramIndexBuilder::new(files.len());

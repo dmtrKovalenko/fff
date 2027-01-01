@@ -33,6 +33,94 @@ fff is MIT and open source forever. Development is supported by:
 
 Pick what you are interested in:
 
+<details id="command-line">
+<summary>
+<h2>Command line</h2>
+</summary>
+
+`fff-rg` is a standalone build of [ripgrep 16.0.0](https://github.com/BurntSushi/ripgrep/tree/16.0.0) with optional FFF search features. Run `make build-cli` and put `target/release/fff-rg` on your `PATH`. You don't need an installed copy of `rg`.
+
+```sh
+fff-rg -n -g '*.rs' 'fn .*search' src
+fff-rg --files --hidden
+cat README.md | fff-rg -i search
+fff-rg --help          # ripgrep options
+fff-rg --fff-help      # FFF options
+```
+
+By default, a search walks the requested paths on demand. It never builds an index or starts a background process. Ripgrep handles arguments, configuration, ignore rules, stdin, printing and exit codes.
+
+### Use as `rg` in Codex or another harness
+
+`make build-rg` puts the same executable in `target/rg-shim/rg` (`rg.exe` on Windows). Pick the binary at each launch. The arguments, working directory and stdio stay the same.
+
+```rust
+let mut cmd = if use_fff {
+    picker.rg_command(&fff_rg)
+} else {
+    std::process::Command::new(&bundled_rg)
+};
+let status = cmd.args(args).status()?;
+```
+
+Use absolute binary paths and a `SharedFilePicker::with_rg_index()` with content indexing enabled. `rg_command` selects that picker's current socket without waiting for a lock or an index build. If the index is unavailable, the CLI reads the files on demand.
+
+For Codex `command/exec`, set `command[0]` to the replacement and `env.FFF_RG_SOCKET` to the path from `picker.rg_socket()`. For shell commands, put the replacement's directory first on the **child's** `PATH`. Pass an empty socket path when the picker isn't ready. An empty, stale or inaccessible socket forces an on-demand search. Leave the variable unset for automatic discovery.
+
+If the harness uses a fixed executable, set `FFF_RG=0` for a call to run the embedded ripgrep with all FFF options and index access disabled. No second executable or restart is needed.
+
+### Share a live index on Unix
+
+Start a host built from this version of FFF with content indexing enabled. Choose one of these commands.
+
+```sh
+FFF_RG_SHARE=1 nvim                    # open the FFF picker
+FFF_RG_SHARE=1 fff-mcp --content-indexing
+fff-rg --fff-serve .                   # dedicated foreground host, Ctrl-C to stop
+```
+
+Rust hosts can create a `SharedFilePicker::with_rg_index()` and set `FilePickerOptions::enable_content_indexing`. Clients discover ready pickers at the search root or a parent directory. Use `--debug` to see whether a picker helped or `--fff-no-index` to bypass discovery. Windows searches on demand.
+
+For eligible searches, the CLI sends a required part of the pattern to the picker. The picker returns a bitmap of possible matches and passes a read-only file descriptor over a private Unix socket. Ripgrep still walks the directory. A file is skipped only if its device, inode, size and timestamps match the indexed version. New or changed files, unavailable hosts, and queries that need a full scan fall back to ordinary reads. Use `--fff-no-index` on filesystems that don't reliably update change times.
+
+Both processes must run as the same user. Set `FFF_RG_DIR` on both to use a private absolute socket directory instead of `/tmp/fff-rg-<uid>`. Set `FFF_RG_NO_INDEX=1` to disable discovery for all searches.
+
+### Search declarations or retry a typo
+
+```sh
+fff-rg --fff-definitions -n FilePicker .
+fff-rg --fff-fuzzy-fallback --fff-definitions FilePikcer .
+```
+
+These options work with or without an index. `--fff-definitions` uses FFF's language rules to select matches on declared names in lines up to 256 bytes. `--fff-fuzzy-fallback` retries one ASCII identifier of 3–64 bytes only if the entire exact search returned no matches and no errors. Both options require a line-based search of files with the default regex engine. Fuzzy search reports at most one span in the first 512 bytes of each line and cannot retry stdin or modes that print on a miss, such as JSON.
+
+The [CLI source](./crates/fff-rg/) includes the published ripgrep crate and its [MIT license](./crates/fff-rg/vendor/LICENSE-MIT). The build checks the archive checksum and applies a [small patch](./crates/fff-rg/vendor/fff.patch) to the upstream driver and tests. `make test-cli` runs the bundled ripgrep suite and FFF integration tests.
+
+### Compare with stock ripgrep
+
+The [comparison tools](./crates/fff-rg/checks/) use Unix and Python 3.12+. They build a separate, unmodified ripgrep from the pinned crate and its lockfile. To use an installed ripgrep of the same version with PCRE2, pass `CLI_ARGS='--rg /path/to/rg'`.
+
+```sh
+make test-cli-parity    # edit a temporary tree while its picker stays live
+make test-cli-mutants   # also introduce deliberate bugs in temporary source copies
+make bench-cli         # compare warm searches on cached Rust sources
+
+make test-cli-parity CLI_ARGS='--seed 12345 --seeds 10 --steps 100'
+make test-cli-parity CLI_ARGS='--corpus .'   # check every path listed by rg
+make bench-cli CLI_ARGS='--corpus . --pattern FilePicker --pattern fn'
+make bench-cli CLI_ARGS='--sample 100 --trials 6'
+```
+
+The parity check compares indexed and on-demand searches with stock ripgrep after each edit. It checks NUL-delimited paths as bytes, including duplicates, plus ordered output, JSON records, diagnostics and exit codes. Only JSON timing fields are discarded. A failure reports the seed, edit, command and examples of missing or extra paths. The check requires evidence of pruning before and after the edits. Fuzzy fallback and declaration filtering are off because they change which matches to return.
+
+Add `--corpus DIR` to check a directory without editing it. The check compares `--files`, then matches the first byte of every nonempty listed file, including binaries. It also tries up to 64 printable byte pairs from the files and reports how many distinct paths turn up while the index skips other files. Keep the directory unchanged during the check. Use `--corpus` alone for the cached Rust sources. All edits still happen in a separate temporary tree.
+
+The mutation check builds one defective version at a time. A defect counts as detected only when the CLI returns different files. Crashes, build failures and undetected defects fail the check. Linux CI runs both checks.
+
+The benchmark reads the supplied corpus without editing it. It varies execution order, compares file lists on every run and reports index startup separately. `--sample N` draws one distinct ASCII identifier from each of N files listed by ripgrep. Each search must find the file it came from. The gain depends on how many reads the index avoids. `--files` uses ripgrep's own directory walk.
+
+</details>
+
 <details id="mcp-server">
 <summary>
 <h2>MCP server</h2>
@@ -1118,6 +1206,7 @@ If you are running one grep from a terminal, `rg` is still the right tool. If yo
 - `crates/fff-c` - C FFI used by every language binding.
 - `crates/fff-nvim` - Lua/mlua bindings for the Neovim plugin.
 - `crates/fff-mcp` - MCP server binary.
+- `crates/fff-rg` - Standalone ripgrep CLI with optional live index sharing.
 - `packages/fff-node` - Node.js SDK (`@ff-labs/fff-node`).
 - `packages/fff-bun` - Bun SDK (`@ff-labs/fff-bun`).
 - `packages/pi-fff` - pi extension (`@ff-labs/pi-fff`).

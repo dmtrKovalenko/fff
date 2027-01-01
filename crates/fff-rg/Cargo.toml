@@ -1,0 +1,49 @@
+[package]
+name = "fff-rg"
+version = "0.12.1"
+edition = "2024"
+license = "MIT"
+description = "Standalone ripgrep with optional access to live FFF indexes"
+publish = false
+
+[lints]
+workspace = true
+
+[features]
+default = ["ripgrep", "pcre2"]
+ripgrep = ["fff-search/ripgrep"]
+zlob = ["fff-search/zlob"]
+pcre2 = ["grep/pcre2"]
+
+[dependencies]
+fff-search = { path = "../fff-core", default-features = false, features = ["cli", "libgit2"] }
+anyhow = "1"
+bstr = "1"
+grep = "0.4.2"
+ignore = { workspace = true }
+lexopt = "0.3"
+log = "0.4"
+serde_json = "1"
+termcolor = "1.4"
+textwrap = { version = "0.16", default-features = false }
+
+[target.'cfg(unix)'.dependencies]
+ctrlc = { workspace = true, features = ["termination"] }
+regex-syntax.workspace = true
+
+[build-dependencies]
+diffy = "0.4"
+flate2 = "1"
+serde_json = "1"
+sha2 = "0.10"
+tar = { version = "0.4", default-features = false }
+
+[dev-dependencies]
+serde = "1"
+serde_derive = "1"
+walkdir = "2"
+tempfile = "3"
+proptest = { version = "1", default-features = false, features = ["std"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { version = "1", features = ["process"] }

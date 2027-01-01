@@ -46,7 +46,31 @@ sync-js-api-check:
 	exit $$status
 
 build: build-nvim
-	cargo build --release --workspace --exclude fff-nvim --no-default-features --features zlob
+	PCRE2_SYS_STATIC=1 cargo build --release --workspace --exclude fff-nvim --no-default-features --features zlob,fff-rg/pcre2
+
+.PHONY: build-cli build-rg test-cli test-cli-parity test-cli-mutants bench-cli
+build-cli:
+	PCRE2_SYS_STATIC=1 cargo build --locked --release -p fff-rg
+
+build-rg: build-cli
+	@dir="$${CARGO_TARGET_DIR:-target}$${CARGO_BUILD_TARGET:+/$$CARGO_BUILD_TARGET}"; \
+	ext=""; if [[ -f "$$dir/release/fff-rg.exe" ]]; then ext=".exe"; fi; \
+	mkdir -p "$$dir/rg-shim"; \
+	tmp=$$(mktemp "$$dir/rg-shim/.rg.XXXXXX"); \
+	trap 'rm -f "$$tmp"' EXIT; \
+	install -m 755 "$$dir/release/fff-rg$$ext" "$$tmp"; \
+	mv -f "$$tmp" "$$dir/rg-shim/rg$$ext"; \
+	echo "$$dir/rg-shim/rg$$ext"
+
+test-cli:
+	cargo test --locked -p fff-rg
+
+test-cli-parity: CLI_CHECK = parity
+test-cli-mutants: CLI_CHECK = mutants
+bench-cli: CLI_CHECK = bench
+test-cli-parity test-cli-mutants bench-cli: build-rg
+	python3 -B crates/fff-rg/checks $(CLI_CHECK) \
+		--fff "$${CARGO_TARGET_DIR:-target}$${CARGO_BUILD_TARGET:+/$$CARGO_BUILD_TARGET}/rg-shim/rg" $(CLI_ARGS)
 
 build-nvim:
 	cargo build --release -p fff-nvim --no-default-features --features $(NVIM_FEATURES)
@@ -88,7 +112,7 @@ test-setup:
 	fi
 
 test-rust:
-	cargo test --workspace --no-default-features --features zlob --exclude fff-nvim --exclude fff-python
+	cargo test --workspace --no-default-features --features zlob,fff-rg/pcre2 --exclude fff-nvim --exclude fff-python
 
 bench-search:
 	cargo bench -p fff-search --no-default-features --features zlob,libgit2 --bench fuzzy_search_bench -- $(BENCH_ARGS)

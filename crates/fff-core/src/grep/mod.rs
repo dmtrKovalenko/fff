@@ -21,6 +21,8 @@ mod classify;
 pub use classify::*;
 
 pub use definition_mode::DefinitionMode;
+#[cfg(feature = "cli")]
+pub use fuzzy_grep::FuzzyLineMatcher;
 pub(crate) use multi_pattern::multi_grep_search;
 pub use regex::has_regex_metacharacters;
 pub use types::*;

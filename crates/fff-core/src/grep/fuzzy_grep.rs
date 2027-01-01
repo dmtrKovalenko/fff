@@ -26,56 +26,7 @@ pub(super) fn fuzzy_grep_search<'a>(
     let base_dir = std::fs::File::open(base_path).ok();
     #[cfg(not(unix))]
     let base_dir = None;
-    // max_typos controls how many *needle* characters can be unmatched.
-    // A transposition (e.g. "shcema" -> "schema") costs ~1 typo with
-    // default gap penalties. We scale max_typos by needle length:
-    //   1-2 chars -> 0 typos (exact subsequence only)
-    //   3-5 chars -> 1 typo
-    //   6+  chars -> 2 typos
-    // Cap at 2: higher values (3+) let the SIMD prefilter pass lines
-    // missing key characters entirely (e.g. query "flvencodeX" matching
-    // lines without 'l' or 'v'). Quality comes from the post-match filters.
-    let max_typos = (grep_text.len() / 3).min(2);
-    let scoring = neo_frizbee::Scoring {
-        // Use default gap penalties. Higher values (e.g. 20) cause
-        // smith-waterman to prefer *dropping needle chars* over paying
-        // gap costs, which inflates the typo count and breaks
-        // transposition matching ("shcema" -> "schema" becomes 3 typos instead of 1)
-        exact_match_bonus: 100,
-        // gap_open_penalty: 4,
-        // gap_extend_penalty: 2,
-        prefix_bonus: 0,
-        capitalization_bonus: if case_insensitive { 0 } else { 4 },
-        ..neo_frizbee::Scoring::default()
-    };
-
-    let matcher = neo_frizbee::Matcher::new(
-        grep_text,
-        &neo_frizbee::Config {
-            // Use the real max_typos so frizbee's SIMD prefilter actually rejects non-matching lines (~2 SIMD instructions per line vs full SW scoring).
-            max_typos: Some(max_typos as u16),
-            sort: neo_frizbee::SortStrategy::Unsorted,
-            scoring,
-            ..Default::default()
-        },
-    );
-
-    // Minimum score threshold: 50% of a perfect contiguous match.
-    // With default scoring (match_score=12, matching_case_bonus=4 = 16/char),
-    // a transposition costs ~5 from a gap, keeping the score well above 50%
-    let perfect_score = (grep_text.len() as u16) * 16;
-    let min_score = (perfect_score * 50) / 100;
-
-    // Target identifiers are often longer than the query due to delimiters
-    // (e.g. query "flvencodepicture" -> "ff_flv_encode_picture_header" from ffmpeg)
-    // Allow 3x needle length to accommodate underscore/dot-separated names
-    let max_match_span = grep_text.len() * 3;
-    let needle_len = grep_text.len();
-
-    // Each delimiter (_, .) in the target creates a gap. A typical C/Rust
-    // identifier like "ff_flv_encode_picture_header" has 4-5 underscores.
-    // Scale generously so delimiter gaps don't reject valid matches.
-    let max_gaps = (needle_len / 3).max(2);
+    let matcher = FuzzyLineMatcher::new(grep_text, case_insensitive);
 
     // If a file doesn't contain enough distinct needle characters just skip it
     let needle_bytes = grep_text.as_bytes();
@@ -100,7 +51,7 @@ pub(super) fn fuzzy_grep_search<'a>(
         }
         seen.iter().filter(|&&v| v).count()
     };
-    let min_chars_required = unique_count.saturating_sub(max_typos);
+    let min_chars_required = unique_count.saturating_sub(matcher.max_typos);
 
     let time_budget = if options.time_budget_ms > 0 {
         Some(std::time::Duration::from_millis(options.time_budget_ms))
@@ -231,11 +182,11 @@ pub(super) fn fuzzy_grep_search<'a>(
                     }
 
                     // Single-pass: score + indices in one Smith-Waterman run per line (not parallel)
-                    let matches_with_indices = matcher.match_list_indices(&file_lines);
+                    let matches_with_indices = matcher.inner.match_list_indices(&file_lines);
                     let mut file_matches: Vec<GrepMatch> = Vec::new();
 
                     for mut match_indices in matches_with_indices {
-                        if match_indices.score < min_score {
+                        if usize::from(match_indices.score) < matcher.min_score {
                             continue;
                         }
 
@@ -253,6 +204,7 @@ pub(super) fn fuzzy_grep_search<'a>(
                         // If the line was truncated, re-compute indices on the shorter string.
                         if display_line.len() < raw_line.len() {
                             let Some(re_indices) = matcher
+                                .inner
                                 .match_list_indices(&[display_line])
                                 .into_iter()
                                 .next()
@@ -262,45 +214,8 @@ pub(super) fn fuzzy_grep_search<'a>(
                             match_indices = re_indices;
                         }
 
-                        match_indices.indices.sort_unstable();
-
-                        // Minimum matched chars: at least (needle_len - max_typos)
-                        // characters must appear. This is consistent with the typo
-                        // budget: each typo can drop one needle char from the alignment.
-                        let min_matched = needle_len.saturating_sub(max_typos).max(1);
-                        if match_indices.indices.len() < min_matched {
+                        if !matcher.accepts(&mut match_indices.indices) {
                             continue;
-                        }
-
-                        let indices = &match_indices.indices;
-
-                        if let (Some(&first), Some(&last)) = (indices.first(), indices.last()) {
-                            // reject widely scattered matches
-                            let span = (last - first + 1) as usize;
-                            if span > max_match_span {
-                                continue;
-                            }
-
-                            // Density check: matched chars / span must be dense enough.
-                            // Relaxed for perfect subsequence matches (all needle chars
-                            // present), slightly relaxed for typo matches to handle
-                            // delimiter-heavy targets
-                            // (e.g. "ff_flv_encode_picture_header" has span inflated by underscores w/ density ~68%)
-                            let density = (indices.len() * 100) / span;
-                            let min_density = if indices.len() >= needle_len {
-                                45 // Perfect subsequence relaxed (delimiters inflate span)
-                            } else {
-                                65 // Has typos filter out a long string
-                            };
-                            if density < min_density {
-                                continue;
-                            }
-
-                            // Gap count check: count discontinuities in the indices
-                            let gap_count = indices.windows(2).filter(|w| w[1] != w[0] + 1).count();
-                            if gap_count > max_gaps {
-                                continue;
-                            }
                         }
 
                         let (ln, bo) = line_meta[idx];
@@ -366,4 +281,73 @@ pub(super) fn fuzzy_grep_search<'a>(
         filtered_file_count,
         abort_resume,
     )
+}
+
+#[derive(Debug, Clone)]
+pub struct FuzzyLineMatcher {
+    inner: neo_frizbee::Matcher,
+    len: usize,
+    min_score: usize,
+    max_typos: usize,
+}
+
+impl FuzzyLineMatcher {
+    pub fn new(text: &str, case_insensitive: bool) -> Self {
+        let len = text.len();
+        let max_typos = (len / 3).min(2);
+        let inner = neo_frizbee::Matcher::new(
+            text,
+            &neo_frizbee::Config {
+                max_typos: Some(max_typos as u16),
+                sort: neo_frizbee::SortStrategy::Unsorted,
+                scoring: neo_frizbee::Scoring {
+                    exact_match_bonus: 100,
+                    prefix_bonus: 0,
+                    capitalization_bonus: if case_insensitive { 0 } else { 4 },
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        // Half the score of an exact contiguous match.
+        Self {
+            inner,
+            len,
+            max_typos,
+            min_score: len * 8,
+        }
+    }
+
+    #[cfg(feature = "cli")]
+    pub fn find(
+        &mut self,
+        line: &str,
+        definition: Option<&FileItem>,
+    ) -> Option<std::ops::Range<usize>> {
+        let display = &line[..truncate_display_bytes(line.as_bytes()).len()];
+        let mut hit = self.inner.match_one_indices(display, 0)?;
+        if usize::from(hit.score) < self.min_score || !self.accepts(&mut hit.indices) {
+            return None;
+        }
+        let ranges = char_indices_to_byte_offsets(display, &hit.indices);
+        if definition
+            .is_some_and(|file| !file.classify_definition_match(line.as_bytes(), &ranges, true))
+        {
+            return None;
+        }
+        Some(ranges.first()?.0 as usize..ranges.last()?.1 as usize)
+    }
+
+    fn accepts(&self, indices: &mut [u32]) -> bool {
+        if indices.len() < self.len.saturating_sub(self.max_typos).max(1) {
+            return false;
+        }
+        indices.sort_unstable();
+        let span = (indices[indices.len() - 1] - indices[0] + 1) as usize;
+        // Allow more gaps around delimiters if every query character matched.
+        let density = if indices.len() >= self.len { 45 } else { 65 };
+        span <= self.len * 3
+            && indices.len() * 100 / span >= density
+            && indices.windows(2).filter(|w| w[1] != w[0] + 1).count() <= (self.len / 3).max(2)
+    }
 }
