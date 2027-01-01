@@ -52,7 +52,7 @@ typedef struct FffResult {
    */
   bool success;
   /**
-   * Error message on failure. Null on success.
+   * Borrowed error message until `fff_free_result`. Null on success.
    */
   char *error;
   /**
@@ -77,17 +77,17 @@ typedef struct FffCreateOptions {
   /**
    * Directory to index (required, non-NULL).
    */
-  const char *base_path;
+  const char * base_path;
   /**
    * Frecency LMDB database path. NULL/empty to skip frecency tracking.
    */
-  const char *frecency_db_path;
+  const char * frecency_db_path;
   /**
    * Query history LMDB database path. NULL/empty to skip query tracking.
    */
-  const char *history_db_path;
+  const char * history_db_path;
   /**
-   * Pre-populate mmap caches for top-frecency files after the initial scan.
+   * Cache high-priority files and summaries of larger files during content indexing on Unix.
    */
   bool enable_mmap_cache;
   /**
@@ -105,12 +105,12 @@ typedef struct FffCreateOptions {
   /**
    * Tracing log file path. NULL/empty to skip log init.
    */
-  const char *log_file_path;
+  const char * log_file_path;
   /**
    * Log level: `"trace" | "debug" | "info" | "warn" | "error"`.
    * NULL/empty defaults to `"info"`. Ignored when `log_file_path` is unset.
    */
-  const char *log_level;
+  const char * log_level;
   /**
    * Content cache file-count cap. 0 = auto.
    */
@@ -140,7 +140,7 @@ typedef struct FffCreateOptions {
   /**
    * Additional newline-separated `.gitignore` rules. NULL for none. Requires zlob.
    */
-  const char *extra_ignore;
+  const char * extra_ignore;
   /**
    * Skip Git integration and Git ignore rules. Requires zlob.
    */
@@ -378,7 +378,7 @@ typedef struct FffMixedItem {
    */
   int64_t modification_frecency_score;
   /**
-   * Always 0 for directories
+   * For directories, equal to the access frecency score.
    */
   int64_t total_frecency_score;
   /**
@@ -488,9 +488,9 @@ typedef struct FffWatchOptions {
  * See `fff_create_instance_with`.
  */
 __attribute__((deprecated("Use fff_create_instance_with with a pointer to FffCreateOptions instead.")))
-struct FffResult *fff_create_instance(const char *base_path,
-                                      const char *frecency_db_path,
-                                      const char *history_db_path,
+struct FffResult *fff_create_instance(const char * base_path,
+                                      const char * frecency_db_path,
+                                      const char * history_db_path,
                                       bool _use_unsafe_no_lock,
                                       bool enable_mmap_cache,
                                       bool enable_content_indexing,
@@ -506,16 +506,16 @@ struct FffResult *fff_create_instance(const char *base_path,
  * See `fff_create_instance_with`.
  */
 __attribute__((deprecated("Use fff_create_instance_with with a pointer to FffCreateOptions instead.")))
-struct FffResult *fff_create_instance2(const char *base_path,
-                                       const char *frecency_db_path,
-                                       const char *history_db_path,
+struct FffResult *fff_create_instance2(const char * base_path,
+                                       const char * frecency_db_path,
+                                       const char * history_db_path,
                                        bool _use_unsafe_no_lock,
                                        bool enable_mmap_cache,
                                        bool enable_content_indexing,
                                        bool watch,
                                        bool ai_mode,
-                                       const char *log_file_path,
-                                       const char *log_level,
+                                       const char * log_file_path,
+                                       const char * log_level,
                                        uint64_t cache_budget_max_files,
                                        uint64_t cache_budget_max_bytes,
                                        uint64_t cache_budget_max_file_size);
@@ -533,9 +533,9 @@ struct FffResult *fff_create_instance_with(const struct FffCreateOptions *opts);
  * Destroy a file finder instance and free all its resources.
  *
  * ## Safety
- * `fff_handle` must be a valid pointer returned by `fff_create_instance`, or null (no-op).
+ * Pass a live instance once, after all other calls on it have returned, or null.
  */
-void fff_destroy(void *fff_handle);
+void fff_destroy(void * fff_handle);
 
 /**
  * Perform fuzzy search on indexed files.
@@ -548,9 +548,9 @@ void fff_destroy(void *fff_handle);
  * * `fff_handle` must be a valid instance pointer from `fff_create_instance`.
  * * `query` and `current_file` must be valid null-terminated UTF-8 strings or NULL.
  */
-struct FffResult *fff_search(void *fff_handle,
-                             const char *query,
-                             const char *current_file,
+struct FffResult *fff_search(void * fff_handle,
+                             const char * query,
+                             const char * current_file,
                              uint32_t max_threads,
                              uint32_t page_index,
                              uint32_t page_size,
@@ -568,9 +568,9 @@ struct FffResult *fff_search(void *fff_handle,
  * * `fff_handle` must be a valid instance pointer from `fff_create_instance`.
  * * `pattern` and `current_file` must be valid null-terminated UTF-8 strings or NULL.
  */
-struct FffResult *fff_glob(void *fff_handle,
-                           const char *pattern,
-                           const char *current_file,
+struct FffResult *fff_glob(void * fff_handle,
+                           const char * pattern,
+                           const char * current_file,
                            uint32_t max_threads,
                            uint32_t page_index,
                            uint32_t page_size);
@@ -585,9 +585,9 @@ struct FffResult *fff_glob(void *fff_handle,
  * * `fff_handle` must be a valid instance pointer from `fff_create_instance`.
  * * `query` and `current_file` must be valid null-terminated UTF-8 strings or NULL.
  */
-struct FffResult *fff_search_directories(void *fff_handle,
-                                         const char *query,
-                                         const char *current_file,
+struct FffResult *fff_search_directories(void * fff_handle,
+                                         const char * query,
+                                         const char * current_file,
                                          uint32_t max_threads,
                                          uint32_t page_index,
                                          uint32_t page_size);
@@ -602,9 +602,9 @@ struct FffResult *fff_search_directories(void *fff_handle,
  * * `fff_handle` must be a valid instance pointer from `fff_create_instance`.
  * * `query` and `current_file` must be valid null-terminated UTF-8 strings or NULL.
  */
-struct FffResult *fff_search_mixed(void *fff_handle,
-                                   const char *query,
-                                   const char *current_file,
+struct FffResult *fff_search_mixed(void * fff_handle,
+                                   const char * query,
+                                   const char * current_file,
                                    uint32_t max_threads,
                                    uint32_t page_index,
                                    uint32_t page_size,
@@ -625,8 +625,8 @@ struct FffResult *fff_search_mixed(void *fff_handle,
  * * `fff_handle` must be a valid instance pointer from `fff_create_instance`.
  * * `query` must be a valid null-terminated UTF-8 string.
  */
-struct FffResult *fff_live_grep(void *fff_handle,
-                                const char *query,
+struct FffResult *fff_live_grep(void * fff_handle,
+                                const char * query,
                                 uint8_t mode,
                                 uint64_t max_file_size,
                                 uint32_t max_matches_per_file,
@@ -645,8 +645,8 @@ struct FffResult *fff_live_grep(void *fff_handle,
  * ## Safety
  * Same as [`fff_live_grep`].
  */
-struct FffResult *fff_live_grep_ex(void *fff_handle,
-                                   const char *query,
+struct FffResult *fff_live_grep_ex(void * fff_handle,
+                                   const char * query,
                                    uint8_t mode,
                                    uint64_t max_file_size,
                                    uint32_t max_matches_per_file,
@@ -670,9 +670,9 @@ struct FffResult *fff_live_grep_ex(void *fff_handle,
  * * `fff_handle` must be a valid instance pointer from `fff_create_instance`.
  * * `patterns_joined` and `constraints` must be valid null-terminated UTF-8 or NULL.
  */
-struct FffResult *fff_multi_grep(void *fff_handle,
-                                 const char *patterns_joined,
-                                 const char *constraints,
+struct FffResult *fff_multi_grep(void * fff_handle,
+                                 const char * patterns_joined,
+                                 const char * constraints,
                                  uint64_t max_file_size,
                                  uint32_t max_matches_per_file,
                                  bool smart_case,
@@ -689,9 +689,9 @@ struct FffResult *fff_multi_grep(void *fff_handle,
  * ## Safety
  * Same as [`fff_multi_grep`].
  */
-struct FffResult *fff_multi_grep_ex(void *fff_handle,
-                                    const char *patterns_joined,
-                                    const char *constraints,
+struct FffResult *fff_multi_grep_ex(void * fff_handle,
+                                    const char * patterns_joined,
+                                    const char * constraints,
                                     uint64_t max_file_size,
                                     uint32_t max_matches_per_file,
                                     bool smart_case,
@@ -709,7 +709,7 @@ struct FffResult *fff_multi_grep_ex(void *fff_handle,
  * ## Safety
  * `fff_handle` must be a valid instance pointer from `fff_create_instance`.
  */
-struct FffResult *fff_scan_files(void *fff_handle);
+struct FffResult *fff_scan_files(void * fff_handle);
 
 /**
  * Check if a scan is currently in progress.
@@ -717,7 +717,7 @@ struct FffResult *fff_scan_files(void *fff_handle);
  * ## Safety
  * `fff_handle` must be a valid instance pointer from `fff_create_instance`.
  */
-bool fff_is_scanning(void *fff_handle);
+bool fff_is_scanning(void * fff_handle);
 
 /**
  * Get the picker's base path as a heap C string in `handle`;
@@ -726,7 +726,7 @@ bool fff_is_scanning(void *fff_handle);
  * ## Safety
  * `fff_handle` must be a valid instance pointer from `fff_create_instance`.
  */
-struct FffResult *fff_get_base_path(void *fff_handle);
+struct FffResult *fff_get_base_path(void * fff_handle);
 
 /**
  * Get scan progress information.
@@ -734,7 +734,7 @@ struct FffResult *fff_get_base_path(void *fff_handle);
  * ## Safety
  * `fff_handle` must be a valid instance pointer from `fff_create_instance`.
  */
-struct FffResult *fff_get_scan_progress(void *fff_handle);
+struct FffResult *fff_get_scan_progress(void * fff_handle);
 
 /**
  * Wait for initial scan to complete.
@@ -742,7 +742,7 @@ struct FffResult *fff_get_scan_progress(void *fff_handle);
  * ## Safety
  * `fff_handle` must be a valid instance pointer from `fff_create_instance`.
  */
-struct FffResult *fff_wait_for_scan(void *fff_handle, uint64_t timeout_ms);
+struct FffResult *fff_wait_for_scan(void * fff_handle, uint64_t timeout_ms);
 
 /**
  * Wait for the filesystem walk and post-scan indexing before changing index layers.
@@ -751,7 +751,7 @@ struct FffResult *fff_wait_for_scan(void *fff_handle, uint64_t timeout_ms);
  * # Safety
  * `fff_handle` must be a valid instance pointer from `fff_create_instance`.
  */
-struct FffResult *fff_wait_for_indexing_complete(void *fff_handle, uint64_t timeout_ms);
+struct FffResult *fff_wait_for_indexing_complete(void * fff_handle, uint64_t timeout_ms);
 
 /**
  * Wait for the background file watcher to be ready.
@@ -759,7 +759,7 @@ struct FffResult *fff_wait_for_indexing_complete(void *fff_handle, uint64_t time
  * ## Safety
  * `fff_handle` must be a valid instance pointer from `fff_create_instance`.
  */
-struct FffResult *fff_wait_for_watcher(void *fff_handle, uint64_t timeout_ms);
+struct FffResult *fff_wait_for_watcher(void * fff_handle, uint64_t timeout_ms);
 
 /**
  * Restart indexing in a new directory.
@@ -768,7 +768,7 @@ struct FffResult *fff_wait_for_watcher(void *fff_handle, uint64_t timeout_ms);
  * * `fff_handle` must be a valid instance pointer from `fff_create_instance`.
  * * `new_path` must be a valid null-terminated UTF-8 string.
  */
-struct FffResult *fff_restart_index(void *fff_handle, const char *new_path);
+struct FffResult *fff_restart_index(void * fff_handle, const char * new_path);
 
 /**
  * Refresh git status cache.
@@ -776,7 +776,7 @@ struct FffResult *fff_restart_index(void *fff_handle, const char *new_path);
  * ## Safety
  * `fff_handle` must be a valid instance pointer from `fff_create_instance`.
  */
-struct FffResult *fff_refresh_git_status(void *fff_handle);
+struct FffResult *fff_refresh_git_status(void * fff_handle);
 
 /**
  * Track query completion for smart suggestions.
@@ -785,7 +785,7 @@ struct FffResult *fff_refresh_git_status(void *fff_handle);
  * * `fff_handle` must be a valid instance pointer from `fff_create_instance`.
  * * `query` and `file_path` must be valid null-terminated UTF-8 strings.
  */
-struct FffResult *fff_track_query(void *fff_handle, const char *query, const char *file_path);
+struct FffResult *fff_track_query(void * fff_handle, const char * query, const char * file_path);
 
 /**
  * Get historical query by offset (0 = most recent).
@@ -793,7 +793,7 @@ struct FffResult *fff_track_query(void *fff_handle, const char *query, const cha
  * ## Safety
  * `fff_handle` must be a valid instance pointer from `fff_create_instance`.
  */
-struct FffResult *fff_get_historical_query(void *fff_handle, uint64_t offset);
+struct FffResult *fff_get_historical_query(void * fff_handle, uint64_t offset);
 
 /**
  * Get health check information.
@@ -803,7 +803,7 @@ struct FffResult *fff_get_historical_query(void *fff_handle, uint64_t offset);
  *   a limited health check (version + git only).
  * * `test_path` can be null or a valid null-terminated UTF-8 string.
  */
-struct FffResult *fff_health_check(void *fff_handle, const char *test_path);
+struct FffResult *fff_health_check(void * fff_handle, const char * test_path);
 
 /**
  * Free a search result returned by `fff_search`: the struct, its `items`
@@ -875,8 +875,8 @@ const void *fff_ptr_offset(const void *base, uintptr_t byte_offset);
 
 /**
  * Free a result envelope returned by any `fff_*` function.
- * **IMPORTANT:** the `handle` payload is NOT freed release it separately
- * using handle specific cleaning methods (`fff_destroy`, `fff_free_search_result`, etc.).
+ * This releases the error message. Release the `handle` payload separately
+ * with the matching function (`fff_destroy`, `fff_free_search_result`, etc.).
  *
  * ## Safety
  * `result_ptr` must be a valid pointer returned by a `fff_*` function.
@@ -884,10 +884,10 @@ const void *fff_ptr_offset(const void *base, uintptr_t byte_offset);
 void fff_free_result(struct FffResult *result_ptr);
 
 /**
- * Free a string returned by `fff_*` functions.
+ * Free a standalone string returned in `FffResult.handle`.
  *
  * ## Safety
- * `s` must be a valid C string allocated by this library.
+ * Pass null or the original string once. Strings inside results belong to those results.
  */
 void fff_free_string(char *s);
 
@@ -1412,21 +1412,21 @@ const char *fff_grep_result_get_regex_fallback_error(const struct FffGrepResult 
  * # Safety
  * Provide a live instance.
  */
-struct FffResult *fff_layer_file_count(void *fff_handle, uint8_t layer);
+struct FffResult *fff_layer_file_count(void * fff_handle, uint8_t layer);
 
 /**
  * Return overlay metadata as a JSON array in `handle`. Free it with `fff_free_string`.
  * # Safety
  * Provide a live instance.
  */
-struct FffResult *fff_layer_list(void *fff_handle);
+struct FffResult *fff_layer_list(void * fff_handle);
 
 /**
  * Save a layer (0 for the base scan) and return the number of bytes written.
  * # Safety
  * Provide a live instance and a NUL-terminated UTF-8 path.
  */
-struct FffResult *fff_layer_save(void *fff_handle, uint8_t layer, const char *path);
+struct FffResult *fff_layer_save(void * fff_handle, uint8_t layer, const char * path);
 
 /**
  * Open a saved directory index for immediate search without walking or watching the root.
@@ -1434,8 +1434,7 @@ struct FffResult *fff_layer_save(void *fff_handle, uint8_t layer, const char *pa
  * Supply two NUL-terminated UTF-8 paths. Only map intact snapshots saved by this build
  * on this platform. Replace the file atomically while readers hold it.
  */
-struct FffResult *fff_open_mapped_index(const char *base_path,
-                                        const char *index_path);
+struct FffResult *fff_open_mapped_index(const char * base_path, const char * index_path);
 
 /**
  * Attach an immutable memory-mapped layer and return its id.
@@ -1443,15 +1442,14 @@ struct FffResult *fff_open_mapped_index(const char *base_path,
  * Provide a live handle and NUL-terminated UTF-8 path. Only map intact snapshots saved by
  * this build on this platform. Replace the file atomically while readers hold it.
  */
-struct FffResult *fff_layer_map(void *fff_handle,
-                                const char *path);
+struct FffResult *fff_layer_map(void * fff_handle, const char * path);
 
 /**
  * Load a sealed overlay and return its layer ID. Fails when every layer ID is in use.
  * # Safety
  * Provide a live instance and a NUL-terminated UTF-8 path.
  */
-struct FffResult *fff_layer_load(void *fff_handle, const char *path);
+struct FffResult *fff_layer_load(void * fff_handle, const char * path);
 
 /**
  * Start a base scan from a snapshot and return its file count.
@@ -1460,7 +1458,7 @@ struct FffResult *fff_layer_load(void *fff_handle, const char *path);
  * # Safety
  * Provide a live instance and a NUL-terminated UTF-8 path.
  */
-struct FffResult *fff_base_load(void *fff_handle, const char *path);
+struct FffResult *fff_base_load(void * fff_handle, const char * path);
 
 /**
  * Register the instance-wide watch callback used by all `fff_watch`
@@ -1471,7 +1469,7 @@ struct FffResult *fff_base_load(void *fff_handle, const char *path);
  * * `callback` must remain callable until fff_unwatch called
  *   `fff_destroy(fff_handle)` returns.
  */
-struct FffResult *fff_set_watch_callback(void *fff_handle,
+struct FffResult *fff_set_watch_callback(void * fff_handle,
                                          FffWatchCallback callback,
                                          void *user_data);
 
@@ -1489,8 +1487,8 @@ struct FffResult *fff_set_watch_callback(void *fff_handle,
  * * `pattern` must be NULL or valid null-terminated UTF-8.
  * * `opts` must be NULL or a valid `FffWatchOptions` pointer.
  */
-struct FffResult *fff_watch(void *fff_handle,
-                            const char *pattern,
+struct FffResult *fff_watch(void * fff_handle,
+                            const char * pattern,
                             const struct FffWatchOptions *opts);
 
 /**
@@ -1502,8 +1500,8 @@ struct FffResult *fff_watch(void *fff_handle,
  * * `pattern` must be NULL (watch everything) or valid null-terminated UTF-8.
  * * `ignore` must be NULL or point to `ignore_count` valid C strings.
  */
-struct FffResult *fff_watch_args(void *fff_handle,
-                                 const char *pattern,
+struct FffResult *fff_watch_args(void * fff_handle,
+                                 const char * pattern,
                                  const char *const *ignore,
                                  uint32_t ignore_count);
 
@@ -1513,7 +1511,7 @@ struct FffResult *fff_watch_args(void *fff_handle,
  * ## Safety
  * `fff_handle` must be a valid instance pointer from `fff_create_instance`.
  */
-struct FffResult *fff_unwatch(void *fff_handle, uint64_t watch_id);
+struct FffResult *fff_unwatch(void * fff_handle, uint64_t watch_id);
 
 /**
  * Number of events in a batch, 0 if `batch` is null.

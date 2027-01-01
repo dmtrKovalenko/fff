@@ -241,6 +241,31 @@ static int watch_smoke(void) {
 int main(int argc, char **argv) {
     const char *base_path = argc > 1 ? argv[1] : ".";
 
+    fff_destroy(NULL);
+    fff_free_result(NULL);
+    fff_free_search_result(NULL);
+    fff_free_dir_search_result(NULL);
+    fff_free_mixed_search_result(NULL);
+    fff_free_grep_result(NULL);
+    fff_free_scan_progress(NULL);
+    fff_free_watch_events(NULL);
+
+    struct FffResult *missing = fff_get_base_path(NULL);
+    if (missing->success || !missing->error || fff_is_scanning(NULL)) {
+        fprintf(stderr, "expected an error for a null handle\n");
+        fff_free_result(missing);
+        return 1;
+    }
+    fff_free_result(missing);
+
+    struct FffResult *invalid = fff_create_instance_with(&(struct FffCreateOptions){0});
+    if (invalid->success || !invalid->error || !invalid->error[0]) {
+        fprintf(stderr, "expected an error for options version 0\n");
+        fff_free_result(invalid);
+        return 1;
+    }
+    fff_free_result(invalid);
+
     // make sure that FFF C api is designed more for FFI rather than for direct C usage (I'm sorry)
     struct FffResult *create_result = fff_create_instance_with_value((struct FffCreateOptions){
         .version = FFF_CREATE_OPTIONS_VERSION,
@@ -276,6 +301,30 @@ int main(int argc, char **argv) {
         return 1;
     }
     fff_free_result(scan_result);
+
+    struct FffResult *progress_result = fff_get_scan_progress(file_picker);
+    struct FffScanProgress *progress = progress_result->handle;
+    fff_free_result(progress_result);
+    int scanned = progress && !progress->is_scanning && progress->scanned_files_count > 0;
+    fff_free_scan_progress(progress);
+    if (!scanned) {
+        fprintf(stderr, "expected a completed scan\n");
+        fff_destroy(file_picker);
+        return 1;
+    }
+
+    const char *bad_queries[] = {NULL, "\xff"};
+    for (size_t i = 0; i < 2; i++) {
+        struct FffResult *bad = fff_search(file_picker, bad_queries[i], NULL, 0, 0, 50, 0, 0);
+        if (bad->success || !bad->error || !strstr(bad->error, "UTF-8")) {
+            fprintf(stderr, "expected a query error for null or invalid UTF-8\n");
+            if (bad->success) fff_free_search_result(bad->handle);
+            fff_free_result(bad);
+            fff_destroy(file_picker);
+            return 1;
+        }
+        fff_free_result(bad);
+    }
 
     struct FffResult *res = fff_search(file_picker, "smkoe.c", "", 0, 0, 50, 0, 0);
     if (!res->success) {

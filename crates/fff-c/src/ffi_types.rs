@@ -1,10 +1,11 @@
 //! FFI-compatible type definitions: all result types are `#[repr(C)]` structs
 //! read directly from any language with C FFI — no JSON serialization.
 
-use std::ffi::{CString, c_char, c_void};
+use std::ffi::{CStr, CString, c_char, c_void};
 use std::mem::offset_of;
 use std::ptr;
 
+use crate::storage::Storage;
 use fff::file_picker::FilePicker;
 use fff::git::format_git_status;
 use fff::{
@@ -12,22 +13,47 @@ use fff::{
     MixedSearchResult, Score, SearchResult,
 };
 
+// A nullable C string borrowed for this call. Only the FFI boundary supplies non-null values.
+/// cbindgen:no-export
+#[repr(transparent)]
+#[derive(Default)]
+pub struct FfiStr<'a>(*const c_char, std::marker::PhantomData<&'a CStr>);
+
+impl FfiStr<'_> {
+    pub(super) fn is_null(&self) -> bool {
+        self.0.is_null()
+    }
+
+    pub(super) fn as_str(&self) -> Option<&str> {
+        if self.is_null() {
+            return None;
+        }
+        // SAFETY: callers keep the terminated string readable and immutable during the call.
+        unsafe { CStr::from_ptr(self.0) }.to_str().ok()
+    }
+
+    pub(super) fn nonempty(&self) -> Option<&str> {
+        self.as_str().filter(|s| !s.is_empty())
+    }
+}
+
 /// Current used version of [`FffCreateOptions`].
 pub const FFF_CREATE_OPTIONS_VERSION: u32 = 3;
 
 /// Append-only options for `fff_create_instance_with`.
 #[repr(C)]
-pub struct FffCreateOptions {
+#[derive(Default)]
+pub struct FffCreateOptions<'a> {
     /// Set to [`FFF_CREATE_OPTIONS_VERSION`] when allocating; tells the
     /// library which trailing fields are populated.
     pub version: u32,
     /// Directory to index (required, non-NULL).
-    pub base_path: *const c_char,
+    pub base_path: FfiStr<'a>,
     /// Frecency LMDB database path. NULL/empty to skip frecency tracking.
-    pub frecency_db_path: *const c_char,
+    pub frecency_db_path: FfiStr<'a>,
     /// Query history LMDB database path. NULL/empty to skip query tracking.
-    pub history_db_path: *const c_char,
-    /// Pre-populate mmap caches for top-frecency files after the initial scan.
+    pub history_db_path: FfiStr<'a>,
+    /// Cache high-priority files and summaries of larger files during content indexing on Unix.
     pub enable_mmap_cache: bool,
     /// Build content index after the initial scan for faster grep.
     pub enable_content_indexing: bool,
@@ -36,10 +62,10 @@ pub struct FffCreateOptions {
     /// Enable AI-agent optimizations.
     pub ai_mode: bool,
     /// Tracing log file path. NULL/empty to skip log init.
-    pub log_file_path: *const c_char,
+    pub log_file_path: FfiStr<'a>,
     /// Log level: `"trace" | "debug" | "info" | "warn" | "error"`.
     /// NULL/empty defaults to `"info"`. Ignored when `log_file_path` is unset.
-    pub log_level: *const c_char,
+    pub log_level: FfiStr<'a>,
     /// Content cache file-count cap. 0 = auto.
     pub cache_budget_max_files: u64,
     /// Content cache byte cap. 0 = auto.
@@ -57,35 +83,21 @@ pub struct FffCreateOptions {
     pub follow_symlinks: bool,
     // ----- v3 fields -----
     /// Additional newline-separated `.gitignore` rules. NULL for none. Requires zlob.
-    pub extra_ignore: *const c_char,
+    pub extra_ignore: FfiStr<'a>,
     /// Skip Git integration and Git ignore rules. Requires zlob.
     pub disable_git: bool,
     /// Skip rules from `.ignore` files. Requires zlob.
     pub disable_ignore_files: bool,
 }
 
-impl FffCreateOptions {
+impl FffCreateOptions<'_> {
     pub fn defaults() -> Self {
         Self {
             version: FFF_CREATE_OPTIONS_VERSION,
-            base_path: ptr::null(),
-            frecency_db_path: ptr::null(),
-            history_db_path: ptr::null(),
             enable_mmap_cache: true,
             enable_content_indexing: true,
             watch: true,
-            ai_mode: false,
-            log_file_path: ptr::null(),
-            log_level: ptr::null(),
-            cache_budget_max_files: 0,
-            cache_budget_max_bytes: 0,
-            cache_budget_max_file_size: 0,
-            enable_fs_root_scanning: false,
-            enable_home_dir_scanning: false,
-            follow_symlinks: false,
-            extra_ignore: ptr::null(),
-            disable_git: false,
-            disable_ignore_files: false,
+            ..Self::default()
         }
     }
 
@@ -109,50 +121,6 @@ impl FffCreateOptions {
     }
 }
 
-/// Allocate a heap CString from a `&str`, returning a raw pointer.
-fn cstring_new(s: &str) -> *mut c_char {
-    CString::new(s).unwrap_or_default().into_raw()
-}
-
-/// Convert a `Vec<T>` into a raw pointer + count, leaking the memory.
-fn vec_to_raw<T>(v: Vec<T>) -> (*mut T, u32) {
-    if v.is_empty() {
-        return (ptr::null_mut(), 0);
-    }
-    let count = v.len() as u32;
-    let mut boxed = v.into_boxed_slice();
-    let p = boxed.as_mut_ptr();
-    std::mem::forget(boxed);
-    (p, count)
-}
-
-/// Convert a `&[String]` into a heap-allocated array of C strings.
-fn strings_to_raw(v: &[String]) -> (*mut *mut c_char, u32) {
-    if v.is_empty() {
-        return (ptr::null_mut(), 0);
-    }
-    let ptrs: Vec<*mut c_char> = v.iter().map(|s| cstring_new(s)).collect();
-    vec_to_raw(ptrs)
-}
-
-/// Free a heap-allocated array of C strings.
-///
-/// ## Safety
-/// `arr` must have been produced by `strings_to_raw`.
-unsafe fn free_cstring_array(arr: *mut *mut c_char, count: u32) {
-    if arr.is_null() {
-        return;
-    }
-    unsafe {
-        let ptrs = Vec::from_raw_parts(arr, count as usize, count as usize);
-        for p in ptrs {
-            if !p.is_null() {
-                drop(CString::from_raw(p));
-            }
-        }
-    }
-}
-
 /// A file item returned by `fff_search`. Strings are owned by the parent
 /// `FffSearchResult`; free everything with `fff_free_search_result`.
 #[repr(C)]
@@ -169,35 +137,21 @@ pub struct FffFileItem {
 }
 
 impl FffFileItem {
-    pub fn from_item(item: &FileItem, picker: &FilePicker) -> Self {
+    fn from_item(item: &FileItem, picker: &FilePicker, storage: &Storage) -> Self {
+        let path = item.relative_path(picker);
         FffFileItem {
-            relative_path: cstring_new(&item.relative_path(picker)),
-            file_name: cstring_new(&item.file_name(picker)),
-            git_status: cstring_new(format_git_status(item.git_status)),
+            relative_path: storage.string(&path),
+            file_name: storage.string(
+                path.get(item.filename_offset_in_relative_path()..)
+                    .unwrap_or_default(),
+            ),
+            git_status: storage.string(format_git_status(item.git_status)),
             size: item.size,
             modified: item.modified,
             access_frecency_score: item.access_frecency_score as i64,
             modification_frecency_score: item.modification_frecency_score as i64,
             total_frecency_score: item.total_frecency_score() as i64,
             is_binary: item.is_binary(),
-        }
-    }
-}
-
-impl FffFileItem {
-    /// ## Safety
-    /// All string pointers must have been allocated by `CString::into_raw`.
-    pub unsafe fn free_strings(&mut self) {
-        unsafe {
-            if !self.relative_path.is_null() {
-                drop(CString::from_raw(self.relative_path));
-            }
-            if !self.file_name.is_null() {
-                drop(CString::from_raw(self.file_name));
-            }
-            if !self.git_status.is_null() {
-                drop(CString::from_raw(self.git_status));
-            }
         }
     }
 }
@@ -218,8 +172,12 @@ pub struct FffScore {
     pub match_type: *mut c_char,
 }
 
-impl From<&Score> for FffScore {
-    fn from(score: &Score) -> Self {
+impl FffScore {
+    fn array(scores: &[Score], storage: &Storage) -> *mut Self {
+        storage.array(scores.iter().map(|s| Self::from_core(s, storage)))
+    }
+
+    fn from_core(score: &Score, storage: &Storage) -> Self {
         FffScore {
             total: score.total,
             base_score: score.base_score,
@@ -231,19 +189,7 @@ impl From<&Score> for FffScore {
             combo_match_boost: score.combo_match_boost,
             path_alignment_bonus: score.path_alignment_bonus,
             exact_match: score.exact_match,
-            match_type: cstring_new(score.match_type),
-        }
-    }
-}
-
-impl FffScore {
-    /// ## Safety
-    /// `match_type` must have been allocated by `CString::into_raw`.
-    pub unsafe fn free_strings(&mut self) {
-        unsafe {
-            if !self.match_type.is_null() {
-                drop(CString::from_raw(self.match_type));
-            }
+            match_type: storage.string(score.match_type),
         }
     }
 }
@@ -252,6 +198,7 @@ impl FffScore {
 /// 0 = none, 1 = line, 2 = position (`line` + `col`),
 /// 3 = range (`line`/`col` = start, `end_line`/`end_col` = end).
 #[repr(C)]
+#[derive(Default)]
 pub struct FffLocation {
     pub tag: u8,
     pub line: i32,
@@ -263,28 +210,19 @@ pub struct FffLocation {
 impl From<Option<&Location>> for FffLocation {
     fn from(loc: Option<&Location>) -> Self {
         match loc {
-            None => FffLocation {
-                tag: 0,
-                line: 0,
-                col: 0,
-                end_line: 0,
-                end_col: 0,
-            },
-            Some(Location::Line(line)) => FffLocation {
+            None => Self::default(),
+            Some(Location::Line(line)) => Self {
                 tag: 1,
                 line: *line,
-                col: 0,
-                end_line: 0,
-                end_col: 0,
+                ..Self::default()
             },
-            Some(Location::Position { line, col }) => FffLocation {
+            Some(Location::Position { line, col }) => Self {
                 tag: 2,
                 line: *line,
                 col: *col,
-                end_line: 0,
-                end_col: 0,
+                ..Self::default()
             },
-            Some(Location::Range { start, end }) => FffLocation {
+            Some(Location::Range { start, end }) => Self {
                 tag: 3,
                 line: start.0,
                 col: start.1,
@@ -315,25 +253,19 @@ pub struct FffSearchResult {
 impl FffSearchResult {
     /// Convert a core `SearchResult` into a heap-allocated `FffSearchResult`.
     pub fn from_core(result: &SearchResult, picker: &FilePicker) -> *mut Self {
-        let items: Vec<FffFileItem> = result
-            .items
-            .iter()
-            .map(|i| FffFileItem::from_item(i, picker))
-            .collect();
-        let scores: Vec<FffScore> = result.scores.iter().map(FffScore::from).collect();
-        let count = items.len() as u32;
-
-        let (items_ptr, _) = vec_to_raw(items);
-        let (scores_ptr, _) = vec_to_raw(scores);
-
-        Box::into_raw(Box::new(FffSearchResult {
-            items: items_ptr,
-            scores: scores_ptr,
-            count,
+        Storage::build(|storage| Self {
+            items: storage.array(
+                result
+                    .items
+                    .iter()
+                    .map(|i| FffFileItem::from_item(i, picker, storage)),
+            ),
+            scores: FffScore::array(&result.scores, storage),
+            count: result.items.len() as u32,
             total_matched: result.total_matched as u32,
             total_files: result.total_files as u32,
             location: FffLocation::from(result.location.as_ref()),
-        }))
+        })
     }
 }
 
@@ -382,71 +314,40 @@ pub struct FffGrepMatch {
 }
 
 impl FffGrepMatch {
-    fn from_core_with_file(m: &GrepMatch, file: &FileItem, picker: &FilePicker) -> Self {
-        let ranges: Vec<FffMatchRange> = m
+    fn from_core_with_file(
+        m: &GrepMatch,
+        file: &FileItem,
+        picker: &FilePicker,
+        storage: &Storage,
+    ) -> Self {
+        let file = FffFileItem::from_item(file, picker, storage);
+        let ranges = m
             .match_byte_offsets
             .iter()
-            .map(|&(start, end)| FffMatchRange { start, end })
-            .collect();
-        let (match_ranges, match_ranges_count) = vec_to_raw(ranges);
-        let (context_before, context_before_count) = strings_to_raw(&m.context_before);
-        let (context_after, context_after_count) = strings_to_raw(&m.context_after);
-        let (has_fuzzy_score, fuzzy_score) = match m.fuzzy_score {
-            Some(s) => (true, s),
-            None => (false, 0),
-        };
-
+            .map(|&(start, end)| FffMatchRange { start, end });
         FffGrepMatch {
-            relative_path: cstring_new(&file.relative_path(picker)),
-            file_name: cstring_new(&file.file_name(picker)),
-            git_status: cstring_new(format_git_status(file.git_status)),
-            line_content: cstring_new(&m.line_content),
-            match_ranges,
-            context_before,
-            context_after,
+            relative_path: file.relative_path,
+            file_name: file.file_name,
+            git_status: file.git_status,
+            line_content: storage.string(&m.line_content),
+            match_ranges: storage.array(ranges),
+            context_before: storage.strings(&m.context_before),
+            context_after: storage.strings(&m.context_after),
             size: file.size,
             modified: file.modified,
-            total_frecency_score: file.total_frecency_score() as i64,
-            access_frecency_score: file.access_frecency_score as i64,
-            modification_frecency_score: file.modification_frecency_score as i64,
+            total_frecency_score: file.total_frecency_score,
+            access_frecency_score: file.access_frecency_score,
+            modification_frecency_score: file.modification_frecency_score,
             line_number: m.line_number,
             byte_offset: m.byte_offset,
             col: m.col as u32,
-            match_ranges_count,
-            context_before_count,
-            context_after_count,
-            fuzzy_score,
-            has_fuzzy_score,
-            is_binary: file.is_binary(),
+            match_ranges_count: m.match_byte_offsets.len() as u32,
+            context_before_count: m.context_before.len() as u32,
+            context_after_count: m.context_after.len() as u32,
+            fuzzy_score: m.fuzzy_score.unwrap_or_default(),
+            has_fuzzy_score: m.fuzzy_score.is_some(),
+            is_binary: file.is_binary,
             is_definition: m.is_definition,
-        }
-    }
-
-    /// ## Safety
-    /// All pointers must have been allocated by the corresponding `from_core`.
-    pub unsafe fn free_fields(&mut self) {
-        unsafe {
-            if !self.relative_path.is_null() {
-                drop(CString::from_raw(self.relative_path));
-            }
-            if !self.file_name.is_null() {
-                drop(CString::from_raw(self.file_name));
-            }
-            if !self.git_status.is_null() {
-                drop(CString::from_raw(self.git_status));
-            }
-            if !self.line_content.is_null() {
-                drop(CString::from_raw(self.line_content));
-            }
-            if !self.match_ranges.is_null() {
-                drop(Vec::from_raw_parts(
-                    self.match_ranges,
-                    self.match_ranges_count as usize,
-                    self.match_ranges_count as usize,
-                ));
-            }
-            free_cstring_array(self.context_before, self.context_before_count);
-            free_cstring_array(self.context_after, self.context_after_count);
         }
     }
 }
@@ -476,29 +377,21 @@ pub struct FffGrepResult {
 impl FffGrepResult {
     /// Convert a core `GrepResult` into a heap-allocated `FffGrepResult`.
     pub fn from_core(result: &GrepResult, picker: &FilePicker) -> *mut Self {
-        let items: Vec<FffGrepMatch> = result
-            .matches
-            .iter()
-            .map(|m| {
-                let file = result.files[m.file_index];
-                FffGrepMatch::from_core_with_file(m, file, picker)
-            })
-            .collect();
-        let (items_ptr, count) = vec_to_raw(items);
-
-        Box::into_raw(Box::new(FffGrepResult {
-            items: items_ptr,
-            count,
+        Storage::build(|storage| Self {
+            items: storage.array(result.matches.iter().map(|m| {
+                FffGrepMatch::from_core_with_file(m, result.files[m.file_index], picker, storage)
+            })),
+            count: result.matches.len() as u32,
             total_matched: result.matches.len() as u32,
             total_files_searched: result.total_files_searched as u32,
             total_files: result.total_files as u32,
             filtered_file_count: result.filtered_file_count as u32,
             next_file_offset: result.next_file_offset as u32,
             regex_fallback_error: match &result.regex_fallback_error {
-                Some(e) => cstring_new(e),
+                Some(e) => storage.string(e),
                 None => ptr::null_mut(),
             },
-        }))
+        })
     }
 }
 
@@ -528,10 +421,11 @@ impl FffGrepResult {
 ///
 /// On failure, `success` is false and `error` contains the message.
 #[repr(C)]
+#[derive(Default)]
 pub struct FffResult {
     /// Whether the operation succeeded.
     pub success: bool,
-    /// Error message on failure. Null on success.
+    /// Borrowed error message until `fff_free_result`. Null on success.
     pub error: *mut c_char,
     /// Opaque pointer payload. May be null.
     pub handle: *mut c_void,
@@ -540,56 +434,44 @@ pub struct FffResult {
 }
 
 impl FffResult {
-    /// Create a successful result with no payload, returned as heap pointer.
+    pub(super) fn missing_instance() -> *mut Self {
+        Self::err("Instance handle is null. Create one with fff_create_instance first.")
+    }
+
     pub fn ok_empty() -> *mut Self {
-        Box::into_raw(Box::new(FffResult {
-            success: true,
-            error: ptr::null_mut(),
-            handle: ptr::null_mut(),
-            int_value: 0,
-        }))
+        Self::ok_int(0)
     }
 
     /// Create a successful result with an integer value.
     pub fn ok_int(value: i64) -> *mut Self {
-        Box::into_raw(Box::new(FffResult {
+        Storage::build(|_| Self {
             success: true,
-            error: ptr::null_mut(),
-            handle: ptr::null_mut(),
             int_value: value,
-        }))
+            ..Self::default()
+        })
     }
 
     /// Create a successful result carrying an opaque pointer (handle, typed struct, or string).
     pub fn ok_handle(handle: *mut c_void) -> *mut Self {
-        Box::into_raw(Box::new(FffResult {
+        Storage::build(|_| Self {
             success: true,
-            error: ptr::null_mut(),
             handle,
-            int_value: 0,
-        }))
+            ..Self::default()
+        })
     }
 
     /// Create a successful result carrying a C string in the `handle` field.
     /// The caller must free it with `fff_free_string`.
     pub fn ok_string(s: &str) -> *mut Self {
-        let cstr = CString::new(s).unwrap_or_default().into_raw();
-        Box::into_raw(Box::new(FffResult {
-            success: true,
-            error: ptr::null_mut(),
-            handle: cstr as *mut c_void,
-            int_value: 0,
-        }))
+        Self::ok_handle(CString::new(s).unwrap_or_default().into_raw().cast())
     }
 
     /// Create an error result, returned as heap pointer.
     pub fn err(error: &str) -> *mut Self {
-        Box::into_raw(Box::new(FffResult {
-            success: false,
-            error: CString::new(error).unwrap_or_default().into_raw(),
-            handle: ptr::null_mut(),
-            int_value: 0,
-        }))
+        Storage::build(|storage| Self {
+            error: storage.string(error),
+            ..Self::default()
+        })
     }
 }
 
@@ -603,24 +485,11 @@ pub struct FffDirItem {
 }
 
 impl FffDirItem {
-    pub fn from_item(item: &DirItem, picker: &FilePicker) -> Self {
+    fn from_item(item: &DirItem, picker: &FilePicker, storage: &Storage) -> Self {
         FffDirItem {
-            relative_path: cstring_new(&item.relative_path(picker)),
-            dir_name: cstring_new(&item.dir_name(picker)),
+            relative_path: storage.string(&item.relative_path(picker)),
+            dir_name: storage.string(&item.dir_name(picker)),
             max_access_frecency: item.max_access_frecency(),
-        }
-    }
-
-    /// ## Safety
-    /// All string pointers must have been allocated by the rust side
-    pub unsafe fn free_strings(&mut self) {
-        unsafe {
-            if !self.relative_path.is_null() {
-                drop(CString::from_raw(self.relative_path));
-            }
-            if !self.dir_name.is_null() {
-                drop(CString::from_raw(self.dir_name));
-            }
         }
     }
 }
@@ -644,24 +513,18 @@ pub struct FffDirSearchResult {
 impl FffDirSearchResult {
     /// Convert a core `DirSearchResult` into a heap-allocated `FffDirSearchResult`.
     pub fn from_core(result: &DirSearchResult, picker: &FilePicker) -> *mut Self {
-        let items: Vec<FffDirItem> = result
-            .items
-            .iter()
-            .map(|i| FffDirItem::from_item(i, picker))
-            .collect();
-        let scores: Vec<FffScore> = result.scores.iter().map(FffScore::from).collect();
-        let count = items.len() as u32;
-
-        let (items_ptr, _) = vec_to_raw(items);
-        let (scores_ptr, _) = vec_to_raw(scores);
-
-        Box::into_raw(Box::new(FffDirSearchResult {
-            items: items_ptr,
-            scores: scores_ptr,
-            count,
+        Storage::build(|storage| Self {
+            items: storage.array(
+                result
+                    .items
+                    .iter()
+                    .map(|i| FffDirItem::from_item(i, picker, storage)),
+            ),
+            scores: FffScore::array(&result.scores, storage),
+            count: result.items.len() as u32,
             total_matched: result.total_matched as u32,
             total_dirs: result.total_dirs as u32,
-        }))
+        })
     }
 }
 
@@ -669,6 +532,7 @@ impl FffDirSearchResult {
 /// `item_type`: 0 = file, 1 = directory. Strings are owned by the parent
 /// `FffMixedSearchResult`.
 #[repr(C)]
+#[derive(Default)]
 pub struct FffMixedItem {
     /// 0 = file, 1 = directory.
     pub item_type: u8,
@@ -682,54 +546,41 @@ pub struct FffMixedItem {
     pub access_frecency_score: i64,
     /// Always 0 for directories
     pub modification_frecency_score: i64,
-    /// Always 0 for directories
+    /// For directories, equal to the access frecency score.
     pub total_frecency_score: i64,
     /// Always 0 for directories
     pub is_binary: bool,
 }
 
 impl FffMixedItem {
-    pub fn from_mixed_ref(item: &MixedItemRef<'_>, picker: &FilePicker) -> Self {
+    fn from_mixed_ref(item: &MixedItemRef<'_>, picker: &FilePicker, storage: &Storage) -> Self {
         match item {
-            MixedItemRef::File(file) => FffMixedItem {
-                item_type: 0,
-                relative_path: cstring_new(&file.relative_path(picker)),
-                display_name: cstring_new(&file.file_name(picker)),
-                git_status: cstring_new(format_git_status(file.git_status)),
-                size: file.size,
-                modified: file.modified,
-                access_frecency_score: file.access_frecency_score as i64,
-                modification_frecency_score: file.modification_frecency_score as i64,
-                total_frecency_score: file.total_frecency_score() as i64,
-                is_binary: file.is_binary(),
-            },
-            MixedItemRef::Dir(dir) => FffMixedItem {
-                item_type: 1,
-                relative_path: cstring_new(&dir.relative_path(picker)),
-                display_name: cstring_new(&dir.dir_name(picker)),
-                git_status: cstring_new(""),
-                size: 0,
-                modified: 0,
-                access_frecency_score: dir.max_access_frecency() as i64,
-                modification_frecency_score: 0,
-                total_frecency_score: dir.max_access_frecency() as i64,
-                is_binary: false,
-            },
-        }
-    }
-
-    /// ## Safety
-    /// All string pointers must have been allocated by rust side
-    pub unsafe fn free_strings(&mut self) {
-        unsafe {
-            if !self.relative_path.is_null() {
-                drop(CString::from_raw(self.relative_path));
+            MixedItemRef::File(file) => {
+                let file = FffFileItem::from_item(file, picker, storage);
+                FffMixedItem {
+                    item_type: 0,
+                    relative_path: file.relative_path,
+                    display_name: file.file_name,
+                    git_status: file.git_status,
+                    size: file.size,
+                    modified: file.modified,
+                    access_frecency_score: file.access_frecency_score,
+                    modification_frecency_score: file.modification_frecency_score,
+                    total_frecency_score: file.total_frecency_score,
+                    is_binary: file.is_binary,
+                }
             }
-            if !self.display_name.is_null() {
-                drop(CString::from_raw(self.display_name));
-            }
-            if !self.git_status.is_null() {
-                drop(CString::from_raw(self.git_status));
+            MixedItemRef::Dir(dir) => {
+                let score = i64::from(dir.max_access_frecency());
+                FffMixedItem {
+                    item_type: 1,
+                    relative_path: storage.string(&dir.relative_path(picker)),
+                    display_name: storage.string(&dir.dir_name(picker)),
+                    git_status: storage.string(""),
+                    access_frecency_score: score,
+                    total_frecency_score: score,
+                    ..Self::default()
+                }
             }
         }
     }
@@ -758,26 +609,20 @@ pub struct FffMixedSearchResult {
 impl FffMixedSearchResult {
     /// Convert a core `MixedSearchResult` into a heap-allocated `FffMixedSearchResult`.
     pub fn from_core(result: &MixedSearchResult, picker: &FilePicker) -> *mut Self {
-        let items: Vec<FffMixedItem> = result
-            .items
-            .iter()
-            .map(|i| FffMixedItem::from_mixed_ref(i, picker))
-            .collect();
-        let scores: Vec<FffScore> = result.scores.iter().map(FffScore::from).collect();
-        let count = items.len() as u32;
-
-        let (items_ptr, _) = vec_to_raw(items);
-        let (scores_ptr, _) = vec_to_raw(scores);
-
-        Box::into_raw(Box::new(FffMixedSearchResult {
-            items: items_ptr,
-            scores: scores_ptr,
-            count,
+        Storage::build(|storage| Self {
+            items: storage.array(
+                result
+                    .items
+                    .iter()
+                    .map(|i| FffMixedItem::from_mixed_ref(i, picker, storage)),
+            ),
+            scores: FffScore::array(&result.scores, storage),
+            count: result.items.len() as u32,
             total_matched: result.total_matched as u32,
             total_files: result.total_files as u32,
             total_dirs: result.total_dirs as u32,
             location: FffLocation::from(result.location.as_ref()),
-        }))
+        })
     }
 }
 
@@ -803,9 +648,40 @@ impl From<fff::file_picker::ScanProgress> for FffScanProgress {
 }
 
 #[cfg(test)]
-mod options_layout_tests {
-    use super::FffCreateOptions;
+mod tests {
+    use super::*;
     use std::mem::{align_of, offset_of, size_of};
+
+    #[test]
+    fn mixed_directory_scores_include_recent_access() {
+        let mut picker = FilePicker::new(fff::FilePickerOptions {
+            base_path: env!("CARGO_MANIFEST_DIR").into(),
+            watch: false,
+            ..Default::default()
+        })
+        .unwrap();
+        picker.collect_files().unwrap();
+        let dir = picker.get_dirs().first().unwrap();
+        dir.update_frecency_if_larger(217);
+        let storage = Storage::default();
+        let item = FffMixedItem::from_mixed_ref(&MixedItemRef::Dir(dir), &picker, &storage);
+        assert_eq!(item.access_frecency_score, 217);
+        assert_eq!(item.total_frecency_score, 217);
+        assert_eq!(item.modification_frecency_score, 0);
+    }
+
+    #[test]
+    fn nullable_strings_and_default_options() {
+        let defaults = FffCreateOptions::defaults();
+        assert_eq!(defaults.version, FFF_CREATE_OPTIONS_VERSION);
+        assert!(defaults.enable_mmap_cache && defaults.enable_content_indexing && defaults.watch);
+        assert!(defaults.base_path.is_null());
+        for (s, expected) in [(c"needle", Some("needle")), (c"", None), (c"\xff", None)] {
+            let input = FfiStr(s.as_ptr(), std::marker::PhantomData);
+            assert!(!input.is_null());
+            assert_eq!(input.nonempty(), expected);
+        }
+    }
 
     // THIS TEST HAVE TO BE NEVER UPDATED ONLY ADDED NEW FIELDS
     // this is needed to ensure ABI backward compatibility

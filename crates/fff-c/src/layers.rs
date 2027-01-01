@@ -1,78 +1,67 @@
-use std::ffi::{c_char, c_void};
-
 use fff::LayerSnapshot;
 use fff::file_picker::FilePicker;
 
 use crate::ffi_types::FffResult;
-use crate::{cstr_to_str, instance_ref, optional_cstr};
+use crate::{FfiStr, InstanceRef, with_picker, with_picker_value};
 
 /// Return the number of live files in the layer (0 for the base scan).
 /// # Safety
 /// Provide a live instance.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn fff_layer_file_count(
-    fff_handle: *mut c_void,
-    layer: u8,
-) -> *mut FffResult {
-    unsafe {
-        with_picker(fff_handle, |picker| {
-            let count = picker
-                .files_in_layer(layer)
-                .iter()
-                .filter(|f| !f.is_deleted())
-                .count();
-            FffResult::ok_int(count as i64)
-        })
-    }
+pub extern "C" fn fff_layer_file_count(fff_handle: InstanceRef<'_>, layer: u8) -> *mut FffResult {
+    with_picker(fff_handle, |picker| {
+        let count = picker
+            .files_in_layer(layer)
+            .iter()
+            .filter(|f| !f.is_deleted())
+            .count();
+        FffResult::ok_int(count as i64)
+    })
 }
 
 /// Return overlay metadata as a JSON array in `handle`. Free it with `fff_free_string`.
 /// # Safety
 /// Provide a live instance.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn fff_layer_list(fff_handle: *mut c_void) -> *mut FffResult {
-    unsafe {
-        with_picker(fff_handle, |picker| {
-            let layers: Vec<serde_json::Value> = picker
-                .layers()
-                .iter()
-                .map(|l| {
-                    serde_json::json!({
-                        "id": l.id,
-                        "label": l.label,
-                        "file_count": l.file_count,
-                        "live_file_count": l.live_file_count,
-                        "dir_count": l.dir_count,
-                        "arena_bytes": l.arena_bytes,
-                    })
+pub extern "C" fn fff_layer_list(fff_handle: InstanceRef<'_>) -> *mut FffResult {
+    with_picker(fff_handle, |picker| {
+        let layers: Vec<serde_json::Value> = picker
+            .layers()
+            .iter()
+            .map(|l| {
+                serde_json::json!({
+                    "id": l.id,
+                    "label": l.label,
+                    "file_count": l.file_count,
+                    "live_file_count": l.live_file_count,
+                    "dir_count": l.dir_count,
+                    "arena_bytes": l.arena_bytes,
                 })
-                .collect();
-            FffResult::ok_string(&serde_json::Value::Array(layers).to_string())
-        })
-    }
+            })
+            .collect();
+        FffResult::ok_string(&serde_json::Value::Array(layers).to_string())
+    })
 }
 
 /// Save a layer (0 for the base scan) and return the number of bytes written.
 /// # Safety
 /// Provide a live instance and a NUL-terminated UTF-8 path.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn fff_layer_save(
-    fff_handle: *mut c_void,
+pub extern "C" fn fff_layer_save(
+    fff_handle: InstanceRef<'_>,
     layer: u8,
-    path: *const c_char,
+    path: FfiStr<'_>,
 ) -> *mut FffResult {
-    let Some(path) = (unsafe { cstr_to_str(path) }) else {
+    let Some(path) = path.as_str() else {
         return FffResult::err("Path is null or invalid UTF-8");
     };
 
     // Export under the read lock, write to disk with no lock held.
-    let snapshot = unsafe {
-        with_picker_value(fff_handle, |picker| {
-            picker
-                .export_layer(layer)
-                .ok_or_else(|| FffResult::err("No such layer"))
-        })
-    };
+    let snapshot = with_picker_value(fff_handle, |picker| {
+        picker
+            .export_layer(layer)
+            .ok_or_else(|| FffResult::err("No such layer"))
+    });
     match snapshot.and_then(|s| {
         s.save(path)
             .map_err(|e| FffResult::err(&format!("Failed to save layer: {}", e)))
@@ -88,13 +77,13 @@ pub unsafe extern "C" fn fff_layer_save(
 /// on this platform. Replace the file atomically while readers hold it.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fff_open_mapped_index(
-    base_path: *const c_char,
-    index_path: *const c_char,
+    base_path: FfiStr<'_>,
+    index_path: FfiStr<'_>,
 ) -> *mut FffResult {
-    let Some(root) = (unsafe { optional_cstr(base_path) }) else {
+    let Some(root) = base_path.nonempty() else {
         return FffResult::err("Invalid base path");
     };
-    let Some(path) = (unsafe { optional_cstr(index_path) }) else {
+    let Some(path) = index_path.nonempty() else {
         return FffResult::err("Invalid index path");
     };
     let instance = crate::FffInstance::default();
@@ -121,27 +110,24 @@ pub unsafe extern "C" fn fff_open_mapped_index(
 /// this build on this platform. Replace the file atomically while readers hold it.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fff_layer_map(
-    fff_handle: *mut c_void,
-    path: *const c_char,
+    fff_handle: InstanceRef<'_>,
+    path: FfiStr<'_>,
 ) -> *mut FffResult {
-    let Some(path) = (unsafe { cstr_to_str(path) }) else {
+    let Some(path) = path.as_str() else {
         return FffResult::err("Path is null or invalid UTF-8");
     };
-    unsafe { import_layer(fff_handle, LayerSnapshot::map(path)) }
+    import_layer(fff_handle, unsafe { LayerSnapshot::map(path) })
 }
 
 /// Load a sealed overlay and return its layer ID. Fails when every layer ID is in use.
 /// # Safety
 /// Provide a live instance and a NUL-terminated UTF-8 path.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn fff_layer_load(
-    fff_handle: *mut c_void,
-    path: *const c_char,
-) -> *mut FffResult {
-    let Some(path) = (unsafe { cstr_to_str(path) }) else {
+pub extern "C" fn fff_layer_load(fff_handle: InstanceRef<'_>, path: FfiStr<'_>) -> *mut FffResult {
+    let Some(path) = path.as_str() else {
         return FffResult::err("Path is null or invalid UTF-8");
     };
-    unsafe { import_layer(fff_handle, LayerSnapshot::load(path)) }
+    import_layer(fff_handle, LayerSnapshot::load(path))
 }
 
 /// Start a base scan from a snapshot and return its file count.
@@ -150,15 +136,11 @@ pub unsafe extern "C" fn fff_layer_load(
 /// # Safety
 /// Provide a live instance and a NUL-terminated UTF-8 path.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn fff_base_load(
-    fff_handle: *mut c_void,
-    path: *const c_char,
-) -> *mut FffResult {
-    let inst = match unsafe { instance_ref(fff_handle) } {
-        Ok(i) => i,
-        Err(e) => return e,
+pub extern "C" fn fff_base_load(fff_handle: InstanceRef<'_>, path: FfiStr<'_>) -> *mut FffResult {
+    let Some(inst) = fff_handle.0 else {
+        return FffResult::missing_instance();
     };
-    let Some(path) = (unsafe { cstr_to_str(path) }) else {
+    let Some(path) = path.as_str() else {
         return FffResult::err("Path is null or invalid UTF-8");
     };
     let snapshot = match LayerSnapshot::load(path) {
@@ -173,8 +155,8 @@ pub unsafe extern "C" fn fff_base_load(
     }
 }
 
-unsafe fn import_layer(
-    fff_handle: *mut c_void,
+fn import_layer(
+    fff_handle: InstanceRef<'_>,
     snapshot: Result<LayerSnapshot, fff::Error>,
 ) -> *mut FffResult {
     let snapshot = match snapshot {
@@ -182,45 +164,18 @@ unsafe fn import_layer(
         Err(e) => return FffResult::err(&format!("Failed to load layer: {}", e)),
     };
 
-    unsafe {
-        with_picker_mut(fff_handle, |picker| match picker.import_layer(snapshot) {
-            Ok(id) => FffResult::ok_int(id as i64),
-            Err(e) => FffResult::err(&format!("Failed to import layer: {}", e)),
-        })
-    }
+    with_picker_mut(fff_handle, |picker| match picker.import_layer(snapshot) {
+        Ok(id) => FffResult::ok_int(id as i64),
+        Err(e) => FffResult::err(&format!("Failed to import layer: {}", e)),
+    })
 }
 
-unsafe fn with_picker(
-    fff_handle: *mut c_void,
-    f: impl FnOnce(&FilePicker) -> *mut FffResult,
-) -> *mut FffResult {
-    match unsafe { with_picker_value(fff_handle, |picker| Ok(f(picker))) } {
-        Ok(r) | Err(r) => r,
-    }
-}
-
-unsafe fn with_picker_value<T>(
-    fff_handle: *mut c_void,
-    f: impl FnOnce(&FilePicker) -> Result<T, *mut FffResult>,
-) -> Result<T, *mut FffResult> {
-    let inst = unsafe { instance_ref(fff_handle) }?;
-    let guard = inst
-        .picker
-        .read()
-        .map_err(|e| FffResult::err(&format!("Failed to acquire file picker lock: {}", e)))?;
-    match guard.as_ref() {
-        Some(picker) => f(picker),
-        None => Err(FffResult::err("File picker not initialized")),
-    }
-}
-
-unsafe fn with_picker_mut(
-    fff_handle: *mut c_void,
+fn with_picker_mut(
+    fff_handle: InstanceRef<'_>,
     f: impl FnOnce(&mut FilePicker) -> *mut FffResult,
 ) -> *mut FffResult {
-    let inst = match unsafe { instance_ref(fff_handle) } {
-        Ok(i) => i,
-        Err(e) => return e,
+    let Some(inst) = fff_handle.0 else {
+        return FffResult::missing_instance();
     };
     let mut guard = match inst.picker.write() {
         Ok(g) => g,

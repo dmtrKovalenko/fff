@@ -22,6 +22,7 @@ ripgrep = ["fff/ripgrep", "fff-query-parser/ripgrep"]
 zlob = ["fff/zlob", "fff-query-parser/zlob"]
 
 [dependencies]
+bumpalo = "3"
 git2.workspace = true
 
 fff = { package = "fff-search", path = "../fff-core", version = "0.12.1", default-features = false, features = ["libgit2", "definitions"] }

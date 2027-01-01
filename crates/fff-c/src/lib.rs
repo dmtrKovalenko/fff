@@ -10,16 +10,18 @@
 //! "use default" unless documented otherwise; grep mode `u8` is 0 = plain
 //! text, 1 = regex, 2 = fuzzy; multi-grep patterns are `\n`-separated.
 
-use std::ffi::{CStr, CString, c_char, c_void};
+use std::ffi::{CString, c_char, c_void};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use fff::shared::SharedQueryTracker;
+use storage::Owned;
 
 mod accessors;
 mod ffi_types;
 mod layers;
+mod storage;
 mod watch;
 
 use fff::file_picker::{FilePicker, FilePickerIgnoreOptions};
@@ -30,66 +32,25 @@ use fff::{SharedFilePicker, SharedFrecency};
 use ffi_types::{
     FFF_CREATE_OPTIONS_VERSION, FffCreateOptions, FffDirItem, FffDirSearchResult, FffFileItem,
     FffGrepMatch, FffGrepResult, FffMixedItem, FffMixedSearchResult, FffResult, FffScanProgress,
-    FffScore, FffSearchResult,
+    FffScore, FffSearchResult, FfiStr,
 };
 
-/// Opaque handle holding all per-instance state; freed by `fff_destroy`.
+// The C header spells both handles as void pointers. Only destroy takes ownership.
+/// cbindgen:no-export
+#[repr(transparent)]
+pub struct InstanceRef<'a>(Option<&'a FffInstance>);
+
+/// cbindgen:no-export
+#[repr(transparent)]
+pub struct OwnedInstance(Option<Box<FffInstance>>);
+
+#[doc = "cbindgen:no-export"]
 #[derive(Default)]
 struct FffInstance {
     picker: SharedFilePicker,
     frecency: SharedFrecency,
     query_tracker: SharedQueryTracker,
-    // we keep a single callback type
-    watch_callback: std::sync::Arc<watch::WatchCallbackSlot>,
-}
-
-/// Convert a C string to `&str`; `None` if null or invalid UTF-8.
-pub(crate) unsafe fn cstr_to_str<'a>(s: *const c_char) -> Option<&'a str> {
-    if s.is_null() {
-        None
-    } else {
-        unsafe { CStr::from_ptr(s).to_str().ok() }
-    }
-}
-
-/// Optional C string param: `None` if null, empty, or invalid UTF-8.
-pub(crate) unsafe fn optional_cstr<'a>(s: *const c_char) -> Option<&'a str> {
-    unsafe { cstr_to_str(s) }.filter(|s| !s.is_empty())
-}
-
-/// Recover a `&FffInstance` from the opaque pointer; error `FffResult` if null.
-pub(crate) unsafe fn instance_ref<'a>(
-    fff_handle: *mut c_void,
-) -> Result<&'a FffInstance, *mut FffResult> {
-    if fff_handle.is_null() {
-        Err(FffResult::err(
-            "Instance handle is null. Create one with fff_create_instance first.",
-        ))
-    } else {
-        Ok(unsafe { &*(fff_handle as *const FffInstance) })
-    }
-}
-
-/// Decode a `u8` grep mode into the core enum.
-fn grep_mode_from_u8(mode: u8) -> fff::GrepMode {
-    match mode {
-        1 => fff::GrepMode::Regex,
-        2 => fff::GrepMode::Fuzzy,
-        _ => fff::GrepMode::PlainText,
-    }
-}
-
-/// Apply "0 means default" convention.
-fn default_u32(val: u32, default: u32) -> u32 {
-    if val == 0 { default } else { val }
-}
-
-fn default_u64(val: u64, default: u64) -> u64 {
-    if val == 0 { default } else { val }
-}
-
-fn default_i32(val: i32, default: i32) -> i32 {
-    if val == 0 { default } else { val }
+    watch_callback: Arc<watch::WatchCallbackSlot>,
 }
 
 /// Create a new file finder instance (legacy 8-arg positional signature).
@@ -103,10 +64,10 @@ fn default_i32(val: i32, default: i32) -> i32 {
     note = "Use fff_create_instance_with with a pointer to FffCreateOptions instead."
 )]
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn fff_create_instance(
-    base_path: *const c_char,
-    frecency_db_path: *const c_char,
-    history_db_path: *const c_char,
+pub extern "C" fn fff_create_instance(
+    base_path: FfiStr<'_>,
+    frecency_db_path: FfiStr<'_>,
+    history_db_path: FfiStr<'_>,
     _use_unsafe_no_lock: bool,
     enable_mmap_cache: bool,
     enable_content_indexing: bool,
@@ -121,7 +82,7 @@ pub unsafe extern "C" fn fff_create_instance(
     opts.enable_content_indexing = enable_content_indexing;
     opts.watch = watch;
     opts.ai_mode = ai_mode;
-    unsafe { fff_create_instance_with(&opts as *const FffCreateOptions) }
+    create_instance(opts)
 }
 
 /// Create a new file finder instance (legacy 13-arg positional signature).
@@ -135,17 +96,17 @@ pub unsafe extern "C" fn fff_create_instance(
     note = "Use fff_create_instance_with with a pointer to FffCreateOptions instead."
 )]
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn fff_create_instance2(
-    base_path: *const c_char,
-    frecency_db_path: *const c_char,
-    history_db_path: *const c_char,
+pub extern "C" fn fff_create_instance2(
+    base_path: FfiStr<'_>,
+    frecency_db_path: FfiStr<'_>,
+    history_db_path: FfiStr<'_>,
     _use_unsafe_no_lock: bool,
     enable_mmap_cache: bool,
     enable_content_indexing: bool,
     watch: bool,
     ai_mode: bool,
-    log_file_path: *const c_char,
-    log_level: *const c_char,
+    log_file_path: FfiStr<'_>,
+    log_level: FfiStr<'_>,
     cache_budget_max_files: u64,
     cache_budget_max_bytes: u64,
     cache_budget_max_file_size: u64,
@@ -163,7 +124,7 @@ pub unsafe extern "C" fn fff_create_instance2(
     opts.cache_budget_max_files = cache_budget_max_files;
     opts.cache_budget_max_bytes = cache_budget_max_bytes;
     opts.cache_budget_max_file_size = cache_budget_max_file_size;
-    unsafe { fff_create_instance_with(&opts as *const FffCreateOptions) }
+    create_instance(opts)
 }
 
 /// Create a file finder from versioned options. `base_path` is required.
@@ -172,28 +133,33 @@ pub unsafe extern "C" fn fff_create_instance2(
 /// Pass a pointer to initialized fields through the version specified in `opts.version`.
 /// String pointers must be NUL-terminated UTF-8 or NULL.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn fff_create_instance_with(opts: *const FffCreateOptions) -> *mut FffResult {
+pub unsafe extern "C" fn fff_create_instance_with(
+    opts: *const FffCreateOptions<'_>,
+) -> *mut FffResult {
     if opts.is_null() {
         return FffResult::err("opts is null");
     }
-    let version = unsafe { (*opts).version };
+    let version = unsafe { opts.cast::<u32>().read() };
     if version == 0 || version > FFF_CREATE_OPTIONS_VERSION {
         return FffResult::err(&format!(
             "Unsupported FffCreateOptions version {} (library understands up to {})",
             version, FFF_CREATE_OPTIONS_VERSION
         ));
     }
-    let opts = unsafe { FffCreateOptions::read_versioned(opts, version) };
+    // SAFETY: the caller initialized the prefix for the validated version.
+    create_instance(unsafe { FffCreateOptions::read_versioned(opts, version) })
+}
 
-    let base_path_str = match unsafe { cstr_to_str(opts.base_path) } {
-        Some(s) if !s.is_empty() => s.to_string(),
-        _ => return FffResult::err("opts.base_path is null or empty"),
+fn create_instance(opts: FffCreateOptions<'_>) -> *mut FffResult {
+    let base_path_str = match opts.base_path.nonempty() {
+        Some(s) => s.to_string(),
+        None => return FffResult::err("opts.base_path is null or empty"),
     };
 
     let extra_ignore = if opts.extra_ignore.is_null() {
         Arc::default()
     } else {
-        let Some(rules) = (unsafe { cstr_to_str(opts.extra_ignore) }) else {
+        let Some(rules) = opts.extra_ignore.as_str() else {
             return FffResult::err("extra_ignore is not valid UTF-8");
         };
         rules.lines().map(str::to_owned).collect()
@@ -204,15 +170,15 @@ pub unsafe extern "C" fn fff_create_instance_with(opts: *const FffCreateOptions)
         disable_ignore_files: opts.disable_ignore_files,
     };
 
-    if let Some(log_path) = unsafe { optional_cstr(opts.log_file_path) } {
-        let level = unsafe { optional_cstr(opts.log_level) };
+    if let Some(log_path) = opts.log_file_path.nonempty() {
+        let level = opts.log_level.nonempty();
         if let Err(e) = fff::log::init_tracing(log_path, level, None) {
             return FffResult::err(&format!("Failed to init tracing: {}", e));
         }
     }
 
-    let frecency_path = unsafe { optional_cstr(opts.frecency_db_path) }.map(|s| s.to_string());
-    let history_path = unsafe { optional_cstr(opts.history_db_path) }.map(|s| s.to_string());
+    let frecency_path = opts.frecency_db_path.nonempty().map(|s| s.to_string());
+    let history_path = opts.history_db_path.nonempty().map(|s| s.to_string());
 
     let shared_picker = SharedFilePicker::default();
     let shared_frecency = SharedFrecency::default();
@@ -284,7 +250,7 @@ pub unsafe extern "C" fn fff_create_instance_with(opts: *const FffCreateOptions)
         picker: shared_picker,
         frecency: shared_frecency,
         query_tracker,
-        watch_callback: std::sync::Arc::new(watch::WatchCallbackSlot::default()),
+        watch_callback: Arc::default(),
     });
 
     let fff_handle = Box::into_raw(instance) as *mut c_void;
@@ -323,31 +289,19 @@ unsafe extern "C" fn fff_create_instance_with_value(opts: LegacyCreateOptions) -
 /// Destroy a file finder instance and free all its resources.
 ///
 /// ## Safety
-/// `fff_handle` must be a valid pointer returned by `fff_create_instance`, or null (no-op).
+/// Pass a live instance once, after all other calls on it have returned, or null.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn fff_destroy(fff_handle: *mut c_void) {
-    if fff_handle.is_null() {
-        return;
-    }
-
-    let instance = unsafe { Box::from_raw(fff_handle as *mut FffInstance) };
+pub extern "C" fn fff_destroy(fff_handle: OwnedInstance) {
+    let Some(instance) = fff_handle.0 else { return };
 
     // The C callback and user_data may be freed as soon as this returns.
     instance.picker.shutdown_watches_and_wait();
     instance.watch_callback.clear();
 
-    if let Ok(mut guard) = instance.picker.write()
-        && let Some(picker) = guard.take()
-    {
-        drop(picker);
-    }
-
-    if let Ok(mut guard) = instance.frecency.write() {
-        *guard = None;
-    }
-    if let Ok(mut guard) = instance.query_tracker.write() {
-        *guard = None;
-    }
+    // Drop the index and databases outside their locks.
+    drop(instance.picker.write().map(|mut guard| guard.take()));
+    drop(instance.frecency.write().map(|mut guard| guard.take()));
+    drop(instance.query_tracker.write().map(|mut guard| guard.take()));
 }
 
 /// Perform fuzzy search on indexed files.
@@ -360,71 +314,25 @@ pub unsafe extern "C" fn fff_destroy(fff_handle: *mut c_void) {
 /// * `fff_handle` must be a valid instance pointer from `fff_create_instance`.
 /// * `query` and `current_file` must be valid null-terminated UTF-8 strings or NULL.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn fff_search(
-    fff_handle: *mut c_void,
-    query: *const c_char,
-    current_file: *const c_char,
+pub extern "C" fn fff_search(
+    fff_handle: InstanceRef<'_>,
+    query: FfiStr<'_>,
+    current_file: FfiStr<'_>,
     max_threads: u32,
     page_index: u32,
     page_size: u32,
     combo_boost_multiplier: i32,
     min_combo_count: u32,
 ) -> *mut FffResult {
-    let inst = match unsafe { instance_ref(fff_handle) } {
-        Ok(i) => i,
-        Err(e) => return e,
-    };
-
-    let query_str = match unsafe { cstr_to_str(query) } {
-        Some(s) => s,
-        None => return FffResult::err("Query is null or invalid UTF-8"),
-    };
-
-    let current_file_str = unsafe { optional_cstr(current_file) };
-    let page_size = default_u32(page_size, 100) as usize;
-    let min_combo_count = default_u32(min_combo_count, 3);
-    let combo_boost_multiplier = default_i32(combo_boost_multiplier, 100);
-
-    let picker_guard = match inst.picker.read() {
-        Ok(g) => g,
-        Err(e) => return FffResult::err(&format!("Failed to acquire file picker lock: {}", e)),
-    };
-
-    let picker = match picker_guard.as_ref() {
-        Some(p) => p,
-        None => {
-            return FffResult::err("File picker not initialized. Call fff_create_instance first.");
-        }
-    };
-
-    // Get query tracker ref for combo matching
-    let qt_guard = match inst.query_tracker.read() {
-        Ok(q) => q,
-        Err(_) => return FffResult::err("Failed to acquire query tracker lock"),
-    };
-    let query_tracker_ref = qt_guard.as_ref();
-
-    let parser = QueryParser::default();
-    let parsed = parser.parse(query_str);
-
-    let results = picker.fuzzy_search(
-        &parsed,
-        query_tracker_ref,
-        FuzzySearchOptions {
-            max_threads: max_threads as usize,
-            current_file: current_file_str,
-            project_path: Some(picker.shared_base_path()),
-            combo_boost_score_multiplier: combo_boost_multiplier,
-            min_combo_count,
-            pagination: PaginationArgs {
-                offset: page_index as usize,
-                limit: page_size,
-            },
-        },
-    );
-
-    let search_result = FffSearchResult::from_core(&results, picker);
-    FffResult::ok_handle(search_result as *mut c_void)
+    search(
+        fff_handle,
+        query,
+        current_file,
+        max_threads,
+        page_index,
+        page_size,
+        SearchKind::Files(combo_boost_multiplier, min_combo_count),
+    )
 }
 
 /// Glob-only search: filter indexed files by a single glob pattern (passed
@@ -437,56 +345,23 @@ pub unsafe extern "C" fn fff_search(
 /// * `fff_handle` must be a valid instance pointer from `fff_create_instance`.
 /// * `pattern` and `current_file` must be valid null-terminated UTF-8 strings or NULL.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn fff_glob(
-    fff_handle: *mut c_void,
-    pattern: *const c_char,
-    current_file: *const c_char,
+pub extern "C" fn fff_glob(
+    fff_handle: InstanceRef<'_>,
+    pattern: FfiStr<'_>,
+    current_file: FfiStr<'_>,
     max_threads: u32,
     page_index: u32,
     page_size: u32,
 ) -> *mut FffResult {
-    let inst = match unsafe { instance_ref(fff_handle) } {
-        Ok(i) => i,
-        Err(e) => return e,
-    };
-
-    let pattern_str = match unsafe { cstr_to_str(pattern) } {
-        Some(s) if !s.is_empty() => s,
-        _ => return FffResult::err("Pattern is null, empty, or invalid UTF-8"),
-    };
-
-    let current_file_str = unsafe { optional_cstr(current_file) };
-    let page_size = default_u32(page_size, 100) as usize;
-
-    let picker_guard = match inst.picker.read() {
-        Ok(g) => g,
-        Err(e) => return FffResult::err(&format!("Failed to acquire file picker lock: {}", e)),
-    };
-
-    let picker = match picker_guard.as_ref() {
-        Some(p) => p,
-        None => {
-            return FffResult::err("File picker not initialized. Call fff_create_instance first.");
-        }
-    };
-
-    let results = picker.glob(
-        pattern_str,
-        FuzzySearchOptions {
-            max_threads: max_threads as usize,
-            current_file: current_file_str,
-            project_path: Some(picker.shared_base_path()),
-            combo_boost_score_multiplier: 0,
-            min_combo_count: 0,
-            pagination: PaginationArgs {
-                offset: page_index as usize,
-                limit: page_size,
-            },
-        },
-    );
-
-    let search_result = FffSearchResult::from_core(&results, picker);
-    FffResult::ok_handle(search_result as *mut c_void)
+    search(
+        fff_handle,
+        pattern,
+        current_file,
+        max_threads,
+        page_index,
+        page_size,
+        SearchKind::Glob,
+    )
 }
 
 /// Perform fuzzy search on indexed directories.
@@ -498,59 +373,23 @@ pub unsafe extern "C" fn fff_glob(
 /// * `fff_handle` must be a valid instance pointer from `fff_create_instance`.
 /// * `query` and `current_file` must be valid null-terminated UTF-8 strings or NULL.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn fff_search_directories(
-    fff_handle: *mut c_void,
-    query: *const c_char,
-    current_file: *const c_char,
+pub extern "C" fn fff_search_directories(
+    fff_handle: InstanceRef<'_>,
+    query: FfiStr<'_>,
+    current_file: FfiStr<'_>,
     max_threads: u32,
     page_index: u32,
     page_size: u32,
 ) -> *mut FffResult {
-    let inst = match unsafe { instance_ref(fff_handle) } {
-        Ok(i) => i,
-        Err(e) => return e,
-    };
-
-    let query_str = match unsafe { cstr_to_str(query) } {
-        Some(s) => s,
-        None => return FffResult::err("Query is null or invalid UTF-8"),
-    };
-
-    let current_file_str = unsafe { optional_cstr(current_file) };
-    let page_size = default_u32(page_size, 100) as usize;
-
-    let picker_guard = match inst.picker.read() {
-        Ok(g) => g,
-        Err(e) => return FffResult::err(&format!("Failed to acquire file picker lock: {}", e)),
-    };
-
-    let picker = match picker_guard.as_ref() {
-        Some(p) => p,
-        None => {
-            return FffResult::err("File picker not initialized. Call fff_create_instance first.");
-        }
-    };
-
-    let parser = QueryParser::new(fff_query_parser::DirSearchConfig);
-    let parsed = parser.parse(query_str);
-
-    let results = picker.fuzzy_search_directories(
-        &parsed,
-        FuzzySearchOptions {
-            max_threads: max_threads as usize,
-            current_file: current_file_str,
-            project_path: Some(picker.shared_base_path()),
-            combo_boost_score_multiplier: 0,
-            min_combo_count: 0,
-            pagination: PaginationArgs {
-                offset: page_index as usize,
-                limit: page_size,
-            },
-        },
-    );
-
-    let dir_result = FffDirSearchResult::from_core(&results, picker);
-    FffResult::ok_handle(dir_result as *mut c_void)
+    search(
+        fff_handle,
+        query,
+        current_file,
+        max_threads,
+        page_index,
+        page_size,
+        SearchKind::Directories,
+    )
 }
 
 /// Perform a mixed fuzzy search across both files and directories.
@@ -562,70 +401,25 @@ pub unsafe extern "C" fn fff_search_directories(
 /// * `fff_handle` must be a valid instance pointer from `fff_create_instance`.
 /// * `query` and `current_file` must be valid null-terminated UTF-8 strings or NULL.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn fff_search_mixed(
-    fff_handle: *mut c_void,
-    query: *const c_char,
-    current_file: *const c_char,
+pub extern "C" fn fff_search_mixed(
+    fff_handle: InstanceRef<'_>,
+    query: FfiStr<'_>,
+    current_file: FfiStr<'_>,
     max_threads: u32,
     page_index: u32,
     page_size: u32,
     combo_boost_multiplier: i32,
     min_combo_count: u32,
 ) -> *mut FffResult {
-    let inst = match unsafe { instance_ref(fff_handle) } {
-        Ok(i) => i,
-        Err(e) => return e,
-    };
-
-    let query_str = match unsafe { cstr_to_str(query) } {
-        Some(s) => s,
-        None => return FffResult::err("Query is null or invalid UTF-8"),
-    };
-
-    let current_file_str = unsafe { optional_cstr(current_file) };
-    let page_size = default_u32(page_size, 100) as usize;
-    let min_combo_count = default_u32(min_combo_count, 3);
-    let combo_boost_multiplier = default_i32(combo_boost_multiplier, 100);
-
-    let picker_guard = match inst.picker.read() {
-        Ok(g) => g,
-        Err(e) => return FffResult::err(&format!("Failed to acquire file picker lock: {}", e)),
-    };
-
-    let picker = match picker_guard.as_ref() {
-        Some(p) => p,
-        None => {
-            return FffResult::err("File picker not initialized. Call fff_create_instance first.");
-        }
-    };
-
-    let qt_guard = match inst.query_tracker.read() {
-        Ok(q) => q,
-        Err(_) => return FffResult::err("Failed to acquire query tracker lock"),
-    };
-    let query_tracker_ref = qt_guard.as_ref();
-
-    let parser = QueryParser::new(fff_query_parser::MixedSearchConfig);
-    let parsed = parser.parse(query_str);
-
-    let results = picker.fuzzy_search_mixed(
-        &parsed,
-        query_tracker_ref,
-        FuzzySearchOptions {
-            max_threads: max_threads as usize,
-            current_file: current_file_str,
-            project_path: Some(picker.shared_base_path()),
-            combo_boost_score_multiplier: combo_boost_multiplier,
-            min_combo_count,
-            pagination: PaginationArgs {
-                offset: page_index as usize,
-                limit: page_size,
-            },
-        },
-    );
-
-    let mixed_result = FffMixedSearchResult::from_core(&results, picker);
-    FffResult::ok_handle(mixed_result as *mut c_void)
+    search(
+        fff_handle,
+        query,
+        current_file,
+        max_threads,
+        page_index,
+        page_size,
+        SearchKind::Mixed(combo_boost_multiplier, min_combo_count),
+    )
 }
 
 /// Perform content search (grep) across indexed files.
@@ -641,9 +435,9 @@ pub unsafe extern "C" fn fff_search_mixed(
 /// * `fff_handle` must be a valid instance pointer from `fff_create_instance`.
 /// * `query` must be a valid null-terminated UTF-8 string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn fff_live_grep(
-    fff_handle: *mut c_void,
-    query: *const c_char,
+pub extern "C" fn fff_live_grep(
+    fff_handle: InstanceRef<'_>,
+    query: FfiStr<'_>,
     mode: u8,
     max_file_size: u64,
     max_matches_per_file: u32,
@@ -655,23 +449,21 @@ pub unsafe extern "C" fn fff_live_grep(
     after_context: u32,
     classify_definitions: u8,
 ) -> *mut FffResult {
-    unsafe {
-        fff_live_grep_ex(
-            fff_handle,
-            query,
-            mode,
-            max_file_size,
-            max_matches_per_file,
-            smart_case,
-            file_offset,
-            page_limit,
-            time_budget_ms,
-            false,
-            before_context,
-            after_context,
-            classify_definitions,
-        )
-    }
+    fff_live_grep_ex(
+        fff_handle,
+        query,
+        mode,
+        max_file_size,
+        max_matches_per_file,
+        smart_case,
+        file_offset,
+        page_limit,
+        time_budget_ms,
+        false,
+        before_context,
+        after_context,
+        classify_definitions,
+    )
 }
 
 /// [`fff_live_grep`] plus `enforce_time_budget`: when true the budget also bounds
@@ -680,9 +472,9 @@ pub unsafe extern "C" fn fff_live_grep(
 /// ## Safety
 /// Same as [`fff_live_grep`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn fff_live_grep_ex(
-    fff_handle: *mut c_void,
-    query: *const c_char,
+pub extern "C" fn fff_live_grep_ex(
+    fff_handle: InstanceRef<'_>,
+    query: FfiStr<'_>,
     mode: u8,
     max_file_size: u64,
     max_matches_per_file: u32,
@@ -700,55 +492,40 @@ pub unsafe extern "C" fn fff_live_grep_ex(
             "classify_definitions must be 0 (off), 1 (classify), 2 (definition_only), or 3 (usage_only)",
         );
     };
-    let inst = match unsafe { instance_ref(fff_handle) } {
-        Ok(i) => i,
-        Err(e) => return e,
+    let Some(inst) = fff_handle.0 else {
+        return FffResult::missing_instance();
     };
 
-    let query_str = match unsafe { cstr_to_str(query) } {
+    let query_str = match query.as_str() {
         Some(s) => s,
         None => return FffResult::err("Query is null or invalid UTF-8"),
     };
 
-    let picker_guard = match inst.picker.read() {
-        Ok(g) => g,
-        Err(e) => return FffResult::err(&format!("Failed to acquire file picker lock: {}", e)),
-    };
+    inst.with_search_picker(|picker| {
+        let parsed = if picker.mode().is_ai() {
+            fff::QueryParser::new(fff_query_parser::AiGrepConfig).parse(query_str)
+        } else {
+            fff::grep::parse_grep_query(query_str)
+        };
 
-    let picker = match picker_guard.as_ref() {
-        Some(p) => p,
-        None => {
-            return FffResult::err("File picker not initialized. Call fff_create_instance first.");
-        }
-    };
+        let options = fff::GrepSearchOptions {
+            max_file_size: default_if_zero(max_file_size, fff::constants::MAX_FFFILE_SIZE),
+            max_matches_per_file: max_matches_per_file as usize,
+            smart_case,
+            file_offset: file_offset as usize,
+            page_limit: default_if_zero(page_limit, 50) as usize,
+            mode: grep_mode_from_u8(mode),
+            time_budget_ms,
+            enforce_time_budget,
+            before_context: before_context as usize,
+            after_context: after_context as usize,
+            classify_definitions,
+            ..Default::default()
+        };
 
-    let is_ai = picker.mode().is_ai();
-    let parsed = if is_ai {
-        fff::QueryParser::new(fff_query_parser::AiGrepConfig).parse(query_str)
-    } else {
-        fff::grep::parse_grep_query(query_str)
-    };
-
-    let options = fff::GrepSearchOptions {
-        max_file_size: default_u64(max_file_size, 10 * 1024 * 1024),
-        max_matches_per_file: max_matches_per_file as usize,
-        smart_case,
-        casing: None,
-        file_offset: file_offset as usize,
-        page_limit: default_u32(page_limit, 50) as usize,
-        mode: grep_mode_from_u8(mode),
-        time_budget_ms,
-        enforce_time_budget,
-        before_context: before_context as usize,
-        after_context: after_context as usize,
-        classify_definitions,
-        trim_whitespace: false,
-        abort_signal: None,
-    };
-
-    let result = picker.grep(&parsed, &options);
-    let grep_result = FffGrepResult::from_core(&result, picker);
-    FffResult::ok_handle(grep_result as *mut c_void)
+        let result = picker.grep(&parsed, &options);
+        FffResult::ok_handle(FffGrepResult::from_core(&result, picker).cast())
+    })
 }
 
 /// Multi-pattern OR search (SIMD Aho-Corasick): lines matching ANY pattern.
@@ -761,10 +538,10 @@ pub unsafe extern "C" fn fff_live_grep_ex(
 /// * `fff_handle` must be a valid instance pointer from `fff_create_instance`.
 /// * `patterns_joined` and `constraints` must be valid null-terminated UTF-8 or NULL.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn fff_multi_grep(
-    fff_handle: *mut c_void,
-    patterns_joined: *const c_char,
-    constraints: *const c_char,
+pub extern "C" fn fff_multi_grep(
+    fff_handle: InstanceRef<'_>,
+    patterns_joined: FfiStr<'_>,
+    constraints: FfiStr<'_>,
     max_file_size: u64,
     max_matches_per_file: u32,
     smart_case: bool,
@@ -775,23 +552,21 @@ pub unsafe extern "C" fn fff_multi_grep(
     after_context: u32,
     classify_definitions: u8,
 ) -> *mut FffResult {
-    unsafe {
-        fff_multi_grep_ex(
-            fff_handle,
-            patterns_joined,
-            constraints,
-            max_file_size,
-            max_matches_per_file,
-            smart_case,
-            file_offset,
-            page_limit,
-            time_budget_ms,
-            false,
-            before_context,
-            after_context,
-            classify_definitions,
-        )
-    }
+    fff_multi_grep_ex(
+        fff_handle,
+        patterns_joined,
+        constraints,
+        max_file_size,
+        max_matches_per_file,
+        smart_case,
+        file_offset,
+        page_limit,
+        time_budget_ms,
+        false,
+        before_context,
+        after_context,
+        classify_definitions,
+    )
 }
 
 /// [`fff_multi_grep`] plus `enforce_time_budget`, as in [`fff_live_grep_ex`].
@@ -799,10 +574,10 @@ pub unsafe extern "C" fn fff_multi_grep(
 /// ## Safety
 /// Same as [`fff_multi_grep`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn fff_multi_grep_ex(
-    fff_handle: *mut c_void,
-    patterns_joined: *const c_char,
-    constraints: *const c_char,
+pub extern "C" fn fff_multi_grep_ex(
+    fff_handle: InstanceRef<'_>,
+    patterns_joined: FfiStr<'_>,
+    constraints: FfiStr<'_>,
     max_file_size: u64,
     max_matches_per_file: u32,
     smart_case: bool,
@@ -819,64 +594,47 @@ pub unsafe extern "C" fn fff_multi_grep_ex(
             "classify_definitions must be 0 (off), 1 (classify), 2 (definition_only), or 3 (usage_only)",
         );
     };
-    let inst = match unsafe { instance_ref(fff_handle) } {
-        Ok(i) => i,
-        Err(e) => return e,
+    let Some(inst) = fff_handle.0 else {
+        return FffResult::missing_instance();
     };
 
-    let patterns_str = match unsafe { cstr_to_str(patterns_joined) } {
-        Some(s) if !s.is_empty() => s,
-        _ => return FffResult::err("patterns_joined is null or empty"),
+    let Some(patterns_str) = patterns_joined.nonempty() else {
+        return FffResult::err("patterns_joined is null or empty");
     };
 
     let patterns: Vec<&str> = patterns_str.split('\n').collect();
-    if patterns.is_empty() || patterns.iter().all(|p| p.is_empty()) {
+    if patterns.iter().all(|p| p.is_empty()) {
         return FffResult::err("patterns must not be empty");
     }
 
-    let constraints_str = unsafe { optional_cstr(constraints) };
+    let constraints_str = constraints.nonempty();
 
-    let picker_guard = match inst.picker.read() {
-        Ok(g) => g,
-        Err(e) => return FffResult::err(&format!("Failed to acquire file picker lock: {}", e)),
-    };
+    inst.with_search_picker(|picker| {
+        // Parse constraints from the optional string (e.g. "*.rs /src/")
+        let parsed_constraints = constraints_str
+            .map(|c| fff::QueryParser::new(fff_query_parser::AiGrepConfig).parse_constraints(c));
 
-    let picker = match picker_guard.as_ref() {
-        Some(p) => p,
-        None => {
-            return FffResult::err("File picker not initialized. Call fff_create_instance first.");
-        }
-    };
+        let options = fff::GrepSearchOptions {
+            max_file_size: default_if_zero(max_file_size, fff::constants::MAX_FFFILE_SIZE),
+            max_matches_per_file: max_matches_per_file as usize,
+            smart_case,
+            file_offset: file_offset as usize,
+            page_limit: default_if_zero(page_limit, 50) as usize,
+            time_budget_ms,
+            enforce_time_budget,
+            before_context: before_context as usize,
+            after_context: after_context as usize,
+            classify_definitions,
+            ..Default::default()
+        };
 
-    // Parse constraints from the optional string (e.g. "*.rs /src/")
-    let parsed_constraints = constraints_str
-        .map(|c| fff::QueryParser::new(fff_query_parser::AiGrepConfig).parse_constraints(c));
-
-    let constraint_refs: &[fff::Constraint<'_>] = match &parsed_constraints {
-        Some(constraints) => constraints,
-        None => &[],
-    };
-
-    let options = fff::GrepSearchOptions {
-        max_file_size: default_u64(max_file_size, 10 * 1024 * 1024),
-        max_matches_per_file: max_matches_per_file as usize,
-        smart_case,
-        casing: None,
-        file_offset: file_offset as usize,
-        page_limit: default_u32(page_limit, 50) as usize,
-        mode: fff::GrepMode::PlainText, // ignored by multi_grep_search
-        time_budget_ms,
-        enforce_time_budget,
-        before_context: before_context as usize,
-        after_context: after_context as usize,
-        classify_definitions,
-        trim_whitespace: false,
-        abort_signal: None,
-    };
-
-    let result = picker.multi_grep(&patterns, constraint_refs, &options);
-    let grep_result = FffGrepResult::from_core(&result, picker);
-    FffResult::ok_handle(grep_result as *mut c_void)
+        let result = picker.multi_grep(
+            &patterns,
+            parsed_constraints.as_deref().unwrap_or_default(),
+            &options,
+        );
+        FffResult::ok_handle(FffGrepResult::from_core(&result, picker).cast())
+    })
 }
 
 /// Trigger a rescan of the file index.
@@ -884,10 +642,9 @@ pub unsafe extern "C" fn fff_multi_grep_ex(
 /// ## Safety
 /// `fff_handle` must be a valid instance pointer from `fff_create_instance`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn fff_scan_files(fff_handle: *mut c_void) -> *mut FffResult {
-    let inst = match unsafe { instance_ref(fff_handle) } {
-        Ok(i) => i,
-        Err(e) => return e,
+pub extern "C" fn fff_scan_files(fff_handle: InstanceRef<'_>) -> *mut FffResult {
+    let Some(inst) = fff_handle.0 else {
+        return FffResult::missing_instance();
     };
 
     // Async: rescan runs on a BG thread, caller returns immediately.
@@ -903,17 +660,13 @@ pub unsafe extern "C" fn fff_scan_files(fff_handle: *mut c_void) -> *mut FffResu
 /// ## Safety
 /// `fff_handle` must be a valid instance pointer from `fff_create_instance`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn fff_is_scanning(fff_handle: *mut c_void) -> bool {
-    let inst = match unsafe { instance_ref(fff_handle) } {
-        Ok(i) => i,
-        Err(_) => return false,
+pub extern "C" fn fff_is_scanning(fff_handle: InstanceRef<'_>) -> bool {
+    let Some(inst) = fff_handle.0 else {
+        return false;
     };
-
     inst.picker
         .read()
-        .ok()
-        .and_then(|guard| guard.as_ref().map(|p| p.is_scan_active()))
-        .unwrap_or(false)
+        .is_ok_and(|guard| guard.as_ref().is_some_and(FilePicker::is_scan_active))
 }
 
 /// Get the picker's base path as a heap C string in `handle`;
@@ -922,23 +675,10 @@ pub unsafe extern "C" fn fff_is_scanning(fff_handle: *mut c_void) -> bool {
 /// ## Safety
 /// `fff_handle` must be a valid instance pointer from `fff_create_instance`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn fff_get_base_path(fff_handle: *mut c_void) -> *mut FffResult {
-    let inst = match unsafe { instance_ref(fff_handle) } {
-        Ok(i) => i,
-        Err(e) => return e,
-    };
-
-    let guard = match inst.picker.read() {
-        Ok(g) => g,
-        Err(e) => return FffResult::err(&format!("Failed to acquire file picker lock: {}", e)),
-    };
-
-    let picker = match guard.as_ref() {
-        Some(p) => p,
-        None => return FffResult::err("File picker not initialized"),
-    };
-
-    FffResult::ok_string(&picker.base_path().to_string_lossy())
+pub extern "C" fn fff_get_base_path(fff_handle: InstanceRef<'_>) -> *mut FffResult {
+    with_picker(fff_handle, |picker| {
+        FffResult::ok_string(&picker.base_path().to_string_lossy())
+    })
 }
 
 /// Get scan progress information.
@@ -946,24 +686,11 @@ pub unsafe extern "C" fn fff_get_base_path(fff_handle: *mut c_void) -> *mut FffR
 /// ## Safety
 /// `fff_handle` must be a valid instance pointer from `fff_create_instance`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn fff_get_scan_progress(fff_handle: *mut c_void) -> *mut FffResult {
-    let inst = match unsafe { instance_ref(fff_handle) } {
-        Ok(i) => i,
-        Err(e) => return e,
-    };
-
-    let guard = match inst.picker.read() {
-        Ok(g) => g,
-        Err(e) => return FffResult::err(&format!("Failed to acquire file picker lock: {}", e)),
-    };
-
-    let picker = match guard.as_ref() {
-        Some(p) => p,
-        None => return FffResult::err("File picker not initialized"),
-    };
-
-    let result = Box::into_raw(Box::new(FffScanProgress::from(picker.get_scan_progress())));
-    FffResult::ok_handle(result as *mut c_void)
+pub extern "C" fn fff_get_scan_progress(fff_handle: InstanceRef<'_>) -> *mut FffResult {
+    with_picker(fff_handle, |picker| {
+        let result = Box::into_raw(Box::new(FffScanProgress::from(picker.get_scan_progress())));
+        FffResult::ok_handle(result.cast())
+    })
 }
 
 /// Wait for initial scan to complete.
@@ -971,13 +698,12 @@ pub unsafe extern "C" fn fff_get_scan_progress(fff_handle: *mut c_void) -> *mut 
 /// ## Safety
 /// `fff_handle` must be a valid instance pointer from `fff_create_instance`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn fff_wait_for_scan(
-    fff_handle: *mut c_void,
+pub extern "C" fn fff_wait_for_scan(
+    fff_handle: InstanceRef<'_>,
     timeout_ms: u64,
 ) -> *mut FffResult {
-    let FffInstance { picker, .. } = match unsafe { instance_ref(fff_handle) } {
-        Ok(i) => i,
-        Err(e) => return e,
+    let Some(FffInstance { picker, .. }) = fff_handle.0 else {
+        return FffResult::missing_instance();
     };
 
     let completed = picker.wait_for_scan(Duration::from_millis(timeout_ms));
@@ -990,13 +716,12 @@ pub unsafe extern "C" fn fff_wait_for_scan(
 /// # Safety
 /// `fff_handle` must be a valid instance pointer from `fff_create_instance`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn fff_wait_for_indexing_complete(
-    fff_handle: *mut c_void,
+pub extern "C" fn fff_wait_for_indexing_complete(
+    fff_handle: InstanceRef<'_>,
     timeout_ms: u64,
 ) -> *mut FffResult {
-    let instance = match unsafe { instance_ref(fff_handle) } {
-        Ok(instance) => instance,
-        Err(error) => return error,
+    let Some(instance) = fff_handle.0 else {
+        return FffResult::missing_instance();
     };
     let completed = instance
         .picker
@@ -1009,13 +734,12 @@ pub unsafe extern "C" fn fff_wait_for_indexing_complete(
 /// ## Safety
 /// `fff_handle` must be a valid instance pointer from `fff_create_instance`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn fff_wait_for_watcher(
-    fff_handle: *mut c_void,
+pub extern "C" fn fff_wait_for_watcher(
+    fff_handle: InstanceRef<'_>,
     timeout_ms: u64,
 ) -> *mut FffResult {
-    let inst = match unsafe { instance_ref(fff_handle) } {
-        Ok(i) => i,
-        Err(e) => return e,
+    let Some(inst) = fff_handle.0 else {
+        return FffResult::missing_instance();
     };
 
     let completed = inst
@@ -1030,16 +754,15 @@ pub unsafe extern "C" fn fff_wait_for_watcher(
 /// * `fff_handle` must be a valid instance pointer from `fff_create_instance`.
 /// * `new_path` must be a valid null-terminated UTF-8 string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn fff_restart_index(
-    fff_handle: *mut c_void,
-    new_path: *const c_char,
+pub extern "C" fn fff_restart_index(
+    fff_handle: InstanceRef<'_>,
+    new_path: FfiStr<'_>,
 ) -> *mut FffResult {
-    let inst = match unsafe { instance_ref(fff_handle) } {
-        Ok(i) => i,
-        Err(e) => return e,
+    let Some(inst) = fff_handle.0 else {
+        return FffResult::missing_instance();
     };
 
-    let path_str = match unsafe { cstr_to_str(new_path) } {
+    let path_str = match new_path.as_str() {
         Some(s) => s,
         None => return FffResult::err("Path is null or invalid UTF-8"),
     };
@@ -1054,51 +777,35 @@ pub unsafe extern "C" fn fff_restart_index(
         Err(e) => return FffResult::err(&format!("Failed to canonicalize path: {}", e)),
     };
 
-    let guard = match inst.picker.write() {
-        Ok(g) => g,
-        Err(e) => return FffResult::err(&format!("Failed to acquire file picker lock: {}", e)),
+    let mut options = fff::FilePickerOptions {
+        base_path: canonical_path.to_string_lossy().into_owned(),
+        enable_content_indexing: true,
+        ..Default::default()
     };
-
-    let (warmup_caches, content_indexing, watch, mode, fs_root, home_dir, follow_symlinks) =
-        if let Some(ref picker) = *guard {
-            (
-                picker.has_mmap_cache(),
-                picker.has_content_indexing(),
-                picker.has_watcher(),
-                picker.mode(),
-                picker.fs_root_scanning_enabled(),
-                picker.home_dir_scanning_enabled(),
-                picker.follows_symlinks(),
-            )
-        } else {
-            (false, true, true, FFFMode::default(), false, false, false)
+    let ignore_options = {
+        let guard = match inst.picker.read() {
+            Ok(g) => g,
+            Err(e) => return FffResult::err(&format!("Failed to acquire file picker lock: {e}")),
         };
-    let git_recency = guard
-        .as_ref()
-        .map(|p| p.git_recency_config())
-        .unwrap_or_default();
-    let ignore_options = guard
-        .as_ref()
-        .map(|picker| picker.ignore_options().clone())
-        .unwrap_or_default();
-
-    drop(guard);
+        if let Some(picker) = guard.as_ref() {
+            options.enable_mmap_cache = picker.has_mmap_cache();
+            options.enable_content_indexing = picker.has_content_indexing();
+            options.watch = picker.has_watcher();
+            options.mode = picker.mode();
+            options.enable_fs_root_scanning = picker.fs_root_scanning_enabled();
+            options.enable_home_dir_scanning = picker.home_dir_scanning_enabled();
+            options.follow_symlinks = picker.follows_symlinks();
+            options.git_recency = picker.git_recency_config();
+            picker.ignore_options().clone()
+        } else {
+            FilePickerIgnoreOptions::default()
+        }
+    };
 
     match FilePicker::new_with_shared_state_and_ignore_options(
         inst.picker.clone(),
         inst.frecency.clone(),
-        fff::FilePickerOptions {
-            base_path: canonical_path.to_string_lossy().to_string(),
-            enable_mmap_cache: warmup_caches,
-            enable_content_indexing: content_indexing,
-            watch,
-            mode,
-            cache_budget: None,
-            follow_symlinks,
-            enable_fs_root_scanning: fs_root,
-            enable_home_dir_scanning: home_dir,
-            git_recency,
-        },
+        options,
         ignore_options,
     ) {
         Ok(()) => FffResult::ok_empty(),
@@ -1111,10 +818,9 @@ pub unsafe extern "C" fn fff_restart_index(
 /// ## Safety
 /// `fff_handle` must be a valid instance pointer from `fff_create_instance`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn fff_refresh_git_status(fff_handle: *mut c_void) -> *mut FffResult {
-    let inst = match unsafe { instance_ref(fff_handle) } {
-        Ok(i) => i,
-        Err(e) => return e,
+pub extern "C" fn fff_refresh_git_status(fff_handle: InstanceRef<'_>) -> *mut FffResult {
+    let Some(inst) = fff_handle.0 else {
+        return FffResult::missing_instance();
     };
 
     match inst.picker.refresh_git_status(&inst.frecency) {
@@ -1129,22 +835,21 @@ pub unsafe extern "C" fn fff_refresh_git_status(fff_handle: *mut c_void) -> *mut
 /// * `fff_handle` must be a valid instance pointer from `fff_create_instance`.
 /// * `query` and `file_path` must be valid null-terminated UTF-8 strings.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn fff_track_query(
-    fff_handle: *mut c_void,
-    query: *const c_char,
-    file_path: *const c_char,
+pub extern "C" fn fff_track_query(
+    fff_handle: InstanceRef<'_>,
+    query: FfiStr<'_>,
+    file_path: FfiStr<'_>,
 ) -> *mut FffResult {
-    let inst = match unsafe { instance_ref(fff_handle) } {
-        Ok(i) => i,
-        Err(e) => return e,
+    let Some(inst) = fff_handle.0 else {
+        return FffResult::missing_instance();
     };
 
-    let query_str = match unsafe { cstr_to_str(query) } {
+    let query_str = match query.as_str() {
         Some(s) => s,
         None => return FffResult::err("Query is null or invalid UTF-8"),
     };
 
-    let path_str = match unsafe { cstr_to_str(file_path) } {
+    let path_str = match file_path.as_str() {
         Some(s) => s,
         None => return FffResult::err("File path is null or invalid UTF-8"),
     };
@@ -1187,13 +892,12 @@ pub unsafe extern "C" fn fff_track_query(
 /// ## Safety
 /// `fff_handle` must be a valid instance pointer from `fff_create_instance`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn fff_get_historical_query(
-    fff_handle: *mut c_void,
+pub extern "C" fn fff_get_historical_query(
+    fff_handle: InstanceRef<'_>,
     offset: u64,
 ) -> *mut FffResult {
-    let inst = match unsafe { instance_ref(fff_handle) } {
-        Ok(i) => i,
-        Err(e) => return e,
+    let Some(inst) = fff_handle.0 else {
+        return FffResult::missing_instance();
     };
 
     let project_path = {
@@ -1231,11 +935,12 @@ pub unsafe extern "C" fn fff_get_historical_query(
 ///   a limited health check (version + git only).
 /// * `test_path` can be null or a valid null-terminated UTF-8 string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn fff_health_check(
-    fff_handle: *mut c_void,
-    test_path: *const c_char,
+pub extern "C" fn fff_health_check(
+    fff_handle: InstanceRef<'_>,
+    test_path: FfiStr<'_>,
 ) -> *mut FffResult {
-    let test_path = unsafe { optional_cstr(test_path) }
+    let test_path = test_path
+        .nonempty()
         .map(PathBuf::from)
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
 
@@ -1282,11 +987,7 @@ pub unsafe extern "C" fn fff_health_check(
     }
     health.insert("git".to_string(), serde_json::Value::Object(git_info));
 
-    let inst: Option<&FffInstance> = if fff_handle.is_null() {
-        None
-    } else {
-        Some(unsafe { &*(fff_handle as *const FffInstance) })
-    };
+    let inst = fff_handle.0;
 
     // File picker info
     let mut picker_info = serde_json::Map::new();
@@ -1419,28 +1120,8 @@ pub unsafe extern "C" fn fff_health_check(
 /// `result` must be a valid pointer previously returned via `FffResult.handle`
 /// from `fff_search`, or null (no-op).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn fff_free_search_result(result: *mut FffSearchResult) {
-    if result.is_null() {
-        return;
-    }
-
-    unsafe {
-        let result = Box::from_raw(result);
-        let count = result.count as usize;
-
-        if !result.items.is_null() {
-            let mut items = Vec::from_raw_parts(result.items, count, count);
-            for item in &mut items {
-                item.free_strings();
-            }
-        }
-        if !result.scores.is_null() {
-            let mut scores = Vec::from_raw_parts(result.scores, count, count);
-            for score in &mut scores {
-                score.free_strings();
-            }
-        }
-    }
+pub extern "C" fn fff_free_search_result(result: Option<Box<Owned<FffSearchResult>>>) {
+    drop(result);
 }
 
 /// Pointer to the `index`-th `FffFileItem`; null if `result` is null or
@@ -1449,18 +1130,13 @@ pub unsafe extern "C" fn fff_free_search_result(result: *mut FffSearchResult) {
 /// ## Safety
 /// `result` must be a valid `FffSearchResult` pointer from `fff_search`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn fff_search_result_get_item(
-    result: *const FffSearchResult,
+pub extern "C" fn fff_search_result_get_item(
+    result: Option<&FffSearchResult>,
     index: u32,
 ) -> *const FffFileItem {
-    if result.is_null() {
-        return std::ptr::null();
-    }
-    let result = unsafe { &*result };
-    if index >= result.count || result.items.is_null() {
-        return std::ptr::null();
-    }
-    unsafe { result.items.add(index as usize) }
+    result.map_or(std::ptr::null(), |r| {
+        accessors::element_at(r.items, r.count, index)
+    })
 }
 
 /// Pointer to the `index`-th `FffScore`; null if `result` is null or
@@ -1469,18 +1145,13 @@ pub unsafe extern "C" fn fff_search_result_get_item(
 /// ## Safety
 /// `result` must be a valid `FffSearchResult` pointer from `fff_search`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn fff_search_result_get_score(
-    result: *const FffSearchResult,
+pub extern "C" fn fff_search_result_get_score(
+    result: Option<&FffSearchResult>,
     index: u32,
 ) -> *const FffScore {
-    if result.is_null() {
-        return std::ptr::null();
-    }
-    let result = unsafe { &*result };
-    if index >= result.count || result.scores.is_null() {
-        return std::ptr::null();
-    }
-    unsafe { result.scores.add(index as usize) }
+    result.map_or(std::ptr::null(), |r| {
+        accessors::element_at(r.scores, r.count, index)
+    })
 }
 
 /// Free a grep result returned by `fff_live_grep` or `fff_multi_grep`:
@@ -1490,25 +1161,8 @@ pub unsafe extern "C" fn fff_search_result_get_score(
 /// `result` must be a valid pointer previously returned via `FffResult.handle`
 /// from `fff_live_grep` or `fff_multi_grep`, or null (no-op).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn fff_free_grep_result(result: *mut FffGrepResult) {
-    if result.is_null() {
-        return;
-    }
-
-    unsafe {
-        let result = Box::from_raw(result);
-        let count = result.count as usize;
-
-        if !result.items.is_null() {
-            let mut items = Vec::from_raw_parts(result.items, count, count);
-            for item in &mut items {
-                item.free_fields();
-            }
-        }
-        if !result.regex_fallback_error.is_null() {
-            drop(CString::from_raw(result.regex_fallback_error));
-        }
-    }
+pub extern "C" fn fff_free_grep_result(result: Option<Box<Owned<FffGrepResult>>>) {
+    drop(result);
 }
 
 /// Pointer to the `index`-th `FffGrepMatch`; null if `result` is null or
@@ -1517,18 +1171,13 @@ pub unsafe extern "C" fn fff_free_grep_result(result: *mut FffGrepResult) {
 /// ## Safety
 /// `result` must be a valid `FffGrepResult` pointer from `fff_live_grep` or `fff_multi_grep`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn fff_grep_result_get_match(
-    result: *const FffGrepResult,
+pub extern "C" fn fff_grep_result_get_match(
+    result: Option<&FffGrepResult>,
     index: u32,
 ) -> *const FffGrepMatch {
-    if result.is_null() {
-        return std::ptr::null();
-    }
-    let result = unsafe { &*result };
-    if index >= result.count || result.items.is_null() {
-        return std::ptr::null();
-    }
-    unsafe { result.items.add(index as usize) }
+    result.map_or(std::ptr::null(), |r| {
+        accessors::element_at(r.items, r.count, index)
+    })
 }
 
 /// Free a scan progress result returned by `fff_get_scan_progress`.
@@ -1537,10 +1186,8 @@ pub unsafe extern "C" fn fff_grep_result_get_match(
 /// `result` must be a valid pointer previously returned via `FffResult.handle`
 /// from `fff_get_scan_progress`, or null (no-op).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn fff_free_scan_progress(result: *mut FffScanProgress) {
-    if !result.is_null() {
-        unsafe { drop(Box::from_raw(result)) };
-    }
+pub extern "C" fn fff_free_scan_progress(result: Option<Box<FffScanProgress>>) {
+    drop(result);
 }
 
 /// Offset a pointer by `byte_offset` bytes (FFI array iteration helper).
@@ -1549,45 +1196,33 @@ pub unsafe extern "C" fn fff_free_scan_progress(result: *mut FffScanProgress) {
 /// ## Safety
 /// The resulting pointer must be within the bounds of the original allocation.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn fff_ptr_offset(base: *const c_void, byte_offset: usize) -> *const c_void {
+pub extern "C" fn fff_ptr_offset(base: *const c_void, byte_offset: usize) -> *const c_void {
     if base.is_null() {
         return std::ptr::null();
     }
-    unsafe { (base as *const u8).add(byte_offset) as *const c_void }
+    base.wrapping_byte_add(byte_offset)
 }
 
 /// Free a result envelope returned by any `fff_*` function.
-/// **IMPORTANT:** the `handle` payload is NOT freed release it separately
-/// using handle specific cleaning methods (`fff_destroy`, `fff_free_search_result`, etc.).
+/// This releases the error message. Release the `handle` payload separately
+/// with the matching function (`fff_destroy`, `fff_free_search_result`, etc.).
 ///
 /// ## Safety
 /// `result_ptr` must be a valid pointer returned by a `fff_*` function.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn fff_free_result(result_ptr: *mut FffResult) {
-    if result_ptr.is_null() {
-        return;
-    }
-
-    unsafe {
-        let result = Box::from_raw(result_ptr);
-        if !result.error.is_null() {
-            drop(CString::from_raw(result.error));
-        }
-
-        // note: handle is not freed by design
-    }
+pub extern "C" fn fff_free_result(result_ptr: Option<Box<Owned<FffResult>>>) {
+    drop(result_ptr);
 }
 
-/// Free a string returned by `fff_*` functions.
+/// Free a standalone string returned in `FffResult.handle`.
 ///
 /// ## Safety
-/// `s` must be a valid C string allocated by this library.
+/// Pass null or the original string once. Strings inside results belong to those results.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fff_free_string(s: *mut c_char) {
-    unsafe {
-        if !s.is_null() {
-            drop(CString::from_raw(s));
-        }
+    if !s.is_null() {
+        // SAFETY: standalone strings come from CString::into_raw in FffResult::ok_string.
+        drop(unsafe { CString::from_raw(s) });
     }
 }
 
@@ -1601,28 +1236,8 @@ pub unsafe extern "C" fn fff_free_string(s: *mut c_char) {
 /// `result` must be a valid pointer previously returned via `FffResult.handle`
 /// from `fff_search_directories`, or null (no-op).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn fff_free_dir_search_result(result: *mut FffDirSearchResult) {
-    if result.is_null() {
-        return;
-    }
-
-    unsafe {
-        let result = Box::from_raw(result);
-        let count = result.count as usize;
-
-        if !result.items.is_null() {
-            let mut items = Vec::from_raw_parts(result.items, count, count);
-            for item in &mut items {
-                item.free_strings();
-            }
-        }
-        if !result.scores.is_null() {
-            let mut scores = Vec::from_raw_parts(result.scores, count, count);
-            for score in &mut scores {
-                score.free_strings();
-            }
-        }
-    }
+pub extern "C" fn fff_free_dir_search_result(result: Option<Box<Owned<FffDirSearchResult>>>) {
+    drop(result);
 }
 
 /// Get a pointer to the `index`-th `FffDirItem` in a directory search result.
@@ -1630,18 +1245,13 @@ pub unsafe extern "C" fn fff_free_dir_search_result(result: *mut FffDirSearchRes
 /// ## Safety
 /// `result` must be a valid `FffDirSearchResult` pointer from `fff_search_directories`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn fff_dir_search_result_get_item(
-    result: *const FffDirSearchResult,
+pub extern "C" fn fff_dir_search_result_get_item(
+    result: Option<&FffDirSearchResult>,
     index: u32,
 ) -> *const FffDirItem {
-    if result.is_null() {
-        return std::ptr::null();
-    }
-    let result = unsafe { &*result };
-    if index >= result.count || result.items.is_null() {
-        return std::ptr::null();
-    }
-    unsafe { result.items.add(index as usize) }
+    result.map_or(std::ptr::null(), |r| {
+        accessors::element_at(r.items, r.count, index)
+    })
 }
 
 /// Get a pointer to the `index`-th `FffScore` in a directory search result.
@@ -1649,18 +1259,13 @@ pub unsafe extern "C" fn fff_dir_search_result_get_item(
 /// ## Safety
 /// `result` must be a valid `FffDirSearchResult` pointer from `fff_search_directories`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn fff_dir_search_result_get_score(
-    result: *const FffDirSearchResult,
+pub extern "C" fn fff_dir_search_result_get_score(
+    result: Option<&FffDirSearchResult>,
     index: u32,
 ) -> *const FffScore {
-    if result.is_null() {
-        return std::ptr::null();
-    }
-    let result = unsafe { &*result };
-    if index >= result.count || result.scores.is_null() {
-        return std::ptr::null();
-    }
-    unsafe { result.scores.add(index as usize) }
+    result.map_or(std::ptr::null(), |r| {
+        accessors::element_at(r.scores, r.count, index)
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1673,28 +1278,8 @@ pub unsafe extern "C" fn fff_dir_search_result_get_score(
 /// `result` must be a valid pointer previously returned via `FffResult.handle`
 /// from `fff_search_mixed`, or null (no-op).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn fff_free_mixed_search_result(result: *mut FffMixedSearchResult) {
-    if result.is_null() {
-        return;
-    }
-
-    unsafe {
-        let result = Box::from_raw(result);
-        let count = result.count as usize;
-
-        if !result.items.is_null() {
-            let mut items = Vec::from_raw_parts(result.items, count, count);
-            for item in &mut items {
-                item.free_strings();
-            }
-        }
-        if !result.scores.is_null() {
-            let mut scores = Vec::from_raw_parts(result.scores, count, count);
-            for score in &mut scores {
-                score.free_strings();
-            }
-        }
-    }
+pub extern "C" fn fff_free_mixed_search_result(result: Option<Box<Owned<FffMixedSearchResult>>>) {
+    drop(result);
 }
 
 /// Get a pointer to the `index`-th `FffMixedItem` in a mixed search result.
@@ -1702,18 +1287,13 @@ pub unsafe extern "C" fn fff_free_mixed_search_result(result: *mut FffMixedSearc
 /// ## Safety
 /// `result` must be a valid `FffMixedSearchResult` pointer from `fff_search_mixed`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn fff_mixed_search_result_get_item(
-    result: *const FffMixedSearchResult,
+pub extern "C" fn fff_mixed_search_result_get_item(
+    result: Option<&FffMixedSearchResult>,
     index: u32,
 ) -> *const FffMixedItem {
-    if result.is_null() {
-        return std::ptr::null();
-    }
-    let result = unsafe { &*result };
-    if index >= result.count || result.items.is_null() {
-        return std::ptr::null();
-    }
-    unsafe { result.items.add(index as usize) }
+    result.map_or(std::ptr::null(), |r| {
+        accessors::element_at(r.items, r.count, index)
+    })
 }
 
 /// Get a pointer to the `index`-th `FffScore` in a mixed search result.
@@ -1721,16 +1301,135 @@ pub unsafe extern "C" fn fff_mixed_search_result_get_item(
 /// ## Safety
 /// `result` must be a valid `FffMixedSearchResult` pointer from `fff_search_mixed`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn fff_mixed_search_result_get_score(
-    result: *const FffMixedSearchResult,
+pub extern "C" fn fff_mixed_search_result_get_score(
+    result: Option<&FffMixedSearchResult>,
     index: u32,
 ) -> *const FffScore {
-    if result.is_null() {
-        return std::ptr::null();
+    result.map_or(std::ptr::null(), |r| {
+        accessors::element_at(r.scores, r.count, index)
+    })
+}
+
+impl FffInstance {
+    fn with_search_picker(
+        &self,
+        search: impl FnOnce(&FilePicker) -> *mut FffResult,
+    ) -> *mut FffResult {
+        let guard = match self.picker.read() {
+            Ok(g) => g,
+            Err(e) => return FffResult::err(&format!("Failed to acquire file picker lock: {e}")),
+        };
+        match guard.as_ref() {
+            Some(picker) => search(picker),
+            None => FffResult::err("File picker not initialized. Call fff_create_instance first."),
+        }
     }
-    let result = unsafe { &*result };
-    if index >= result.count || result.scores.is_null() {
-        return std::ptr::null();
+}
+
+enum SearchKind {
+    Files(i32, u32),
+    Mixed(i32, u32),
+    Directories,
+    Glob,
+}
+
+fn search(
+    handle: InstanceRef<'_>,
+    query: FfiStr<'_>,
+    current_file: FfiStr<'_>,
+    max_threads: u32,
+    page_index: u32,
+    page_size: u32,
+    kind: SearchKind,
+) -> *mut FffResult {
+    let Some(inst) = handle.0 else {
+        return FffResult::missing_instance();
+    };
+    let query = match query.as_str() {
+        None | Some("") if matches!(kind, SearchKind::Glob) => {
+            return FffResult::err("Pattern is null, empty, or invalid UTF-8");
+        }
+        None => return FffResult::err("Query is null or invalid UTF-8"),
+        Some(query) => query,
+    };
+    let current_file = current_file.nonempty();
+    inst.with_search_picker(|picker| {
+        let mut options = FuzzySearchOptions {
+            max_threads: max_threads as usize,
+            current_file,
+            project_path: Some(picker.shared_base_path()),
+            combo_boost_score_multiplier: 0,
+            min_combo_count: 0,
+            pagination: PaginationArgs {
+                offset: page_index as usize,
+                limit: default_if_zero(page_size, 100) as usize,
+            },
+        };
+        let handle = match kind {
+            SearchKind::Glob => {
+                let result = picker.glob(query, options);
+                FffSearchResult::from_core(&result, picker).cast()
+            }
+            SearchKind::Directories => {
+                let parsed = QueryParser::new(fff_query_parser::DirSearchConfig).parse(query);
+                let result = picker.fuzzy_search_directories(&parsed, options);
+                FffDirSearchResult::from_core(&result, picker).cast()
+            }
+            SearchKind::Files(boost, min) | SearchKind::Mixed(boost, min) => {
+                options.combo_boost_score_multiplier = default_if_zero(boost, 100);
+                options.min_combo_count = default_if_zero(min, 3);
+                let Ok(tracker) = inst.query_tracker.read() else {
+                    return FffResult::err("Failed to acquire query tracker lock");
+                };
+                if matches!(kind, SearchKind::Mixed(..)) {
+                    let parsed = QueryParser::new(fff_query_parser::MixedSearchConfig).parse(query);
+                    let result = picker.fuzzy_search_mixed(&parsed, tracker.as_ref(), options);
+                    drop(tracker);
+                    FffMixedSearchResult::from_core(&result, picker).cast()
+                } else {
+                    let parsed = QueryParser::default().parse(query);
+                    let result = picker.fuzzy_search(&parsed, tracker.as_ref(), options);
+                    drop(tracker);
+                    FffSearchResult::from_core(&result, picker).cast()
+                }
+            }
+        };
+        FffResult::ok_handle(handle)
+    })
+}
+
+fn default_if_zero<T: PartialEq + From<u8>>(val: T, default: T) -> T {
+    if val == T::from(0) { default } else { val }
+}
+
+fn grep_mode_from_u8(mode: u8) -> fff::GrepMode {
+    match mode {
+        1 => fff::GrepMode::Regex,
+        2 => fff::GrepMode::Fuzzy,
+        _ => fff::GrepMode::PlainText,
     }
-    unsafe { result.scores.add(index as usize) }
+}
+
+fn with_picker(
+    fff_handle: InstanceRef<'_>,
+    f: impl FnOnce(&FilePicker) -> *mut FffResult,
+) -> *mut FffResult {
+    match with_picker_value(fff_handle, |picker| Ok(f(picker))) {
+        Ok(r) | Err(r) => r,
+    }
+}
+
+fn with_picker_value<T>(
+    fff_handle: InstanceRef<'_>,
+    f: impl FnOnce(&FilePicker) -> Result<T, *mut FffResult>,
+) -> Result<T, *mut FffResult> {
+    let inst = fff_handle.0.ok_or_else(FffResult::missing_instance)?;
+    let guard = inst
+        .picker
+        .read()
+        .map_err(|e| FffResult::err(&format!("Failed to acquire file picker lock: {}", e)))?;
+    match guard.as_ref() {
+        Some(picker) => f(picker),
+        None => Err(FffResult::err("File picker not initialized")),
+    }
 }
