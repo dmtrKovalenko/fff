@@ -877,6 +877,7 @@ dependencies = [
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
+ "zerocopy",
  "zlob",
 ]
 

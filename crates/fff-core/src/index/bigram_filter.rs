@@ -1,9 +1,9 @@
 use ahash::AHashMap;
+use parking_lot::Mutex;
 use rayon::iter::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator};
 use rayon::slice::ParallelSliceMut;
-use std::cell::UnsafeCell;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
 
 #[cfg(test)]
 use crate::FileItem;
@@ -55,7 +55,8 @@ fn pair_slot(hi: usize, lo: usize) -> usize {
 const SEEN_BYTE_BITS: u32 = u8::BITS - b'~'.leading_zeros();
 const SEEN_BYTE_MASK: usize = (1 << SEEN_BYTE_BITS) - 1;
 // One bit per normalized pair: 2^14 bits = 256 × u64 = 2 KiB per scratch bitmap.
-const SEEN_WORDS: usize = (1 << (2 * SEEN_BYTE_BITS)) / u64::BITS as usize;
+const SEEN_KEYS: usize = 1 << (2 * SEEN_BYTE_BITS);
+const SEEN_WORDS: usize = SEEN_KEYS / u64::BITS as usize;
 // Bitmap words that share one leading byte.
 const SEEN_WORDS_PER_BYTE: usize = SEEN_WORDS >> SEEN_BYTE_BITS;
 
@@ -69,67 +70,90 @@ fn seen_key_slot(key: usize) -> usize {
     pair_slot(key >> SEEN_BYTE_BITS, key & SEEN_BYTE_MASK)
 }
 
-/// Below this many bitset words (512 KB) sparse encoding runs inline instead of on the pool.
+// Avoid waking the pool for indexes smaller than 512 KiB.
 const PARALLEL_ENCODE_MIN_WORDS: usize = 1 << 16;
 
-// Slab base pointers of the consecutive and skip-1 builders for one file insert.
-#[derive(Clone, Copy)]
-struct SlabPtrs {
-    consec: *mut u64,
-    skip: *mut u64,
-    consec_words: usize,
-    skip_words: usize,
+const LONG_CONTENT_MIN_LEN: usize = 1024;
+
+type Seen = [u64; SEEN_WORDS];
+
+enum Pairs<'a> {
+    Direct(&'a [u8], &'a [u8]),
+    Bitmap(&'a Seen),
 }
 
-/// Content size where the branchless two-pass `add_long_content` overtakes
-/// the single-pass `add_short_content`: ~-35% on 4 KB files, but its fixed
-/// flush scan dominates files under ~1 KB. See bigram_bench `bigram_build`.
-const LONG_CONTENT_MIN_LEN: usize = 1024;
+#[inline(always)]
+fn mark(seen: &mut Seen, hi: u8, lo: u8) {
+    let key = seen_key(hi, lo);
+    seen[(key >> 6) & (SEEN_WORDS - 1)] |= 1u64 << (key & 63);
+}
+
+#[inline]
+fn with_pairs(content: &[u8], visit: impl FnOnce(Pairs<'_>, Pairs<'_>)) {
+    NORM_BUF.with_borrow_mut(|buf| {
+        if buf.len() < content.len() {
+            buf.resize(content.len().next_power_of_two().max(4096), 0);
+        }
+        let n = &mut buf[..content.len()];
+        for (out, &byte) in n.iter_mut().zip(content) {
+            *out = if (b' '..=b'~').contains(&byte) {
+                byte.to_ascii_lowercase()
+            } else {
+                0
+            };
+        }
+        // Small files are cheaper to record directly than to scan the whole bitmap.
+        if n.len() < LONG_CONTENT_MIN_LEN {
+            return visit(Pairs::Direct(n, &n[1..]), Pairs::Direct(n, &n[2..]));
+        }
+        let mut adjacent = [0; SEEN_WORDS];
+        let mut skipped = [0; SEEN_WORDS];
+        let mut prev = n[0];
+        let mut last = n[1];
+        mark(&mut adjacent, prev, last);
+        for &cur in &n[2..] {
+            mark(&mut adjacent, last, cur);
+            mark(&mut skipped, prev, cur);
+            prev = last;
+            last = cur;
+        }
+        visit(Pairs::Bitmap(&adjacent), Pairs::Bitmap(&skipped));
+    });
+}
 
 thread_local! {
     static NORM_BUF: std::cell::RefCell<Vec<u8>> =
         std::cell::RefCell::new(Vec::with_capacity(4096));
 }
 
-/// Temporary sync dense builder for the bigram index.
-/// Builds from the many threads reading file contents in parallel
+/// Builds dense bigram columns from files read in parallel.
 pub struct BigramIndexBuilder {
-    // we use lookup as atomics only in the builder because it is filled by the rayon threads
-    // the actual index uses pure u16 for the allocations
-    lookup: Vec<AtomicU16>,
-    /// Flat bitset data, materialised on first use. Stays `None` when the OS
-    /// refuses the mapping: the index then compresses to nothing (no prefilter).
-    col_data: OnceLock<Option<UnsafeCell<ColumnSlab>>>,
-    next_column: Mutex<u16>,
+    // Use bitmap keys directly while building. Only the final index needs compact slots.
+    lookup: Box<[AtomicU16; SEEN_KEYS]>,
+    // Allocate on first use. A failed mapping disables prefiltering.
+    col_data: OnceLock<Option<Mutex<ColumnSlab>>>,
+    // Compact lookup slots in slab order.
+    slots: Mutex<Vec<usize>>,
     words: usize,
     file_count: usize,
     populated: AtomicUsize,
 }
 
-// SAFETY: `col_data`'s interior mutability is coordinated via disjoint
-// `word_idx` ranges (word-aligned file partitioning in the driver), so
-// concurrent access is safe despite the `UnsafeCell`. See builder doc.
-unsafe impl Sync for BigramIndexBuilder {}
-
 impl BigramIndexBuilder {
     pub fn new(file_count: usize) -> Self {
         let words = file_count.div_ceil(64);
-        let mut lookup = Vec::with_capacity(BIGRAM_KEY_SLOTS);
-        lookup.resize_with(BIGRAM_KEY_SLOTS, || AtomicU16::new(NO_COLUMN));
         Self {
-            lookup,
+            lookup: Box::new([const { AtomicU16::new(NO_COLUMN) }; SEEN_KEYS]),
             col_data: OnceLock::new(),
-            next_column: Mutex::new(0),
+            slots: Mutex::new(Vec::with_capacity(MAX_BIGRAM_COLUMNS)),
             words,
             file_count,
             populated: AtomicUsize::new(0),
         }
     }
 
-    /// Lazily materialise the full `MAX_BIGRAM_COLUMNS * words` bitset
-    /// on first access.
     #[inline(always)]
-    fn col_data_cell(&self) -> Option<&UnsafeCell<ColumnSlab>> {
+    fn slab(&self) -> Option<&Mutex<ColumnSlab>> {
         self.col_data
             .get_or_init(|| {
                 let words = MAX_BIGRAM_COLUMNS.checked_mul(self.words)?;
@@ -140,263 +164,92 @@ impl BigramIndexBuilder {
                         "bigram slab allocation refused by the OS; content index disabled"
                     );
                 }
-                slab.map(UnsafeCell::new)
+                slab.map(Mutex::new)
             })
             .as_ref()
     }
 
-    /// Raw pointer to the start of the bitset slab. Used for in-place
-    /// `|=` writes under the partitioning invariant.
-    #[inline(always)]
-    fn col_data_ptr(&self) -> Option<*mut u64> {
-        Some(unsafe { (*self.col_data_cell()?.get()).as_mut_ptr() })
+    #[inline]
+    fn get_or_alloc_column(&self, key: usize) -> u16 {
+        let slot = key & (SEEN_KEYS - 1);
+        let current = self.lookup[slot].load(Ordering::Relaxed);
+        if current != NO_COLUMN {
+            return current;
+        }
+        self.allocate_column(slot)
     }
 
-    #[inline]
-    fn get_or_alloc_column(&self, slot: usize) -> u16 {
+    #[cold]
+    fn allocate_column(&self, slot: usize) -> u16 {
+        let mut slots = self.slots.lock();
         let current = self.lookup[slot].load(Ordering::Relaxed);
         if current != NO_COLUMN {
             return current;
         }
-        let mut next = self.next_column.lock().expect("bigram column lock");
-        let current = self.lookup[slot].load(Ordering::Relaxed);
-        if current != NO_COLUMN {
-            return current;
-        }
-        if *next == MAX_BIGRAM_COLUMNS as u16 {
+        if slots.len() == MAX_BIGRAM_COLUMNS {
             return NO_COLUMN;
         }
-        let column = *next;
-        *next += 1;
+        let column = slots.len() as u16;
+        slots.push(seen_key_slot(slot));
         self.lookup[slot].store(column, Ordering::Relaxed);
         column
     }
 
-    /// Test/bench accessor for a column's raw bitset words. Assumes the
-    /// caller has joined all writers (no concurrent mutation).
     #[cfg(test)]
-    fn column_bitset(&self, col: u16) -> &[u64] {
+    fn column_bitset(&self, col: u16) -> Vec<u64> {
         let start = col as usize * self.words;
-        let slab = unsafe { &*self.col_data_cell().expect("slab").get() };
-        &slab[start..start + self.words]
+        self.slab().expect("slab").lock().as_mut_slice()[start..start + self.words].to_vec()
     }
 
-    #[doc(hidden)] // `pub` (via `#[doc(hidden)]`) only for benchmarking
+    #[doc(hidden)]
     pub fn add_file_content(&self, skip_builder: &Self, file_idx: usize, content: &[u8]) {
-        if self.add_file_content_untracked(skip_builder, file_idx, content) {
-            self.populated.fetch_add(1, Ordering::Relaxed);
-            skip_builder.populated.fetch_add(1, Ordering::Relaxed);
+        if content.len() < 2 || file_idx >= self.file_count || file_idx >= skip_builder.file_count {
+            return;
         }
-    }
-
-    fn add_file_content_untracked(
-        &self,
-        skip_builder: &Self,
-        file_idx: usize,
-        content: &[u8],
-    ) -> bool {
-        if content.len() < 2 {
-            return false;
-        }
-
-        // No slab means the OS refused the mapping: leave the index empty.
-        let (Some(consec_base), Some(skip_base)) =
-            (self.col_data_ptr(), skip_builder.col_data_ptr())
-        else {
-            return false;
+        let (Some(consec), Some(skip)) = (self.slab(), skip_builder.slab()) else {
+            return;
         };
-        self.add_file_content_to(
-            skip_builder,
-            file_idx,
-            content,
-            SlabPtrs {
-                consec: consec_base,
-                skip: skip_base,
-                consec_words: self.words,
-                skip_words: skip_builder.words,
-            },
-        )
+        with_pairs(content, |adjacent, skipped| {
+            self.record_pairs(adjacent, file_idx, consec.lock().as_mut_slice(), self.words);
+            skip_builder.record_pairs(
+                skipped,
+                file_idx,
+                skip.lock().as_mut_slice(),
+                skip_builder.words,
+            );
+        });
+        self.populated.fetch_add(1, Ordering::Relaxed);
+        skip_builder.populated.fetch_add(1, Ordering::Relaxed);
     }
 
-    fn add_file_content_to(
-        &self,
-        skip_builder: &Self,
-        file_idx: usize,
-        content: &[u8],
-        bases: SlabPtrs,
-    ) -> bool {
-        if content.len() < 2 {
-            return false;
-        }
-        debug_assert!(file_idx < self.file_count);
+    #[inline(always)]
+    fn record_pairs(&self, pairs: Pairs<'_>, file_idx: usize, data: &mut [u64], words: usize) {
         let word_idx = file_idx / 64;
         let bit_mask = 1u64 << (file_idx % 64);
-
-        NORM_BUF.with_borrow_mut(|buf| {
-            let len = content.len();
-            if buf.len() < len {
-                buf.resize(len.next_power_of_two().max(4096), 0);
-            }
-
-            normalize_bytes(content, &mut buf[..len]);
-            let n = &buf[..len];
-
-            // Both paths record the identical bigram set; the split exists
-            // purely for speed (see LONG_CONTENT_MIN_LEN).
-            if len >= LONG_CONTENT_MIN_LEN {
-                self.add_long_content(skip_builder, n, word_idx, bit_mask, bases);
-            } else {
-                self.add_short_content(skip_builder, n, word_idx, bit_mask, bases);
-            }
-        });
-
-        true
-    }
-
-    // Branchless two-pass: set every pair in stack-local bitmaps, including
-    // pairs touching the 0 sentinel — flush_seen masks those out. ~-35% vs
-    // the single pass on 4 KB files.
-    #[inline(always)]
-    fn add_long_content(
-        &self,
-        skip_builder: &Self,
-        n: &[u8],
-        word_idx: usize,
-        bit_mask: u64,
-        bases: SlabPtrs,
-    ) {
-        let mut seen_consec = [0u64; SEEN_WORDS];
-        let mut seen_skip = [0u64; SEEN_WORDS];
-
-        let mut n0 = n[0];
-        let mut n1 = n[1];
-
-        let key = seen_key(n0, n1);
-        // SAFETY: seen_key of two normalized bytes is below SEEN_WORDS * 64.
-        unsafe { *seen_consec.get_unchecked_mut(key >> 6) |= 1u64 << (key & 63) };
-
-        for &cur in &n[2..] {
-            let ck = seen_key(n1, cur);
-            let sk = seen_key(n0, cur);
-            unsafe {
-                *seen_consec.get_unchecked_mut(ck >> 6) |= 1u64 << (ck & 63);
-                *seen_skip.get_unchecked_mut(sk >> 6) |= 1u64 << (sk & 63);
-            }
-
-            n0 = n1;
-            n1 = cur;
-        }
-
-        self.flush_seen(
-            &seen_consec,
-            word_idx,
-            bit_mask,
-            bases.consec,
-            bases.consec_words,
-        );
-        skip_builder.flush_seen(&seen_skip, word_idx, bit_mask, bases.skip, bases.skip_words);
-    }
-
-    #[inline(always)]
-    fn add_short_content(
-        &self,
-        skip_builder: &Self,
-        n: &[u8],
-        word_idx: usize,
-        bit_mask: u64,
-        bases: SlabPtrs,
-    ) {
-        let mut seen_consec = [0u64; SEEN_WORDS];
-        let mut seen_skip = [0u64; SEEN_WORDS];
-
-        let SlabPtrs {
-            consec: consec_base,
-            skip: skip_base,
-            consec_words,
-            skip_words,
-        } = bases;
-
-        let mut n0 = n[0];
-        let mut n1 = n[1];
-
-        if n0 != 0 && n1 != 0 {
-            let key = seen_key(n0, n1);
-            self.record_bigram(
-                &mut seen_consec,
-                key,
-                word_idx,
-                bit_mask,
-                consec_base,
-                consec_words,
-            );
-        }
-
-        for &cur in &n[2..] {
-            if cur != 0 {
-                if n1 != 0 {
-                    let key = seen_key(n1, cur);
-                    self.record_bigram(
-                        &mut seen_consec,
-                        key,
-                        word_idx,
-                        bit_mask,
-                        consec_base,
-                        consec_words,
-                    );
-                }
-                if n0 != 0 {
-                    let key = seen_key(n0, cur);
-                    skip_builder.record_bigram(
-                        &mut seen_skip,
-                        key,
-                        word_idx,
-                        bit_mask,
-                        skip_base,
-                        skip_words,
-                    );
-                }
-            }
-            n0 = n1;
-            n1 = cur;
-        }
-    }
-
-    #[inline(always)]
-    fn record_bigram(
-        &self,
-        seen: &mut [u64; SEEN_WORDS],
-        key: usize,
-        word_idx: usize,
-        bit_mask: u64,
-        col_base: *mut u64,
-        words: usize,
-    ) {
-        let w = key >> 6;
-        let bit = 1u64 << (key & 63);
-        // SAFETY: callers pass seen_key of normalized bytes, so w < SEEN_WORDS.
-        let prev = unsafe { *seen.get_unchecked(w) };
-        if prev & bit == 0 {
-            unsafe {
-                *seen.get_unchecked_mut(w) = prev | bit;
-            }
-            let col = self.get_or_alloc_column(seen_key_slot(key));
+        let mut record = |key| {
+            let col = self.get_or_alloc_column(key);
             if col != NO_COLUMN {
-                unsafe {
-                    let p = col_base.add(col as usize * words + word_idx);
-                    *p |= bit_mask;
-                }
+                data[col as usize * words + word_idx] |= bit_mask;
             }
-        }
-    }
-
-    fn flush_seen(
-        &self,
-        seen: &[u64; SEEN_WORDS],
-        word_idx: usize,
-        bit_mask: u64,
-        col_base: *mut u64,
-        words: usize,
-    ) {
+        };
+        let seen = match pairs {
+            Pairs::Bitmap(seen) => seen,
+            Pairs::Direct(first, second) => {
+                let mut seen = [0u64; SEEN_WORDS];
+                for (&hi, &lo) in first.iter().zip(second) {
+                    if hi != 0 && lo != 0 {
+                        let key = seen_key(hi, lo);
+                        let word = &mut seen[(key >> 6) & (SEEN_WORDS - 1)];
+                        let bit = 1u64 << (key & 63);
+                        if *word & bit == 0 {
+                            *word |= bit;
+                            record(key);
+                        }
+                    }
+                }
+                return;
+            }
+        };
         // SEEN_WORDS is a multiple of 8, so the remainder is always empty.
         for (blk, block) in seen.as_chunks::<8>().0.iter().enumerate() {
             // OR-test whole blocks so the mostly-empty bitmap scans fast.
@@ -414,33 +267,22 @@ impl BigramIndexBuilder {
                 while bits != 0 {
                     let key = w << 6 | bits.trailing_zeros() as usize;
                     bits &= bits - 1;
-                    let col = self.get_or_alloc_column(seen_key_slot(key));
-                    if col != NO_COLUMN {
-                        unsafe {
-                            let p = col_base.add(col as usize * words + word_idx);
-                            *p |= bit_mask;
-                        }
-                    }
+                    record(key);
                 }
             }
         }
     }
 
-    fn flush_chunk(&self, chunk: &[u64], base_idx: usize, len: usize, col_base: *mut u64) {
-        let chunk_words = BIGRAM_CHUNK_FILES / 64;
+    fn flush_chunk(&self, chunk: &[u64], base_idx: usize, len: usize, slab: &Mutex<ColumnSlab>) {
+        let mut slab = slab.lock();
+        let data = slab.as_mut_slice();
         let words = len.div_ceil(64);
-        for (col, bits) in chunk.chunks_exact(chunk_words).enumerate() {
+        for (col, bits) in chunk.as_chunks::<CHUNK_WORDS>().0.iter().enumerate() {
             if bits.iter().all(|&word| word == 0) {
                 continue;
             }
-            // Each chunk owns disjoint, word-aligned file indices in every column.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    bits.as_ptr(),
-                    col_base.add(col * self.words + base_idx / 64),
-                    words,
-                );
-            }
+            let start = col * self.words + base_idx / 64;
+            data[start..start + words].copy_from_slice(&bits[..words]);
         }
     }
 
@@ -449,13 +291,11 @@ impl BigramIndexBuilder {
     }
 
     pub fn columns_used(&self) -> u16 {
-        *self.next_column.lock().expect("bigram column lock")
+        self.slots.lock().len() as u16
     }
 
-    /// Compress the dense builder into a compact `BigramFilter`.
-    ///
-    /// Keeps rare columns as gap lists unless `min_density_pct` excludes them.
-    /// Ubiquitous columns (≥90%) are omitted because they barely filter.
+    /// Store rare columns as gap lists. Drop columns below the requested density
+    /// and those present in at least 90% of the indexed files.
     #[inline(always)]
     pub fn compress(self, min_density_pct: Option<u32>) -> BigramFilter {
         self.compress_in_pool(min_density_pct, &crate::parallelism::BACKGROUND_THREAD_POOL)
@@ -466,121 +306,97 @@ impl BigramIndexBuilder {
         min_density_pct: Option<u32>,
         pool: &rayon::ThreadPool,
     ) -> BigramFilter {
-        let cols = self.columns_used() as usize;
         let words = self.words;
         let file_count = self.file_count;
-        let populated = self.populated.load(Ordering::Relaxed);
-        let dense_bytes = words * 8; // cost of one dense column
-
-        let old_lookup = self.lookup;
-        // If no file ever populated content, col_data was never
-        // materialised. Treat as empty — every column falls through.
-        let mut col_data: Option<ColumnSlab> = self
+        let populated = self.populated.into_inner();
+        let mut lookup = vec![NO_COLUMN; BIGRAM_KEY_SLOTS];
+        let Some(slab) = self
             .col_data
             .into_inner()
             .flatten()
-            .map(UnsafeCell::into_inner);
-
-        // Pass 1: pick the columns worth keeping, in slab order so the in-place
-        // compaction below only ever moves a column towards the front.
-        let mut kept: Vec<(usize, u16, u32)> = Vec::new();
-        if populated > 0
-            && let Some(col_data) = col_data.as_deref()
-        {
-            for (slot, old_col) in old_lookup.iter().enumerate() {
-                let old_col = old_col.load(Ordering::Relaxed);
-                if old_col == NO_COLUMN || old_col as usize >= cols {
-                    continue;
-                }
-
-                let col_start = old_col as usize * words;
-                let bitset = &col_data[col_start..col_start + words];
-                let popcount: u32 = bitset.iter().map(|w| w.count_ones()).sum();
-
-                if min_density_pct.is_some_and(|min_pct| {
-                    populated == 0 || (popcount as usize) * 100 < populated * min_pct as usize
-                }) {
-                    continue;
-                }
-
-                // Drop ubiquitous bigrams — columns ≥90% ones carry almost no
-                // filtering power and just waste memory + AND cycles.
-                if populated > 0 && (popcount as usize) * 10 >= populated * 9 {
-                    continue;
-                }
-
-                kept.push((slot, old_col, popcount));
-            }
-        }
-        kept.sort_unstable_by_key(|&(_, old_col, _)| old_col);
-        let mut rare_keys = vec![0u64; BIGRAM_KEY_SLOTS.div_ceil(64)];
-        if min_density_pct.is_none() {
-            for &(slot, _, count) in &kept {
-                if (count as usize) * 4 < dense_bytes {
-                    rare_keys[slot / 64] |= 1 << (slot % 64);
-                }
-            }
-        }
-        let column = |old_col: u16| -> &[u64] {
-            let start = old_col as usize * words;
-            &col_data.as_deref().expect("kept columns imply a slab")[start..start + words]
+            .filter(|_| populated > 0)
+        else {
+            return BigramFilter::new(lookup, Vec::new(), 0, words, file_count, 0);
         };
-
-        // Low-density columns become gap lists when that encodes smaller than a dense bitset.
-        let encode = |&(_, old_col, popcount): &(usize, u16, u32)| -> Option<Vec<u8>> {
-            if (popcount as usize) >= dense_bytes {
+        let mut slab = slab.into_inner();
+        let data: &[u64] = slab.as_mut_slice();
+        let dense_bytes = words * size_of::<u64>();
+        let slots = self.slots.into_inner();
+        let mut rare_keys = vec![0u64; BIGRAM_KEY_SLOTS.div_ceil(64)];
+        struct Column<'a> {
+            slot: usize,
+            bits: &'a [u64],
+            rare: bool,
+            sparse: Option<Vec<u8>>,
+        }
+        let encode = |(index, &slot): (usize, &usize)| {
+            let start = index * words;
+            let bits = &data[start..start + words];
+            let count = bits.iter().map(|w| w.count_ones() as usize).sum::<usize>();
+            if count * 10 >= populated * 9
+                || min_density_pct.is_some_and(|min| count * 100 < populated * min as usize)
+            {
                 return None;
             }
-            let mut out = Vec::with_capacity(popcount as usize + 8);
-            encode_sparse_column(column(old_col), &mut out);
-            (out.len() < dense_bytes).then_some(out)
+            let rare = min_density_pct.is_none() && count * 4 < dense_bytes;
+            // Each gap needs at least one byte. Keep a list only if it beats the bitset.
+            let sparse = (count < dense_bytes)
+                .then(|| {
+                    let mut out = Vec::with_capacity(count + 8);
+                    encode_sparse_column(bits, &mut out);
+                    out
+                })
+                .filter(|bytes| bytes.len() < dense_bytes);
+            Some(Column {
+                slot,
+                bits,
+                rare,
+                sparse,
+            })
         };
-        // Small indexes finish faster inline than waking the pool; this keeps the
-        // window between "scan done" and "index installed" tight for tiny repos.
-        let encoded: Vec<Option<Vec<u8>>> = if kept.len() * words < PARALLEL_ENCODE_MIN_WORDS {
-            kept.iter().map(encode).collect()
+        let columns: Vec<_> = if slots.len() * words < PARALLEL_ENCODE_MIN_WORDS {
+            slots.iter().enumerate().filter_map(encode).collect()
         } else {
-            pool.install(|| kept.par_iter().map(encode).collect())
+            use rayon::iter::IndexedParallelIterator;
+            pool.install(|| {
+                slots
+                    .par_iter()
+                    .enumerate()
+                    .with_min_len(64)
+                    .filter_map(encode)
+                    .collect()
+            })
         };
-
-        // Pass 3: compact dense columns to the front of the builder slab (no
-        // copy into a fresh buffer) and number sparse ones after them.
-        let mut lookup: Vec<u16> = vec![NO_COLUMN; BIGRAM_KEY_SLOTS];
-        let mut dense_count: usize = 0;
-        let mut sparse_slots: Vec<usize> = Vec::new();
-        let mut sparse_offsets: Vec<u32> = vec![0];
-        let sparse_bytes = encoded.iter().flatten().map(Vec::len).sum();
-        let mut sparse_data: Vec<u8> = Vec::with_capacity(sparse_bytes);
-
-        for ((slot, old_col, _), sparse) in kept.iter().zip(encoded) {
-            match sparse {
-                Some(bytes) => {
-                    sparse_slots.push(*slot);
-                    sparse_data.extend_from_slice(&bytes);
-                    sparse_offsets.push(sparse_data.len() as u32);
-                }
-                None => {
-                    let src = *old_col as usize * words;
-                    let dst = dense_count * words;
-                    if src != dst {
-                        let slab = col_data.as_mut().expect("kept columns imply a slab");
-                        slab.as_mut_slice().copy_within(src..src + words, dst);
-                    }
-                    lookup[*slot] = dense_count as u16;
-                    dense_count += 1;
-                }
-            }
+        let dense_count = columns.iter().filter(|col| col.sparse.is_none()).count();
+        let sparse_bytes = columns
+            .iter()
+            .filter_map(|col| col.sparse.as_ref())
+            .map(Vec::len)
+            .sum();
+        let mut dense_data = Vec::new();
+        let mut sparse_data = Vec::new();
+        if sparse_bytes > u32::MAX as usize
+            || dense_data.try_reserve_exact(dense_count * words).is_err()
+            || sparse_data.try_reserve_exact(sparse_bytes).is_err()
+        {
+            return BigramFilter::new(lookup, Vec::new(), 0, words, file_count, 0);
         }
-        let dense_data = match col_data {
-            Some(mut slab) => {
-                slab.truncate(dense_count * words);
-                slab
+        let mut next_dense = 0;
+        let mut sparse_offsets = vec![0];
+        for column in columns {
+            let slot = column.slot;
+            if column.rare {
+                rare_keys[slot / 64] |= 1 << (slot % 64);
             }
-            None => ColumnSlab::empty(),
-        };
-
-        for (i, slot) in sparse_slots.into_iter().enumerate() {
-            lookup[slot] = (dense_count + i) as u16;
+            if let Some(bytes) = column.sparse {
+                lookup[slot] = (dense_count + sparse_offsets.len() - 1) as u16;
+                sparse_data.extend_from_slice(&bytes);
+                sparse_offsets.push(sparse_data.len() as u32);
+            } else {
+                lookup[slot] = next_dense as u16;
+                dense_data.extend_from_slice(column.bits);
+                next_dense += 1;
+            }
         }
         BigramFilter {
             rare_keys,
@@ -661,17 +477,14 @@ pub(crate) enum ColumnRef<'a> {
     Sparse(&'a [u8]),
 }
 
-unsafe impl Send for BigramIndexBuilder {}
-
-/// Inverted bigram index with optional "skip-1" extension
-/// Copmressed into bitset for minimal usage, the layout of this struct actually matters
+/// Inverted bigram index for adjacent and optional stride-two byte pairs.
 #[derive(Debug)]
 pub struct BigramFilter {
     lookup: Vec<u16>,
     rare_keys: Vec<u64>,
     /// Flat buffer of all dense column data laid out at fixed stride `words`.
     /// Column `i` starts at `i * words`.
-    dense_data: ColumnSlab, // do not try to change this to u8 it has to be wordsize
+    dense_data: Vec<u64>,
     dense_count: usize,
     /// Sparse columns are numbered after the dense ones: column `dense_count + i`
     /// lives at `sparse_data[sparse_offsets[i]..sparse_offsets[i + 1]]`.
@@ -688,8 +501,7 @@ pub struct BigramFilter {
     pub(crate) incomplete: Box<[(usize, u64)]>,
 }
 
-/// SIMD-friendly bitwise AND of two equal-length bitsets.
-// Auto vectorized (don't touch)
+// This loop auto-vectorizes for equal-length bitsets.
 #[inline]
 fn bitset_and(result: &mut [u64], bitset: &[u64]) {
     result
@@ -706,32 +518,27 @@ impl BigramFilter {
             return None;
         }
 
-        let mut result = vec![u64::MAX; self.words];
-        if !self.file_count.is_multiple_of(64) {
-            let last = self.words - 1;
-            result[last] = (1u64 << (self.file_count % 64)) - 1;
-        }
-
-        let mut has_filter = false;
-
-        let mut prev = pattern[0];
-        for &b in &pattern[1..] {
-            if (32..=126).contains(&prev) && (32..=126).contains(&b) {
-                let key = bigram_key(prev.to_ascii_lowercase(), b.to_ascii_lowercase());
-                if let Some(col) = self.column_ref(key) {
-                    Self::and_column(&mut result, col);
-                    has_filter = true;
+        let mut result = None;
+        let adjacent = std::iter::once((self, 1));
+        let skipped = self.skip_index().map(|index| (index, 2));
+        for (index, stride) in adjacent.chain(skipped) {
+            let words = self.words.min(index.words);
+            for (&a, &b) in pattern.iter().zip(pattern.iter().skip(stride)) {
+                if !(32..=126).contains(&a) || !(32..=126).contains(&b) {
+                    continue;
+                }
+                let key = bigram_key(a.to_ascii_lowercase(), b.to_ascii_lowercase());
+                if let Some(column) = index.column_ref(key) {
+                    // Common or untracked pairs do not need a candidate allocation.
+                    let bits = result.get_or_insert_with(|| vec![u64::MAX; self.words]);
+                    Self::and_column(&mut bits[..words], column);
                 }
             }
-            prev = b;
         }
 
-        if let Some(skip) = &self.skip_index {
-            has_filter |= skip.query_skip_into(pattern, &mut result);
-        }
-
-        if !has_filter {
-            return None;
+        let mut result = result?;
+        if !self.file_count.is_multiple_of(64) {
+            result[self.words - 1] &= (1u64 << (self.file_count % 64)) - 1;
         }
         self.include_incomplete(&mut result);
         Some(result)
@@ -741,31 +548,6 @@ impl BigramFilter {
         for &(idx, _) in &self.incomplete {
             candidates[idx / 64] |= 1u64 << (idx % 64);
         }
-    }
-
-    /// Query using stride-2 bigrams from the pattern.
-    /// For "ABCDE" queries with keys (A,C), (B,D), (C,E).
-    fn query_skip_into(&self, pattern: &[u8], result: &mut [u64]) -> bool {
-        let len = self.words.min(result.len());
-        let result = &mut result[..len];
-        let mut has_filter = false;
-
-        for i in 0..pattern.len().saturating_sub(2) {
-            let a = pattern[i];
-            let b = pattern[i + 2];
-            if (32..=126).contains(&a) && (32..=126).contains(&b) {
-                let key = bigram_key(a.to_ascii_lowercase(), b.to_ascii_lowercase());
-                if let Some(col) = self.column_ref(key) {
-                    Self::and_column(result, col);
-                    has_filter = true;
-                }
-            }
-        }
-
-        if has_filter && len == self.words && !self.file_count.is_multiple_of(64) {
-            result[len - 1] &= (1u64 << (self.file_count % 64)) - 1;
-        }
-        has_filter
     }
 
     /// Resolve a bigram key to its stored column, if the index kept one.
@@ -927,11 +709,6 @@ impl BigramFilter {
         file_count: usize,
         populated: usize,
     ) -> Self {
-        // Without memory for the columns every lookup misses: no prefilter, still correct.
-        let (dense_data, dense_count) = match ColumnSlab::from_vec(dense_data) {
-            Some(slab) => (slab, dense_count),
-            None => (ColumnSlab::empty(), 0),
-        };
         Self {
             lookup,
             rare_keys: vec![0; BIGRAM_KEY_SLOTS.div_ceil(64)],
@@ -945,119 +722,6 @@ impl BigramFilter {
             skip_index: None,
             incomplete: Box::default(),
         }
-    }
-}
-
-/// Single-byte normalize: 0 for non-printable, lowercased byte otherwise.
-/// 0 is a safe sentinel: lowered printable bytes are 32..=126.
-#[inline(always)]
-fn normalize_byte_scalar(b: u8) -> u8 {
-    let printable = b.wrapping_sub(32) <= 94;
-    let lower = b | ((b.wrapping_sub(b'A') < 26) as u8 * 0x20);
-    if printable { lower } else { 0 }
-}
-
-/// Bulk version: write `dst[i]` = `normalize_byte_scalar(src[i])` for `i`
-/// in `0..src.len()`. Inlined-scalar so LLVM auto-vectorises with the
-/// build's baseline SIMD; on x86_64 we runtime-dispatch to AVX2.
-/// Caller guarantees `dst.len() >= src.len()`.
-#[inline(always)]
-fn normalize_bytes(src: &[u8], dst: &mut [u8]) {
-    debug_assert!(dst.len() >= src.len());
-    #[cfg(target_arch = "x86_64")]
-    {
-        if std::is_x86_feature_detected!("avx2") {
-            unsafe { normalize_bytes_avx2(src, dst) };
-            return;
-        }
-    }
-
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-    {
-        unsafe { normalize_bytes_neon(src, dst) };
-        return;
-    }
-
-    #[allow(unused)]
-    normalize_bytes_scalar(src, dst);
-}
-
-#[inline(always)]
-fn normalize_bytes_scalar(src: &[u8], dst: &mut [u8]) {
-    for (i, &b) in src.iter().enumerate() {
-        dst[i] = normalize_byte_scalar(b);
-    }
-}
-
-/// AVX2 normalize: 32 bytes/iter. AVX2 only has signed cmp, so unsigned
-/// range checks use `min(max(v, lo), hi) == v`.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn normalize_bytes_avx2(src: &[u8], dst: &mut [u8]) {
-    use std::arch::x86_64::*;
-    let len = src.len();
-    let mut i = 0;
-    let p_lo = _mm256_set1_epi8(32);
-    let p_hi = _mm256_set1_epi8(126u8 as i8);
-    let u_lo = _mm256_set1_epi8(b'A' as i8);
-    let u_hi = _mm256_set1_epi8(b'Z' as i8);
-    let or20 = _mm256_set1_epi8(0x20);
-    while i + 32 <= len {
-        unsafe {
-            let v = _mm256_loadu_si256(src.as_ptr().add(i) as *const __m256i);
-            // printable_mask: v in [32, 126]
-            let clamp_p = _mm256_min_epu8(_mm256_max_epu8(v, p_lo), p_hi);
-            let printable = _mm256_cmpeq_epi8(v, clamp_p);
-            // is_upper_mask: v in [65, 90]
-            let clamp_u = _mm256_min_epu8(_mm256_max_epu8(v, u_lo), u_hi);
-            let is_upper = _mm256_cmpeq_epi8(v, clamp_u);
-            let or_bits = _mm256_and_si256(is_upper, or20);
-            let lower = _mm256_or_si256(v, or_bits);
-            let out = _mm256_and_si256(lower, printable);
-            _mm256_storeu_si256(dst.as_mut_ptr().add(i) as *mut __m256i, out);
-        }
-        i += 32;
-    }
-    while i < len {
-        dst[i] = normalize_byte_scalar(src[i]);
-        i += 1;
-    }
-}
-
-#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-#[target_feature(enable = "neon")]
-unsafe fn normalize_bytes_neon(src: &[u8], dst: &mut [u8]) {
-    use std::arch::aarch64::*;
-    let len = src.len();
-    let mut i = 0;
-    let v32 = vdupq_n_u8(32);
-    let v127 = vdupq_n_u8(127);
-    let va = vdupq_n_u8(b'A');
-    let vz1 = vdupq_n_u8(b'Z' + 1);
-    let v20 = vdupq_n_u8(0x20);
-
-    while i + 16 <= len {
-        unsafe {
-            let v = vld1q_u8(src.as_ptr().add(i));
-            // printable: v >= 32 AND v < 127
-            let ge32 = vcgeq_u8(v, v32);
-            let lt127 = vcltq_u8(v, v127);
-            let print_mask = vandq_u8(ge32, lt127);
-            // is_upper: v >= 'A' AND v < 'Z'+1
-            let ge_a = vcgeq_u8(v, va);
-            let lt_z1 = vcltq_u8(v, vz1);
-            let upper_mask = vandq_u8(ge_a, lt_z1);
-            let or_bits = vandq_u8(upper_mask, v20);
-            let lower = vorrq_u8(v, or_bits);
-            let out = vandq_u8(lower, print_mask);
-
-            vst1q_u8(dst.as_mut_ptr().add(i), out);
-        }
-        i += 16;
-    }
-    while i < len {
-        dst[i] = normalize_byte_scalar(src[i]);
-        i += 1;
     }
 }
 
@@ -1165,7 +829,8 @@ impl BigramOverlay {
     }
 }
 
-pub(super) const BIGRAM_CHUNK_FILES: usize = 4 * 64;
+const CHUNK_WORDS: usize = 4;
+pub(super) const BIGRAM_CHUNK_FILES: usize = CHUNK_WORDS * 64;
 
 /// Sparse-column cutoff for the skip-1 sub-index. Rare skip columns add
 /// little filtering power but ~25-30% of index memory, so we drop
@@ -1194,7 +859,7 @@ pub(crate) fn build_bigram_index(
     let base_dir = std::fs::File::open(base_path).ok();
     #[cfg(not(unix))]
     let base_dir = None;
-    let incomplete = parking_lot::Mutex::new(Vec::new());
+    let incomplete = Mutex::new(Vec::new());
 
     // Use thread-local buffers because the watcher can invalidate cached mappings.
     pool.install(|| {
@@ -1205,17 +870,10 @@ pub(crate) fn build_bigram_index(
                 let base_idx = chunk_idx * BIGRAM_CHUNK_FILES;
                 CHUNK_BUF.with_borrow_mut(|buffers| {
                     let [consec, skip] = buffers;
-                    let chunk_words = BIGRAM_CHUNK_FILES / 64;
                     for buf in [&mut *consec, &mut *skip] {
-                        buf.resize(MAX_BIGRAM_COLUMNS * chunk_words, 0);
+                        buf.resize(MAX_BIGRAM_COLUMNS * CHUNK_WORDS, 0);
                         buf.fill(0);
                     }
-                    let bases = SlabPtrs {
-                        consec: consec.as_mut_ptr(),
-                        skip: skip.as_mut_ptr(),
-                        consec_words: chunk_words,
-                        skip_words: chunk_words,
-                    };
                     let mut populated = 0;
                     for (offset, file) in chunk.iter_mut().enumerate() {
                         if file.size == 0 {
@@ -1239,16 +897,18 @@ pub(crate) fn build_bigram_index(
                                 }
                             };
                             file.detected_binary = crate::types::detect_binary_content(bytes);
-                            if !file.detected_binary
-                                && builder.add_file_content_to(&skip_builder, offset, bytes, bases)
-                            {
+                            if !file.detected_binary && bytes.len() >= 2 {
+                                with_pairs(bytes, |adjacent, skipped| {
+                                    builder.record_pairs(adjacent, offset, consec, CHUNK_WORDS);
+                                    skip_builder.record_pairs(skipped, offset, skip, CHUNK_WORDS);
+                                });
                                 populated += 1;
                             }
                         });
                     }
                     if populated > 0
                         && let (Some(consec_base), Some(skip_base)) =
-                            (builder.col_data_ptr(), skip_builder.col_data_ptr())
+                            (builder.slab(), skip_builder.slab())
                     {
                         builder.flush_chunk(consec, base_idx, chunk.len(), consec_base);
                         skip_builder.flush_chunk(skip, base_idx, chunk.len(), skip_base);
@@ -1263,8 +923,9 @@ pub(crate) fn build_bigram_index(
 
     drop(base_dir);
 
-    let mut index = builder.compress_in_pool(None, pool);
+    // Release the more selective skip builder before allocating the main dense columns.
     let skip_index = skip_builder.compress_in_pool(Some(SKIP_INDEX_MIN_DENSITY_PCT), pool);
+    let mut index = builder.compress_in_pool(None, pool);
     index.set_skip_index(skip_index);
     index.incomplete = incomplete.into_inner().into_boxed_slice();
 
@@ -1412,10 +1073,9 @@ mod tests {
 
     #[test]
     fn unmappable_slab_degrades_to_no_prefilter() {
-        // 2^40 files -> ~700 TB slab: the OS refuses, the index must stay empty.
-        let n = 1usize << 40;
-        let consec = BigramIndexBuilder::new(n);
-        let skip = BigramIndexBuilder::new(n);
+        // The slab size overflows on both 32-bit and 64-bit targets.
+        let consec = BigramIndexBuilder::new(usize::MAX);
+        let skip = BigramIndexBuilder::new(usize::MAX);
         consec.add_file_content(&skip, 0, b"hello world");
         assert!(!consec.is_ready());
 
@@ -1426,8 +1086,8 @@ mod tests {
 
         // A sibling mapping can fail after scratch chunks discover their keys.
         let partial = BigramIndexBuilder::new(64);
-        assert!(partial.col_data_ptr().is_some());
-        partial.get_or_alloc_column(key_slot(key(b'h', b'e')));
+        assert!(partial.slab().is_some());
+        partial.get_or_alloc_column(seen_key(b'h', b'e'));
         let index = partial.compress(None);
         assert_eq!(index.query(b"hello"), None);
         assert_eq!(index.columns_used(), 0);
@@ -1477,13 +1137,13 @@ mod tests {
         let mut keys = (32..=126).flat_map(|a| (32..=126).map(move |b| u16::from_be_bytes([a, b])));
         for id in 0..MAX_BIGRAM_COLUMNS as u16 {
             assert_eq!(
-                builder.get_or_alloc_column(key_slot(keys.next().unwrap())),
+                builder.get_or_alloc_column(builder_key(keys.next().unwrap())),
                 id
             );
         }
         let absent = keys.next().unwrap();
         for _ in 0..=u16::MAX {
-            assert_eq!(builder.get_or_alloc_column(key_slot(absent)), NO_COLUMN);
+            assert_eq!(builder.get_or_alloc_column(builder_key(absent)), NO_COLUMN);
         }
         assert_eq!(builder.columns_used() as usize, MAX_BIGRAM_COLUMNS);
     }
@@ -1501,6 +1161,11 @@ mod tests {
             assert_eq!(tail & 63, 0);
             assert_eq!((tail >> 6) % SEEN_WORDS_PER_BYTE, 0);
         }
+    }
+
+    fn builder_key(k: u16) -> usize {
+        let (hi, lo) = split_bigram_key(k);
+        seen_key(hi, lo)
     }
 
     /// Build a key the same way `add_file_content` does: two printable-ASCII
@@ -1538,7 +1203,7 @@ mod tests {
         if !(32..=126).contains(&first) || !(32..=126).contains(&second) {
             return false;
         }
-        let col = b.lookup[key_slot(k)].load(Ordering::Relaxed);
+        let col = b.lookup[builder_key(k)].load(Ordering::Relaxed);
         if col == NO_COLUMN {
             return false;
         }
@@ -1679,6 +1344,36 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_word_inserts_preserve_every_bit() {
+        let index = BigramIndexBuilder::new(64);
+        let skip = BigramIndexBuilder::new(64);
+        std::thread::scope(|scope| {
+            for i in 0..8 {
+                let (index, skip) = (&index, &skip);
+                scope.spawn(move || {
+                    for file in (i..64).step_by(8) {
+                        index.add_file_content(skip, file, b"abc");
+                    }
+                });
+            }
+        });
+        for (builder, pair) in [(&index, b'b'), (&skip, b'c')] {
+            let col = builder.lookup[seen_key(b'a', pair)].load(Ordering::Relaxed);
+            assert_eq!(builder.column_bitset(col), [u64::MAX]);
+        }
+    }
+
+    #[test]
+    fn invalid_file_index_never_updates_either_builder() {
+        let index = BigramIndexBuilder::new(65);
+        let skip = BigramIndexBuilder::new(64);
+        index.add_file_content(&skip, 64, b"abc");
+        index.add_file_content(&skip, usize::MAX, b"abc");
+        assert!(!index.is_ready());
+        assert!(!skip.is_ready());
+    }
+
+    #[test]
     fn add_file_tombstone_separation() {
         // Two separate files share no bits; file 1's content doesn't bleed
         // into file 0's row and vice-versa.
@@ -1691,8 +1386,8 @@ mod tests {
         let key_zw = key(b'z', b'w');
 
         // file 0 has "xy" but not "zw"
-        let col_xy = consec.lookup[key_slot(key_xy)].load(Ordering::Relaxed);
-        let col_zw = consec.lookup[key_slot(key_zw)].load(Ordering::Relaxed);
+        let col_xy = consec.lookup[builder_key(key_xy)].load(Ordering::Relaxed);
+        let col_zw = consec.lookup[builder_key(key_zw)].load(Ordering::Relaxed);
         let bitset_xy = consec.column_bitset(col_xy)[0];
         let bitset_zw = consec.column_bitset(col_zw)[0];
         assert_eq!(bitset_xy & 0b01, 0b01, "file 0 should have xy");
@@ -1713,38 +1408,28 @@ mod tests {
     }
 
     #[test]
-    fn add_file_simd_and_scalar_agree() {
-        // Cross-check: both code paths (scalar <128 bytes, SIMD ≥128) must
-        // produce identical bigram sets for content that straddles the
-        // threshold. Mix printable ASCII with some non-printable bytes and
-        // repeats so the non-printable branch in the SIMD path exercises.
-        let mut mixed = Vec::with_capacity(256);
-        for i in 0..256usize {
-            mixed.push(match i % 9 {
-                0 => 0,     // NUL
-                1 => 0x7F,  // DEL (just above 126)
-                2 => b'\n', // below 32
-                _ => 32 + ((i * 13) % 95) as u8,
-            });
+    fn mixed_bytes_match_reference_across_buffer_boundaries() {
+        let bytes: Vec<_> = (0..LONG_CONTENT_MIN_LEN * 2)
+            .map(|i| (i * 31) as u8)
+            .collect();
+        for len in [
+            2,
+            3,
+            15,
+            16,
+            17,
+            31,
+            32,
+            33,
+            127,
+            128,
+            LONG_CONTENT_MIN_LEN - 1,
+            LONG_CONTENT_MIN_LEN,
+            LONG_CONTENT_MIN_LEN + 1,
+            bytes.len(),
+        ] {
+            run_and_compare(&bytes[..len]);
         }
-
-        run_and_compare(&mixed[..127]); // scalar path
-        run_and_compare(&mixed); // SIMD path (256 bytes)
-        run_and_compare(&mixed[..192]); // SIMD path with scalar tail
-    }
-
-    #[test]
-    fn add_file_long_short_paths_agree() {
-        // Same mixed content checked just below, at, and above
-        // LONG_CONTENT_MIN_LEN so both add_short_content and add_long_content
-        // are validated against the reference implementation.
-        let mut mixed = Vec::with_capacity(LONG_CONTENT_MIN_LEN * 2);
-        for i in 0..LONG_CONTENT_MIN_LEN * 2 {
-            mixed.push((i * 31) as u8);
-        }
-        run_and_compare(&mixed[..LONG_CONTENT_MIN_LEN - 1]);
-        run_and_compare(&mixed[..LONG_CONTENT_MIN_LEN]);
-        run_and_compare(&mixed);
     }
 
     #[test]
@@ -1758,8 +1443,8 @@ mod tests {
 
         let kab = key(b'a', b'b');
         let kcd = key(b'c', b'd');
-        let col_ab = consec.lookup[key_slot(kab)].load(Ordering::Relaxed);
-        let col_cd = consec.lookup[key_slot(kcd)].load(Ordering::Relaxed);
+        let col_ab = consec.lookup[builder_key(kab)].load(Ordering::Relaxed);
+        let col_cd = consec.lookup[builder_key(kcd)].load(Ordering::Relaxed);
 
         let ab_bitset = consec.column_bitset(col_ab);
         let cd_bitset = consec.column_bitset(col_cd);
