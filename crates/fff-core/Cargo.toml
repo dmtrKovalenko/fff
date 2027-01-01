@@ -85,7 +85,7 @@ blake3 = { workspace = true }
 dirs = { workspace = true }
 libc = "0.2"
 git2 = { workspace = true, optional = true }
-gitoxide = { package = "gix", version = "0.81", default-features = false, optional = true, features = ["status", "parallel", "sha1", "revision"] }
+gitoxide = { package = "gix", version = "0.91", default-features = false, optional = true, features = ["status", "parallel", "sha1", "revision"] }
 bitflags = "2"
 globset = { workspace = true, optional = true }
 fff-grep = { workspace = true }

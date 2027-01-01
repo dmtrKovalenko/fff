@@ -34,7 +34,10 @@ pub(in crate::scm) fn discover(path: &Path) -> Option<ScmWorkspace> {
 pub(in crate::scm) fn open(root: &Path) -> Result<gitoxide::Repository> {
     let options =
         gitoxide::open::Options::default().config_overrides(["status.showUntrackedFiles=all"]);
-    gitoxide::open_opts(root, options).map_err(git_error)
+    let mut repo = gitoxide::open_opts(root, options).map_err(git_error)?;
+    // Consecutive commit diffs read many of the same trees.
+    repo.object_cache_size_if_unset(1024 * 1024);
+    Ok(repo)
 }
 
 impl RepositoryOps for gitoxide::Repository {
@@ -72,7 +75,7 @@ impl RepositoryOps for gitoxide::Repository {
         let head = self.head_id().ok()?;
         let mut walk = self.rev_walk([head]);
         if let Some(base) = base_branch(self)
-            && let Ok(common) = self.merge_base(head, base)
+            && let Ok(Some(common)) = self.merge_base(head, base)
             && common != head
         {
             walk = walk.with_hidden([common]);
@@ -100,7 +103,7 @@ impl RepositoryOps for gitoxide::Repository {
                 {
                     paths.push(path.to_owned());
                 }
-                Ok::<_, std::convert::Infallible>(if paths.len() > config.max_files_per_commit {
+                Ok(if paths.len() > config.max_files_per_commit {
                     ControlFlow::Break(())
                 } else {
                     ControlFlow::Continue(())
@@ -275,7 +278,7 @@ fn staged_change(change: Change) -> Option<(BString, Summary)> {
 
 fn git_path<'a>(root: &Path, path: &'a Path) -> Result<std::borrow::Cow<'a, BStr>> {
     Ok(gitoxide::path::to_unix_separators_on_windows(
-        gitoxide::path::try_into_bstr(path.strip_prefix(root)?).map_err(git_error)?,
+        gitoxide::path::into_bstr(path.strip_prefix(root)?).map_err(git_error)?,
     ))
 }
 
