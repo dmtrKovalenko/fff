@@ -1273,6 +1273,36 @@ fn pagination_keeps_unreturned_files_before_abort() {
 }
 
 #[test]
+fn an_empty_usage_page_cannot_retry_as_raw_text_when_a_definition_matched() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("code.rs"), "fn Needle() {}\n").unwrap();
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        std::fs::write(root.path().join(name), "Needle *.rs\nMissing *.rs\n").unwrap();
+    }
+    let picker = unindexed_picker(&root);
+    let query = parse_grep_query("Needle *.rs");
+    let mut options = GrepSearchOptions {
+        mode: GrepMode::PlainText,
+        classify_definitions: DefinitionMode::Classify,
+        ..Default::default()
+    };
+    let result = picker.grep(&query, &options);
+    assert!(!result.literal_fallback);
+    assert_eq!(result.matches.len(), 1);
+    assert!(result.matches[0].is_definition);
+
+    options.classify_definitions = DefinitionMode::UsageOnly;
+    for start in [0, 1] {
+        options.file_offset = start;
+        let usages = picker.grep(&query, &options);
+        assert!(!usages.literal_fallback && usages.matches.is_empty());
+        let raw = picker.grep(&parse_grep_query("Missing *.rs"), &options);
+        assert!(raw.literal_fallback && !raw.matches.is_empty());
+        assert!(raw.matches.iter().all(|m| m.line_content == "Missing *.rs"));
+    }
+}
+
+#[test]
 fn filtered_match_limits_keep_late_definitions_and_pagination() {
     let root = tempfile::tempdir().unwrap();
     let source = format!(
@@ -1552,61 +1582,156 @@ fn test_replace_newline_escapes() {
 }
 
 #[test]
-fn test_fuzzy_typo_scoring() {
-    // Mirror the config from fuzzy_grep_search
-    let needle = "schema";
-    let max_typos = (needle.len() / 3).min(2); // 2
-    let config = neo_frizbee::Config {
-        max_typos: Some(max_typos as u16),
-        sort: neo_frizbee::SortStrategy::Unsorted,
-        scoring: neo_frizbee::Scoring {
-            exact_match_bonus: 100,
-            ..neo_frizbee::Scoring::default()
-        },
+fn unicode_highlights_keep_the_fuzzy_grep_column() {
+    let root = tempfile::tempdir().unwrap();
+    let line = "雪🦀/Café_needle.rs";
+    std::fs::write(root.path().join("data.txt"), line).unwrap();
+    let picker = unindexed_picker(&root);
+    let options = GrepSearchOptions {
+        mode: GrepMode::Fuzzy,
         ..Default::default()
     };
-    let min_matched = needle.len().saturating_sub(1).max(1); // 5
-    let max_match_span = needle.len() + 4; // 10
+    for word in ["needle", "Café"] {
+        let result = picker.grep(&parse_grep_query(word), &options);
+        assert_eq!(result.matches.len(), 1, "{word}");
+        let hit = &result.matches[0];
+        let start = line.find(word).unwrap();
+        assert_eq!(hit.col, start);
+        assert_eq!(
+            hit.match_byte_offsets.as_slice(),
+            [(start as u32, (start + word.len()) as u32)]
+        );
+    }
+}
 
-    // Helper: check if a match would pass our post-filters
-    let passes = |n: &str, h: &str| -> bool {
-        let Some(mut mi) = neo_frizbee::Matcher::new(n, &config)
-            .match_list_indices(&[h])
-            .into_iter()
-            .next()
-        else {
-            return false;
+#[test]
+fn fuzzy_grep_scores_matching_lines_in_file_order() {
+    let root = tempfile::tempdir().unwrap();
+    let data = b"\xff\n\nsche\r\nscXXma\nschema\n  schema: String,\npub fn validate_schema() {}\n\
+        fieldSchema\nschema1\nit has ema in it\nhello world foo bar";
+    std::fs::write(root.path().join("data.txt"), data).unwrap();
+    let picker = unindexed_picker(&root);
+    let find = |term, casing, limit| {
+        let options = GrepSearchOptions {
+            mode: GrepMode::Fuzzy,
+            casing: Some(casing),
+            max_matches_per_file: limit,
+            ..Default::default()
         };
-        // upstream returns indices in reverse order, sort ascending
-        mi.indices.sort_unstable();
-        if mi.indices.len() < min_matched {
-            return false;
-        }
-        if let (Some(&first), Some(&last)) = (mi.indices.first(), mi.indices.last()) {
-            let span = (last - first + 1) as usize;
-            if span > max_match_span {
-                return false;
-            }
-            let density = (mi.indices.len() * 100) / span;
-            if density < 70 {
-                return false;
-            }
-        }
-        true
+        picker.grep(&parse_grep_query(term), &options).matches
     };
+    let hits = find("schema", Casing::Insensitive, 0);
+    let scores: Vec<_> = hits
+        .iter()
+        .map(|h| (h.line_number, h.fuzzy_score.unwrap()))
+        .collect();
+    assert_eq!(
+        scores,
+        [
+            (3, 58),
+            (4, 56),
+            (5, 196),
+            (6, 100),
+            (7, 100),
+            (8, 92),
+            (9, 96)
+        ]
+    );
+    assert_eq!(hits[0].byte_offset, 3);
+    assert_eq!(hits[0].line_content, "sche");
+    assert_eq!(hits[1].match_byte_offsets.as_slice(), [(0, 2), (4, 6)]);
+    assert_eq!(
+        find("schema", Casing::Sensitive, 0)[5].fuzzy_score,
+        Some(96)
+    );
+    let first = find("schema", Casing::Insensitive, 1);
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].line_number, 3);
+    assert!(
+        find("shcema", Casing::Insensitive, 0)
+            .iter()
+            .any(|h| h.line_content == "schema")
+    );
+}
 
-    // Exact match: must pass
-    assert!(passes("schema", "schema"));
-    // Exact in longer line: must pass
-    assert!(passes("schema", "  schema: String,"));
-    // In identifier: must pass
-    assert!(passes("schema", "pub fn validate_schema() {}"));
-    // Transposition: must pass
-    assert!(passes("shcema", "schema"));
-    // Partial "ema" only line: must NOT pass
-    assert!(!passes("schema", "it has ema in it"));
-    // Completely unrelated: must NOT pass
-    assert!(!passes("schema", "hello world foo bar"));
+#[test]
+fn fuzzy_grep_filters_scores_density_and_gaps_at_the_cutoffs() {
+    let options = GrepSearchOptions {
+        mode: GrepMode::Fuzzy,
+        ..Default::default()
+    };
+    for (term, data, expected) in [
+        ("ab", "a-b\na   b\na            b", &[1][..]),
+        ("abc", "Ac\nBC\na  b\na b c\nabc", &[2, 4, 5]),
+        (
+            "abcde",
+            "a      bcde\na       bcde\na b c d e\na b de",
+            &[1, 4],
+        ),
+        ("abcdefghi", "a bc efg h\na b c d efghi", &[1]),
+        // At exactly 45% (9/20) or 65% (13/20 with a typo), keep the match.
+        (
+            "abcdefghi",
+            "abcd___________efghi\nabcd____________efghi",
+            &[1],
+        ),
+        (
+            "abcdefghijklmn",
+            "abcdef_______ghijklm\nabcdef________ghijklm",
+            &[1],
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("data.txt"), data).unwrap();
+        let picker = unindexed_picker(&root);
+        let hits = picker.grep(&parse_grep_query(term), &options).matches;
+        assert_eq!(
+            hits.iter().map(|h| h.line_number).collect::<Vec<_>>(),
+            expected,
+            "{term}"
+        );
+    }
+}
+
+#[test]
+fn fuzzy_grep_keeps_unicode_case_variants() {
+    for (query, word) in [("ä", "Ä"), ("σ", "Σ"), ("к", "К")] {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("data.txt"), format!(" {word}!")).unwrap();
+        let mut picker = unindexed_picker(&root);
+        for indexed in [false, true] {
+            if indexed {
+                index_fixture(&mut picker);
+            }
+            let options = GrepSearchOptions {
+                mode: GrepMode::Fuzzy,
+                casing: Some(Casing::Insensitive),
+                ..Default::default()
+            };
+            let hits = picker.grep(&parse_grep_query(query), &options).matches;
+            assert_eq!(hits.len(), 1, "{query} indexed={indexed}");
+            assert_eq!(hits[0].match_byte_offsets.as_slice(), [(1, 3)]);
+        }
+    }
+}
+
+#[test]
+fn fuzzy_grep_rechecks_a_truncated_utf8_prefix() {
+    let root = tempfile::tempdir().unwrap();
+    let prefix = "x".repeat(511);
+    let data = format!("{prefix}雪schema\nsche {prefix}schema\nschema {prefix}");
+    std::fs::write(root.path().join("data.txt"), data).unwrap();
+    let picker = unindexed_picker(&root);
+    let options = GrepSearchOptions {
+        mode: GrepMode::Fuzzy,
+        ..Default::default()
+    };
+    let hits = picker.grep(&parse_grep_query("schema"), &options).matches;
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0].line_number, 2);
+    assert_eq!(hits[0].match_byte_offsets.as_slice(), [(0, 4)]);
+    assert_eq!(hits[1].line_number, 3);
+    assert_eq!(hits[1].match_byte_offsets.as_slice(), [(0, 6)]);
 }
 
 #[test]

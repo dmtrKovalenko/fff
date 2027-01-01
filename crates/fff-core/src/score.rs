@@ -2,7 +2,7 @@ use crate::{
     git::is_modified_status,
     index::constraints::apply_constraints,
     index::layers::{LayerId, LayerViews},
-    match_offsets::char_indices_to_byte_offsets,
+    match_offsets::byte_ranges,
     parallelism::SEARCH_THREAD_POOL,
     path_utils::DirectoryDistance,
     simd_path::{ArenaView, ChunkedString},
@@ -217,33 +217,6 @@ fn fuzzy_parts<'q>(query: &'q FFFQuery<'q>) -> Option<&'q [&'q str]> {
         FuzzyQuery::Parts(parts) if !parts.is_empty() => Some(parts.as_slice()),
         _ => None,
     }
-}
-
-fn merge_byte_offsets(mut ranges: SmallVec<[(u32, u32); 4]>) -> SmallVec<[(u32, u32); 4]> {
-    if ranges.len() <= 1 {
-        return ranges;
-    }
-
-    ranges.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
-    let mut merged = 0;
-    for index in 0..ranges.len() {
-        let (start, end) = ranges[index];
-        if end <= start {
-            continue;
-        }
-
-        if merged > 0 && start <= ranges[merged - 1].1 {
-            let last = &mut ranges[merged - 1];
-            last.1 = last.1.max(end);
-            continue;
-        }
-
-        ranges[merged] = (start, end);
-        merged += 1;
-    }
-
-    ranges.truncate(merged);
-    ranges
 }
 
 /// Match + score directories against a fuzzy query.
@@ -979,18 +952,40 @@ impl PathMatcher {
         }
 
         let mut bytes = Vec::new();
+        let mut marked = Vec::new();
         items
             .iter()
             .map(|item| {
                 let path = path_text(&item.path, arenas.get(item.layer_id()), &mut bytes);
-                let mut ranges = SmallVec::new();
+                if let [(_, matcher)] = self.terms.as_mut_slice() {
+                    let Some(hit) = matcher.match_one_indices(path, 0) else {
+                        return SmallVec::new();
+                    };
+                    // neo_frizbee returns the matched bytes in reverse order.
+                    return byte_ranges(path, hit.indices.into_iter().rev());
+                }
+
+                marked.clear();
+                marked.resize(path.len(), false);
+                let mut end = 0;
                 for (_, matcher) in &mut self.terms {
-                    if let Some(mut hit) = matcher.match_one_indices(path, 0) {
-                        hit.indices.sort_unstable();
-                        ranges.extend(char_indices_to_byte_offsets(path, &hit.indices));
+                    let Some(hit) = matcher.match_one_indices(path, 0) else {
+                        continue;
+                    };
+                    for index in hit.indices {
+                        if let Some(mark) = marked.get_mut(index as usize) {
+                            *mark = true;
+                            end = end.max(index as usize + 1);
+                        }
                     }
                 }
-                merge_byte_offsets(ranges)
+                byte_ranges(
+                    path,
+                    marked[..end]
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, &hit)| hit.then_some(i as u32)),
+                )
             })
             .collect()
     }
@@ -1833,23 +1828,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn merge_offsets_reuses_storage() {
-        let mut ranges: SmallVec<[(u32, u32); 4]> = smallvec::smallvec![
-            (20, 25),
-            (2, 6),
-            (0, 3),
-            (6, 10),
-            (11, 11),
-            (24, 30),
-            (40, 45),
-        ];
-        let storage = ranges.as_mut_ptr();
-        let merged = merge_byte_offsets(ranges);
-        assert_eq!(merged.as_slice(), &[(0, 10), (20, 30), (40, 45)]);
-        assert_eq!(merged.as_ptr(), storage);
-    }
-
     fn make_test_files(
         specs: &[(&str, i32, u64)],
     ) -> (Vec<(FileItem, Score)>, crate::simd_path::ChunkedPathStore) {
@@ -1993,6 +1971,27 @@ mod filename_bonus_tests {
     use fff_query_parser::QueryParser;
 
     #[test]
+    fn unicode_highlights_use_the_matchers_byte_positions() {
+        let path = "雪🦀/Café_xyz.rs";
+        let (files, store) = test_files(&[path]);
+        let arenas = LayerViews::uniform(store.as_arena_ptr());
+        for (parts, expected) in [
+            (vec!["xyz"], vec!["xyz"]),
+            (vec!["Café"], vec!["Café"]),
+            (vec!["xyz", "Café", "fé"], vec!["Café", "xyz"]),
+            (vec!["雪", "🦀"], vec!["雪🦀"]),
+        ] {
+            let ranges = PathMatcher::files(&parts, &match_config(&parts, 0))
+                .highlights(&[&files[0]], arenas);
+            let highlighted: Vec<_> = ranges[0]
+                .iter()
+                .map(|&(start, end)| &path[start as usize..end as usize])
+                .collect();
+            assert_eq!(highlighted, expected, "{parts:?}");
+        }
+    }
+
+    #[test]
     fn reused_matchers_preserve_page_highlights() {
         let long = format!("{}ui/Café_Controller.rs", "深い/".repeat(90));
         let (files, store) = test_files(&["ui/controller.rs", &long, "ui/controller_tests.rs"]);
@@ -2000,6 +1999,9 @@ mod filename_bonus_tests {
         let parser = QueryParser::default();
         for text in [
             "ui controller",
+            "ui ui controller roll",
+            "controller control ler",
+            "Café fé",
             "X ui controller",
             "ui Café",
             "Controller",
@@ -2016,18 +2018,17 @@ mod filename_bonus_tests {
                 .collect();
             let parts = valid_parts(fuzzy_parts(&query).unwrap());
             let config = match_config(&parts, ctx.max_typos);
-            let mut expected = vec![SmallVec::new(); items.len()];
+            let mut expected = vec![std::collections::BTreeSet::new(); items.len()];
             for (i, &part) in parts.iter().enumerate() {
                 let mut matcher = neo_frizbee::Matcher::new(part, &part_config(config, i, part));
-                for mut hit in matcher.match_list_indices(&paths) {
-                    let n = hit.index as usize;
-                    hit.indices.sort_unstable();
-                    expected[n].extend(char_indices_to_byte_offsets(&paths[n], &hit.indices));
+                for hit in matcher.match_list_indices(&paths) {
+                    expected[hit.index as usize].extend(hit.indices);
                 }
             }
             let ranges = expected
                 .into_iter()
-                .map(merge_byte_offsets)
+                .zip(&paths)
+                .map(|(set, path)| byte_ranges(path, set))
                 .collect::<Vec<_>>();
             assert_eq!(search.highlights(&items, arenas), ranges, "{text}");
         }
