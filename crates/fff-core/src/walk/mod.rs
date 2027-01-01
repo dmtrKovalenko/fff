@@ -145,7 +145,10 @@ mod tests {
             results.push((files, directories, counter.load(Ordering::Relaxed)));
         }
         assert_eq!(results[0], results[1]);
-        assert_eq!(results[1].2, 64 * 32);
+        let (files, directories, count) = &results[1];
+        assert_eq!(files.len(), 64 * 32);
+        assert_eq!(*count, files.len());
+        assert_eq!(directories.len(), 64);
     }
 
     #[test]

@@ -118,6 +118,11 @@ pub(crate) fn path_in_base<'a>(path: &'a str, subdir: Option<&str>) -> Option<&'
     }
 }
 
+// Lossy decoding can expand names. Leave room for the terminator used by file reads.
+pub(crate) fn fits_path_buffer(relative: &str) -> bool {
+    relative.len() < crate::constants::PATH_BUF_SIZE
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
