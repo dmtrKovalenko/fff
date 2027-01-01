@@ -216,6 +216,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn literal_body_accepts_only_plain_text_and_line_local_wrappers() {
+        for pattern in ["fn", "^fn", "fn$", r"\bfn\b", r"^\bfn\b$"] {
+            assert_eq!(literal_body(pattern), Some("fn"), "{pattern}");
+        }
+        assert_eq!(literal_body("^café au lait$"), Some("café au lait"));
+        for pattern in [
+            "", "^$", r"\b", "a.*b", "(a|b)", r"foo\$", r"\Afn", r"ab\bcd",
+        ] {
+            assert_eq!(literal_body(pattern), None, "{pattern}");
+        }
+    }
+
+    #[test]
+    fn required_text_needs_three_consecutive_bytes() {
+        for insensitive in [false, true] {
+            for short in [".*ab", "ab.*cd", "a[b-z]c"] {
+                assert!(required_text(short, insensitive).is_none(), "{short}");
+            }
+            let text = required_text(".*AbC", insensitive).unwrap();
+            assert_eq!(text.first, if insensitive { b"abc" } else { b"AbC" });
+            assert!(text.second.is_empty());
+        }
+    }
+
+    #[test]
     fn required_text_distinguishes_lines_from_whole_files() {
         for pattern in [
             r"\AController[12]",
@@ -240,6 +265,8 @@ mod tests {
             (r"Controller\s+", false, "Controller", Scope::Lines),
             (r"Controller[^.]+", false, "Controller", Scope::Lines),
             (r"Controller(?u:\s)", false, "Controller", Scope::Lines),
+            (r"^Controller(?u:\w)", false, "Controller", Scope::Lines),
+            (r"^Controller(?u:\s)", false, "Controller", Scope::WholeFile),
             (r"^Controller\s+", false, "Controller", Scope::WholeFile),
         ] {
             assert_eq!(
@@ -264,6 +291,10 @@ mod tests {
             regex: &regex,
             is_multiline: false,
         };
+        assert_eq!(
+            matcher.line_terminator(),
+            Some(fff_grep::LineTerminator::byte(b'\n'))
+        );
         let found = matcher.find(source).unwrap().unwrap();
         assert_eq!(found.start(), 2);
         assert_eq!(&source[found.start()..found.end()], b"    def example");
@@ -271,6 +302,7 @@ mod tests {
             regex: &regex,
             is_multiline: true,
         };
+        assert!(multiline.line_terminator().is_none());
         assert_eq!(multiline.find(source).unwrap().unwrap().start(), 0);
     }
 
