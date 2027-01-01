@@ -219,6 +219,7 @@ impl<'a> Finder<'a> {
         #[cfg(target_arch = "x86_64")]
         if haystack.len() - n >= 31 && std::is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 is available on this CPU.
+            #[expect(unsafe_code)]
             return unsafe { find_packed_pair_avx2(haystack, needle_lower, pair) };
         }
         #[cfg(all(

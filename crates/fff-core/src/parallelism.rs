@@ -45,6 +45,7 @@ fn thread_pool(name: &'static str, threads: usize) -> rayon::ThreadPool {
     #[cfg(target_os = "macos")]
     let builder = builder.start_handler(|_| {
         // SAFETY: sets the calling thread's QoS with a valid relative priority.
+        #[expect(unsafe_code)]
         unsafe {
             libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INITIATED, 0);
         }
@@ -110,6 +111,7 @@ fn sysctl_name(name: &std::ffi::CStr) -> Option<String> {
 fn read_sysctl<'a>(name: &std::ffi::CStr, bytes: &'a mut [u8]) -> Option<&'a [u8]> {
     let mut size = bytes.len();
     // SAFETY: NUL-terminated name, writable buffer and its exact capacity, no new value.
+    #[expect(unsafe_code)]
     let status = unsafe {
         libc::sysctlbyname(
             name.as_ptr(),

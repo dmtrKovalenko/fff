@@ -11,6 +11,9 @@ members = [
 
 resolver = "2"
 
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
 [workspace.lints.clippy]
 module_inception = "allow"
 

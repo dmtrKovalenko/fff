@@ -166,6 +166,7 @@ impl LayerSnapshot {
     /// # Safety
     /// Only map intact output from this build on the same platform. Keep the file immutable
     /// until all readers close. Corrupt records or in-place writes can cause undefined behavior.
+    #[expect(unsafe_code)]
     pub unsafe fn map(path: impl AsRef<Path>) -> Result<Self, Error> {
         let path = path.as_ref();
         let io_err = |source| Error::LayerFile {
@@ -870,6 +871,7 @@ pub(crate) mod tests {
 
     #[test]
     #[cfg(target_endian = "little")]
+    #[expect(unsafe_code)]
     fn trusted_mapping_restores_the_same_paths_and_metadata() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("base.fff");
@@ -892,6 +894,7 @@ pub(crate) mod tests {
 
     #[test]
     #[cfg(target_endian = "little")]
+    #[expect(unsafe_code)]
     fn mapping_keeps_the_original_paths_after_atomic_replacement() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("base.fff");

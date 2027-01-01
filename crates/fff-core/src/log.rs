@@ -53,6 +53,7 @@ mod sigsegv {
             Please file the bug at https://github.com/dmtrKovalenko/fff/issues with this banner attached.\n\
             === CRASH END SIGSEGV ===\n";
         // SAFETY: the banner is static and both descriptors stay open for this handler.
+        #[expect(unsafe_code)]
         unsafe {
             libc::write(libc::STDERR_FILENO, BANNER.as_ptr().cast(), BANNER.len());
             let log_fd = LOG_FD.load(Ordering::Relaxed);
@@ -67,6 +68,7 @@ mod sigsegv {
 
     pub fn install() {
         // SAFETY: the handler only loads an atomic and calls async-signal-safe write and signal.
+        #[expect(unsafe_code)]
         unsafe {
             let _ = signal_hook_registry::register_unchecked(libc::SIGSEGV, handler);
         }
