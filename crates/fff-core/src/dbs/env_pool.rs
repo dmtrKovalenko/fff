@@ -91,17 +91,15 @@ impl SharedEnv {
                 }
 
                 erase_if_oversized(&path, spec);
-                let result = unsafe {
-                    // MDB_NOTLS: reader slots are tied to txn objects (freed on
-                    // commit/abort) instead of pinned per thread for its lifetime (#783).
-                    let mut opts = EnvOpenOptions::new().read_txn_without_tls();
-                    opts.map_size(spec.map_size);
-                    opts.max_readers(max_readers());
-                    if spec.max_dbs > 0 {
-                        opts.max_dbs(spec.max_dbs);
-                    }
-                    opts.open(&path)
-                };
+                // Release reader slots with their transactions (#783).
+                let mut opts = EnvOpenOptions::new().read_txn_without_tls();
+                opts.map_size(spec.map_size);
+                opts.max_readers(max_readers());
+                if spec.max_dbs > 0 {
+                    opts.max_dbs(spec.max_dbs);
+                }
+                // SAFETY: the pool serializes opens and shares one LMDB environment per path.
+                let result = unsafe { opts.open(&path) };
 
                 match result {
                     Ok(env) => {

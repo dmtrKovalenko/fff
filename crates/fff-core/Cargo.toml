@@ -117,7 +117,6 @@ rustix = { version = "1", features = ["fs"] }
 [dev-dependencies]
 git2 = { workspace = true }
 criterion = { version = "0.5", features = ["html_reports"] }
-ctor = "0.2"
 proptest = { version = "1", default-features = false, features = ["std", "fork"] }
 rand = { version = "0.8", features = ["small_rng"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
