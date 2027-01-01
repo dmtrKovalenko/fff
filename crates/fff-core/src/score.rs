@@ -6,7 +6,6 @@ use crate::{
     parallelism::SEARCH_THREAD_POOL,
     path_utils::DirectoryDistance,
     simd_path::{ArenaPtr, MAX_PATH_CHUNKS},
-    sort_buffer::sort_with_buffer,
     types::{DirItem, FileItem, Score, ScoringContext},
 };
 use fff_query_parser::{FFFQuery, FuzzyQuery};
@@ -651,45 +650,15 @@ fn score_dirs_by_frecency<'a>(
     sort_and_paginate_dirs(results, context)
 }
 
-/// Sort dir results by total score (descending) and apply pagination.
 fn sort_and_paginate_dirs<'a>(
-    mut results: Vec<(&'a DirItem, Score)>,
+    results: Vec<(&'a DirItem, Score)>,
     context: &ScoringContext,
 ) -> (Vec<&'a DirItem>, Vec<Score>, usize) {
-    let total_matched = results.len();
-    if total_matched == 0 {
-        return (vec![], vec![], 0);
-    }
-
-    let offset = context.pagination.offset;
-    let limit = if context.pagination.limit > 0 {
-        context.pagination.limit
-    } else {
-        total_matched
-    };
-
-    if offset >= total_matched {
-        return (vec![], vec![], total_matched);
-    }
-
-    let items_needed = offset.saturating_add(limit).min(total_matched);
-    let use_partial_sort = items_needed < total_matched / 2 && total_matched > 100;
-
-    let compare = |a: &(&DirItem, Score), b: &(&DirItem, Score)| {
+    ranked_page(results, context, |a, b| {
         b.1.total
             .cmp(&a.1.total)
             .then_with(|| std::ptr::from_ref(a.0).cmp(&std::ptr::from_ref(b.0)))
-    };
-    if use_partial_sort {
-        results.select_nth_unstable_by(items_needed - 1, compare);
-        results.truncate(items_needed);
-    }
-
-    sort_with_buffer(&mut results, compare);
-
-    let (items, scores): (Vec<&DirItem>, Vec<Score>) =
-        results.into_iter().skip(offset).take(limit).unzip();
-    (items, scores, total_matched)
+    })
 }
 
 fn match_and_score_in_arena<'a>(
@@ -1129,55 +1098,40 @@ fn calculate_current_file_penalty(
     penalty
 }
 
-/// Sorts elements by total score (descending) and returns the requested page.
-/// Always returns results in descending order (best scores first).
-/// The UI layer handles rendering order based on prompt position.
 #[tracing::instrument(skip_all, level = tracing::Level::DEBUG)]
 fn sort_and_paginate<'a, S>(
-    mut results: Vec<(&'a FileItem, S)>,
+    results: Vec<(&'a FileItem, S)>,
     context: &ScoringContext,
     total: impl Fn(&S) -> i32,
 ) -> (Vec<&'a FileItem>, Vec<S>, usize) {
-    let total_matched = results.len();
-
-    if total_matched == 0 {
-        return (vec![], vec![], 0);
-    }
-
-    let offset = context.pagination.offset;
-    let limit = if context.pagination.limit > 0 {
-        context.pagination.limit
-    } else {
-        total_matched
-    };
-
-    // Check if offset is out of bounds
-    if offset >= total_matched {
-        tracing::warn!(
-            offset = offset,
-            total_matched = total_matched,
-            "Pagination: offset >= total_matched, returning empty"
-        );
-
-        return (vec![], vec![], total_matched);
-    }
-
-    let items_needed = offset.saturating_add(limit).min(total_matched);
-    let compare = |a: &(&FileItem, S), b: &(&FileItem, S)| {
+    ranked_page(results, context, |a, b| {
         compare_file_scores(a.0, total(&a.1), b.0, total(&b.1))
-    };
-    // Use partial sort if we need less than half the results and dataset is large
-    if items_needed < total_matched / 2 && total_matched > 100 {
-        results.select_nth_unstable_by(items_needed - 1, compare);
-        results.truncate(items_needed);
+    })
+}
+
+fn ranked_page<T, S>(
+    mut results: Vec<(T, S)>,
+    context: &ScoringContext,
+    compare: impl Fn(&(T, S), &(T, S)) -> std::cmp::Ordering,
+) -> (Vec<T>, Vec<S>, usize) {
+    let count = results.len();
+    let crate::PaginationArgs { offset, limit } = context.pagination;
+    if offset >= count {
+        return (Vec::new(), Vec::new(), count);
     }
-
-    // select nth does not sort the results, we have to sort accordingly anyway
-    sort_with_buffer(&mut results, compare);
-
-    let (items, scores): (Vec<&FileItem>, Vec<S>) =
-        results.into_iter().skip(offset).take(limit).unzip();
-    (items, scores, total_matched)
+    let end = if limit == 0 {
+        count
+    } else {
+        offset.saturating_add(limit).min(count)
+    };
+    if count > 100 && end < count / 2 {
+        results.select_nth_unstable_by(end - 1, &compare);
+        results.truncate(end);
+    }
+    // Both comparators break score ties by index order.
+    results.sort_unstable_by(compare);
+    let (items, scores) = results.into_iter().skip(offset).take(end - offset).unzip();
+    (items, scores, count)
 }
 
 fn match_path_range<F>(

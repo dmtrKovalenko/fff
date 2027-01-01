@@ -6,7 +6,6 @@ use crate::rescan_stats::RescanReason;
 use crate::scm::ScmStatusWorker;
 use crate::scm::{ScmRepository, ScmWorkspace};
 use crate::shared::{SharedFilePicker, SharedFrecency};
-use crate::sort_buffer::sort_with_buffer;
 use crate::watch::{RawWatchEvent, WatchEventKind};
 use notify::event::{AccessKind, AccessMode, ModifyKind, RenameMode};
 use notify::{Config, EventKind, EventKindMask, PathOp, RecursiveMode};
@@ -547,10 +546,7 @@ pub(crate) fn handle_debounced_events(
         }
     }
 
-    // It's important to get the allocated sort
-    sort_with_buffer(paths_to_add_or_modify.as_mut_slice(), |a, b| {
-        a.as_os_str().cmp(b.as_os_str())
-    });
+    paths_to_add_or_modify.sort_unstable_by(|a, b| a.as_os_str().cmp(b.as_os_str()));
     paths_to_add_or_modify.dedup_by(|a, b| a.as_os_str().eq(b.as_os_str()));
 
     info!(

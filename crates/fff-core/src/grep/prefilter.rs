@@ -1,7 +1,6 @@
 use super::types::GrepSearchOptions;
 use crate::index::BigramFilter;
 use crate::index::constraints::{ConstraintPlan, ConstraintsBuffers};
-use crate::sort_buffer::sort_with_buffer;
 use crate::types::FileItem;
 use fff_query_parser::Constraint;
 use std::cmp::Ordering;
@@ -37,7 +36,7 @@ impl<'a> RankedFiles<'a> {
             files[..prefix].sort_unstable_by(rank_with_ties);
             prefix
         } else {
-            sort_with_buffer(&mut files, rank);
+            files.sort_by(rank);
             files.len()
         };
         Self {
@@ -136,101 +135,38 @@ pub(super) fn prefilter_files<'a>(
 
     let mut scratch = ConstraintsBuffers::new();
 
-    #[inline(always)]
-    fn basic_prefilter(file: &FileItem, max: u64, definition_only: bool) -> bool {
-        !file.is_deleted()
+    let candidates = bigram_candidates.unwrap_or_default();
+    let boundary = base_count
+        .min(files.len())
+        .min(candidates.len().saturating_mul(64));
+    let (indexed, tail) = files.split_at(boundary);
+    let mut prefiltered = Vec::with_capacity(candidate_count.map_or(0, |n| n + tail.len()));
+    let mut consider = |idx, file: &'a FileItem| {
+        if !file.is_deleted()
             && !file.is_binary()
-            && (file.size_needs_stat() || (file.size > 0 && file.size <= max))
+            && (file.size_needs_stat() || (file.size > 0 && file.size <= max_file_size))
             && (!definition_only || file.supports_definitions())
-    }
-
-    // squeeze as much prefilters into a single loop as possible
-    let prefiltered: Vec<&FileItem> = match bigram_candidates {
-        Some(candidates) => {
-            let boundary = base_count.min(files.len());
-            let (indexed, tail) = files.split_at(boundary);
-
-            let cap = candidate_count.unwrap_or(0) + tail.len();
-            let mut out: Vec<&FileItem> = Vec::with_capacity(cap);
-
-            let full_words = boundary / 64;
-            let last_word_bits = boundary % 64;
-
-            // we need this because we already had a regression of the wrong bit
-            // has been set for the very last word based on the overlay, it's pretty cheap
-            macro_rules! evaluate_bigram_match_word {
-                ($word:expr, $base:expr) => {{
-                    let mut bits: u64 = $word;
-                    while bits != 0 {
-                        let bit = bits.trailing_zeros() as usize;
-                        let file_idx = $base + bit;
-                        bits &= bits - 1;
-
-                        let f = unsafe { indexed.get_unchecked(file_idx) };
-                        if !basic_prefilter(f, max_file_size, definition_only) {
-                            continue;
-                        }
-                        if let Some(plan) = plan.as_ref()
-                            && !plan.matches(f, file_idx, arenas, &mut scratch)
-                        {
-                            continue;
-                        }
-                        out.push(f);
-                    }
-                }};
-            }
-
-            // Full words: every set bit guaranteed `< boundary`.
-            for (word_idx, &word) in candidates.iter().take(full_words).enumerate() {
-                if word != 0 {
-                    evaluate_bigram_match_word!(word, word_idx * 64);
-                }
-            }
-
-            // Last partial word: mask bits past `boundary` once at word load.
-            if last_word_bits != 0 {
-                // this will get only (mod 64) bits from the last word guarantee that it's 0 padded
-                let last_mask: u64 = (1u64 << last_word_bits) - 1;
-                let word = candidates[full_words] & last_mask;
-                if word != 0 {
-                    evaluate_bigram_match_word!(word, full_words * 64);
-                }
-            }
-
-            // Sequential processing for non-bigrammable files: they are always in the end
-            for (offset, f) in tail.iter().enumerate() {
-                if !basic_prefilter(f, max_file_size, definition_only) {
-                    continue;
-                }
-                if let Some(ref p) = plan
-                    && !p.matches(f, boundary + offset, arenas, &mut scratch)
-                {
-                    continue;
-                }
-                out.push(f);
-            }
-
-            out
-        }
-        // this will be executed if there is no bigram, in the worst case it will allocate
-        // whole array of files but probability in the real repo of NO preflter working is so
-        // low that we just ignore that, usually there would be at least a few files excluded
-        None => {
-            let mut out: Vec<&FileItem> = Vec::new();
-            for (idx, f) in files.iter().enumerate() {
-                if !basic_prefilter(f, max_file_size, definition_only) {
-                    continue;
-                }
-                if let Some(ref p) = plan
-                    && !p.matches(f, idx, arenas, &mut scratch)
-                {
-                    continue;
-                }
-                out.push(f);
-            }
-            out
+            && plan
+                .as_ref()
+                .is_none_or(|p| p.matches(file, idx, arenas, &mut scratch))
+        {
+            prefiltered.push(file);
         }
     };
+
+    for (word, (chunk, &mask)) in indexed.chunks(64).zip(candidates).enumerate() {
+        let mut bits = mask;
+        while bits != 0 {
+            let bit = bits.trailing_zeros() as usize;
+            // Padding in the last word must never select an overlay file.
+            let Some(file) = chunk.get(bit) else { break };
+            consider(word * 64 + bit, file);
+            bits &= bits - 1;
+        }
+    }
+    for (offset, file) in tail.iter().enumerate() {
+        consider(boundary + offset, file);
+    }
 
     let total_count = prefiltered.len();
 
@@ -323,7 +259,7 @@ mod tests {
                 file
             })
             .collect();
-        let all = [u64::MAX, 1];
+        let all = [u64::MAX, u64::MAX];
         let even = [0x5555_5555_5555_5555, 1];
         for candidates in [None, Some(all.as_slice()), Some(even.as_slice())] {
             for mode in [

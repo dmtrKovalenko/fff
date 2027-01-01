@@ -103,7 +103,7 @@ compile_error!(
      Enable one, e.g. `--features ripgrep` or `--features zlob`."
 );
 
-/// Primary entry points with thread-safe [`SharedFilePicker`](shared::FilePicker) instance
+/// Thread-safe access through [`SharedFilePicker`].
 pub mod shared;
 pub use shared::*;
 
@@ -166,7 +166,6 @@ mod error;
 mod ignore;
 mod scan;
 mod score;
-mod sort_buffer;
 
 pub(crate) mod index;
 pub(crate) mod parallelism;

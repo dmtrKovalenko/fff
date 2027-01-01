@@ -83,10 +83,7 @@ impl FFFMode {
     }
 }
 
-/// Configuration for a single fuzzy search invocation.
-///
-/// Passed to [`FilePicker::search`] to control threading, pagination,
-/// and scoring behavior.
+/// Threading, pagination and scoring options for [`FilePicker::fuzzy_search`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct FuzzySearchOptions<'a> {
     pub max_threads: usize,
