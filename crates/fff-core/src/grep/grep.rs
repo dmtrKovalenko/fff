@@ -1,6 +1,6 @@
 use super::prefilter::prefilter_with_filepath_retry;
 use super::regex::{RegexMatcher, RegexSink, build_regex};
-use super::sink::{SinkState, debug_assert_newline_terminator, strip_line_terminators};
+use super::sink::{SinkState, prepare_line};
 use super::types::{GrepMatch, GrepMode, GrepResult, GrepSearchOptions};
 use crate::file_picker::FilePicker;
 use crate::index::{
@@ -21,14 +21,13 @@ use tracing::Level;
 #[allow(clippy::large_enum_variant)]
 pub(super) enum NeedleFinder<'a> {
     CaseSensitive(memchr::memmem::Finder<'a>),
-    /// Pre-lowered needle bytes for the SIMD case-insensitive search.
-    CaseInsensitive(&'a [u8]),
+    CaseInsensitive(memmem::Finder<'a>),
 }
 
 impl<'a> NeedleFinder<'a> {
     fn new(needle: &'a [u8], case_insensitive: bool) -> Self {
         if case_insensitive {
-            Self::CaseInsensitive(needle)
+            Self::CaseInsensitive(memmem::Finder::new(needle))
         } else {
             Self::CaseSensitive(memchr::memmem::Finder::new(needle))
         }
@@ -38,7 +37,7 @@ impl<'a> NeedleFinder<'a> {
     fn find(&self, haystack: &[u8]) -> Option<usize> {
         match self {
             Self::CaseSensitive(finder) => finder.find(haystack),
-            Self::CaseInsensitive(needle_lower) => memmem::find(haystack, needle_lower),
+            Self::CaseInsensitive(finder) => finder.find(haystack),
         }
     }
 
@@ -46,61 +45,53 @@ impl<'a> NeedleFinder<'a> {
     fn needle(&self) -> &[u8] {
         match self {
             Self::CaseSensitive(finder) => finder.needle(),
-            Self::CaseInsensitive(needle_lower) => needle_lower,
+            Self::CaseInsensitive(finder) => finder.needle(),
         }
     }
 
-    /// Compare `haystack` against a slice of the needle with the same case
-    /// semantics as `find`.
     #[inline]
     fn eq_fold(&self, haystack: &[u8], needle_seg: &[u8]) -> bool {
         match self {
             Self::CaseSensitive(_) => haystack == needle_seg,
-            Self::CaseInsensitive(_) => {
-                haystack.len() == needle_seg.len() && memmem::find(haystack, needle_seg) == Some(0)
-            }
+            Self::CaseInsensitive(_) => haystack.eq_ignore_ascii_case(needle_seg),
         }
     }
 
-    /// Collect highlight spans for every needle occurrence within a line.
-    /// The case branch is resolved once per line, not once per occurrence.
     #[inline]
-    fn for_each_occurrence(&self, haystack: &[u8], mut on_match: impl FnMut(usize)) {
-        match self {
-            Self::CaseSensitive(finder) => {
-                let mut start_pos = 0usize;
-                while let Some(pos) = finder.find(&haystack[start_pos..]) {
-                    on_match(start_pos + pos);
-                    start_pos += pos + 1;
-                }
+    fn offsets(&self, line: &[u8], first_segment: Option<usize>) -> SmallVec<[(u32, u32); 4]> {
+        let mut offsets = SmallVec::new();
+        if let Some(len) = first_segment {
+            // The first segment of a multiline match must end at the line boundary.
+            if len > 0
+                && let Some(start) = line.len().checked_sub(len)
+                && self.eq_fold(&line[start..], &self.needle()[..len])
+            {
+                offsets.push((start as u32, line.len() as u32));
             }
-            Self::CaseInsensitive(needle_lower) => {
-                let mut start_pos = 0usize;
-                while let Some(pos) = memmem::find(&haystack[start_pos..], needle_lower) {
-                    on_match(start_pos + pos);
-                    start_pos += pos + 1;
-                }
+        } else {
+            let len = self.needle().len();
+            let mut from = 0;
+            while from < line.len()
+                && let Some(pos) = self.find(&line[from..])
+            {
+                let start = from + pos;
+                offsets.push((start as u32, (start + len) as u32));
+                from = start + 1; // Include overlapping matches.
             }
         }
+        offsets
     }
 }
 
-struct PlainTextMatcher<'a> {
-    finder: &'a NeedleFinder<'a>,
-}
-
-impl Matcher for PlainTextMatcher<'_> {
+impl Matcher for NeedleFinder<'_> {
     type Error = NoError;
 
     #[inline]
     fn find_at(&self, haystack: &[u8], at: usize) -> Result<Option<Match>, NoError> {
         let hay = &haystack[at..];
-        let needle_len = self.finder.needle().len();
-
         Ok(self
-            .finder
             .find(hay)
-            .map(|pos| Match::new(at + pos, at + pos + needle_len)))
+            .map(|pos| Match::new(at + pos, at + pos + self.needle().len())))
     }
 
     #[inline]
@@ -112,7 +103,6 @@ impl Matcher for PlainTextMatcher<'_> {
 struct PlainTextSink<'r> {
     state: SinkState<'r>,
     finder: &'r NeedleFinder<'r>,
-    pattern_len: u32,
     multiline_segment_len: Option<usize>,
 }
 
@@ -124,65 +114,11 @@ impl Sink for PlainTextSink<'_> {
         searcher: &Searcher,
         sink_match: &SinkMatch<'_>,
     ) -> Result<bool, Self::Error> {
-        debug_assert_newline_terminator(searcher);
-        let line_bytes = sink_match.bytes();
-        let (display_bytes, display_len, line_number, byte_offset) =
-            SinkState::prepare_line(line_bytes, sink_match);
-
-        let line_content = String::from_utf8_lossy(display_bytes);
-        let mut match_byte_offsets: SmallVec<[(u32, u32); 4]> = SmallVec::new();
-        let mut col = 0usize;
-        let mut first = true;
-
-        if let Some(seg_len) = self.multiline_segment_len {
-            // Multiline needle: the match starts on this line, so the needle's
-            // first segment must be a suffix of the line. Highlight that suffix.
-            let seg = &self.finder.needle()[..seg_len];
-            if !seg.is_empty()
-                && display_bytes.len() >= seg.len()
-                && self
-                    .finder
-                    .eq_fold(&display_bytes[display_bytes.len() - seg.len()..], seg)
-            {
-                col = display_bytes.len() - seg.len();
-                match_byte_offsets.push((col as u32, display_len));
-            }
-        } else {
-            let pattern_len = self.pattern_len;
-            self.finder.for_each_occurrence(display_bytes, |pos| {
-                let abs_start = pos as u32;
-                let abs_end = (abs_start + pattern_len).min(display_len);
-                if first {
-                    col = pos;
-                    first = false;
-                }
-                match_byte_offsets.push((abs_start, abs_end));
-            });
-        }
-
-        let Some(is_definition) = self.state.definition_mode.classify_match(
-            self.state.file,
-            strip_line_terminators(line_bytes),
-            &match_byte_offsets,
-            false,
-        ) else {
-            return Ok(true);
-        };
-        let (context_before, context_after) = self.state.extract_context(sink_match);
-        Ok(self.state.push_match(
-            line_number,
-            col,
-            byte_offset,
-            line_content.into_owned(),
-            match_byte_offsets,
-            is_definition,
-            context_before,
-            context_after,
-        ))
-    }
-
-    fn finish(&mut self, _: &Searcher, _: &fff_grep::SinkFinish) -> Result<(), Self::Error> {
-        Ok(())
+        let (line, display) = prepare_line(searcher, sink_match);
+        let offsets = self.finder.offsets(display, self.multiline_segment_len);
+        Ok(self
+            .state
+            .push_match(sink_match, line, display, offsets, None))
     }
 }
 
@@ -314,7 +250,7 @@ fn grep_search_parsed<'a>(
             .ok(),
     };
 
-    let (multiline_segment_len, effective_pattern) = match replace_newline_escapes(&grep_text) {
+    let (multiline_segment_len, mut effective_pattern) = match replace_newline_escapes(&grep_text) {
         Some((replaced, first_newline_pos)) => (Some(first_newline_pos), replaced),
         None => (None, grep_text),
     };
@@ -327,14 +263,6 @@ fn grep_search_parsed<'a>(
     } else {
         options.after_context
     };
-
-    let finder_pattern: Vec<u8> = if case_insensitive {
-        effective_pattern.as_bytes().to_ascii_lowercase()
-    } else {
-        effective_pattern.as_bytes().to_vec()
-    };
-    let finder = NeedleFinder::new(&finder_pattern, case_insensitive);
-    let pattern_len = finder_pattern.len() as u32;
 
     // PlainText (or regex-fallback-to-plain): literal bigram query.
     // Regex: decompose the pattern HIR into an AND/OR bigram query tree.
@@ -360,37 +288,29 @@ fn grep_search_parsed<'a>(
         };
     }
 
-    // `PlainTextMatcher` is used by the grep-searcher engine for line detection.
-    // `PlainTextSink` / `RegexSink` handle highlight extraction independently via ripgrep create
-    let plain_matcher = PlainTextMatcher { finder: &finder };
-
-    let searcher = {
-        let mut b = SearcherBuilder::new();
-        b.line_number(true).multi_line(is_multiline);
-        b
+    if case_insensitive {
+        effective_pattern.make_ascii_lowercase();
     }
-    .build();
+    let finder = NeedleFinder::new(effective_pattern.as_bytes(), case_insensitive);
 
-    let should_prefilter = regex.is_none();
+    let searcher = SearcherBuilder::new()
+        .line_number(true)
+        .multi_line(is_multiline)
+        .build();
+
+    let strategy = if regex.is_some() {
+        FileSearch::Regex
+    } else {
+        FileSearch::Literal(&finder)
+    };
     let mut result = perform_grep(
         &mut files_to_search,
         options,
         ctx,
         filtered_file_count,
-        should_prefilter.then_some(&finder),
-        // The single sink-selection point: every mode's matcher/sink pairing
-        // is decided here based on the compiled pattern.
-        |file: &FileItem, file_bytes: &[u8], max_matches: usize| {
-            let state = SinkState {
-                file,
-                definition_mode: options.classify_definitions,
-                file_index: 0,
-                matches: Vec::with_capacity(4),
-                max_matches,
-                before_context: options.before_context,
-                after_context,
-            };
-
+        strategy,
+        |file, file_bytes| {
+            let state = SinkState::new(file, options, after_context);
             match regex {
                 Some(ref re) => {
                     let regex_matcher = RegexMatcher {
@@ -407,10 +327,9 @@ fn grep_search_parsed<'a>(
                     let mut sink = PlainTextSink {
                         state,
                         finder: &finder,
-                        pattern_len,
                         multiline_segment_len,
                     };
-                    if let Err(e) = searcher.search_slice(&plain_matcher, file_bytes, &mut sink) {
+                    if let Err(e) = searcher.search_slice(&finder, file_bytes, &mut sink) {
                         tracing::error!(error = %e, "Grep (plain text) search failed");
                     }
                     sink.state.matches
@@ -495,17 +414,11 @@ pub(crate) struct GrepContext<'a, 'b> {
     pub(crate) abort_signal: &'b AtomicBool,
 }
 
-impl<'a> GrepContext<'a, '_> {
-    pub(super) fn reader(self, file_count: usize, limit: u64) -> SearchFiles<'a> {
-        SearchFiles::new(
-            self.picker.base_path(),
-            self.picker.cache_budget(),
-            file_count,
-            limit,
-            self.picker.follows_symlinks(),
-            self.picker.is_watcher_ready(),
-        )
-    }
+pub(super) enum FileSearch<'a> {
+    Literal(&'a NeedleFinder<'a>),
+    Regex,
+    Multi,
+    Fuzzy,
 }
 
 #[tracing::instrument(
@@ -513,69 +426,54 @@ impl<'a> GrepContext<'a, '_> {
     level = Level::DEBUG,
     fields(prefiltered_count = files_to_search.len())
 )]
-pub(super) fn perform_grep<'a, F>(
+pub(super) fn perform_grep<'a>(
     files_to_search: &mut super::prefilter::RankedFiles<'a>,
     options: &GrepSearchOptions,
     ctx: GrepContext<'a, '_>,
     filtered_file_count: usize,
-    prefilter: Option<&NeedleFinder<'_>>,
-    search_file: F,
-) -> GrepResult<'a>
-where
-    F: Fn(&FileItem, &[u8], usize) -> Vec<GrepMatch> + Sync,
-{
-    let time_budget = if options.time_budget_ms > 0 {
-        Some(std::time::Duration::from_millis(options.time_budget_ms))
-    } else {
-        None
-    };
-
-    let search_start = std::time::Instant::now();
+    strategy: FileSearch<'_>,
+    search_file: impl FnMut(&FileItem, &[u8]) -> Vec<GrepMatch> + Sync + Clone,
+) -> GrepResult<'a> {
+    let count = files_to_search.len();
     let total_files = ctx.picker.live_file_count();
-    let reader = ctx.reader(files_to_search.len(), options.max_file_size);
-    let page_limit = options.page_limit;
-    // Lowest index an abort skipped; everything below it was searched, so it is
-    // the resume point for the next page. usize::MAX means no abort happened.
+    let mut result = GrepResult::empty(total_files, filtered_file_count);
+    let reader = SearchFiles::new(
+        ctx.picker.base_path(),
+        ctx.picker.cache_budget(),
+        count,
+        options.max_file_size,
+        ctx.picker.follows_symlinks(),
+        ctx.picker.is_watcher_ready(),
+    );
+    let time_budget = (options.time_budget_ms > 0)
+        .then(|| std::time::Duration::from_millis(options.time_budget_ms));
+    let search_start = std::time::Instant::now();
     let first_skipped = AtomicUsize::new(usize::MAX);
-
-    let mut result_files: Vec<&'a FileItem> = Vec::new();
-    let mut all_matches: Vec<GrepMatch> = Vec::new();
-    let mut files_consumed: usize = 0;
-    let mut page_filled = false;
-    let mut aborted = false;
-
-    // Grow empty batches to avoid repeated barriers. A strong prefilter caps
-    // growth low (bounds over-scan past a filled page) and resets on a match.
+    let fuzzy = matches!(strategy, FileSearch::Fuzzy);
+    let selective = count * 2 < total_files;
     let base_chunk = rayon::current_num_threads() * 4;
-    let prefilter_strong = total_files > 0 && files_to_search.len() * 2 < total_files;
-    let max_chunk = if prefilter_strong {
-        base_chunk * 8
-    } else {
-        (base_chunk * 256).max(8 * 1024)
+    // Limit speculative work when a selective filter leaves expensive fuzzy candidates.
+    let max_chunk = match (selective, fuzzy) {
+        (true, true) => base_chunk,
+        (true, false) => base_chunk * 8,
+        (false, _) => (base_chunk * 256).max(8 * 1024),
     };
     let mut chunk_size = base_chunk;
-    let mut chunk_start = 0;
-
-    while chunk_start < files_to_search.len() {
-        let chunk_end = (chunk_start + chunk_size).min(files_to_search.len());
-        let chunk = files_to_search.batch(chunk_start..chunk_end);
-        chunk_start = chunk_end;
-        let chunk_offset = files_consumed;
-
-        // Unless enforced, the budget stays dormant until something matched.
-        let budget = time_budget.filter(|_| options.enforce_time_budget || all_matches.len() > 1);
-
-        let chunk_results: Vec<(usize, &'a FileItem, Vec<GrepMatch>)> = chunk
+    let mut start = 0;
+    while start < count {
+        let end = (start + chunk_size).min(count);
+        let chunk = files_to_search.batch(start..end);
+        let budget = time_budget
+            .filter(|_| fuzzy || options.enforce_time_budget || result.matches.len() > 1);
+        let batch: Vec<_> = chunk
             .par_iter()
             .enumerate()
             .map_init(
-                || (SearchBuffer::default(), false),
-                |(scratch, aborted), (local_idx, file)| {
-                    // check the clock on every 8th file only; `aborted` latches for the
-                    // rest of this worker's range. File 0 is never skipped so a page
-                    // always consumes at least one file (cursor 0 means "done").
-                    let idx = chunk_offset + local_idx;
-                    if !*aborted && local_idx % 8 == 0 && idx > 0 {
+                || (search_file.clone(), SearchBuffer::default(), false),
+                |(search, scratch, aborted), (local_idx, &file)| {
+                    let idx = start + local_idx;
+                    // Always consume file zero. The zero cursor means there is no next page.
+                    if idx > 0 && !*aborted && (fuzzy || local_idx % 8 == 0) {
                         *aborted = ctx.abort_signal.load(Ordering::Relaxed)
                             || budget.is_some_and(|b| search_start.elapsed() > b);
                     }
@@ -583,96 +481,33 @@ where
                         first_skipped.fetch_min(idx, Ordering::Relaxed);
                         return None;
                     }
-
-                    let content = reader.read(file, ctx.arenas.get(file.layer_id()), scratch)?;
-
-                    // Fast whole-file memmem check before entering the
-                    // grep-searcher machinery. Skips Vec alloc, Searcher
-                    // setup, and line-splitting for files that can't match.
-                    if let Some(pf) = prefilter
-                        && pf.find(content).is_none()
-                    {
-                        return None;
+                    let bytes = reader.read(file, ctx.arenas.get(file.layer_id()), scratch)?;
+                    if let FileSearch::Literal(finder) = strategy {
+                        finder.find(bytes)?;
                     }
-
-                    let file_matches = search_file(file, content, options.max_matches_per_file);
-
-                    if file_matches.is_empty() {
-                        return None;
-                    }
-
-                    Some((idx, *file, file_matches))
+                    let matches = search(file, bytes);
+                    (!matches.is_empty()).then_some((idx, file, matches))
                 },
             )
             .flatten_iter()
             .collect();
 
-        chunk_size = if prefilter_strong && !chunk_results.is_empty() {
+        chunk_size = if selective && !batch.is_empty() {
             base_chunk
         } else {
             (chunk_size * 2).min(max_chunk)
         };
-
-        // Every file in the chunk was visited unless an abort cut it short.
-        let resume_at = first_skipped.load(Ordering::Relaxed);
-        aborted = resume_at != usize::MAX;
-        files_consumed = resume_at.min(chunk_offset + chunk.len());
-
-        for (batch_idx, file, file_matches) in chunk_results {
-            // Matches past the abort point are dropped; the next page re-searches them.
-            if batch_idx >= resume_at {
-                continue;
-            }
-
-            let file_result_idx = result_files.len();
-            result_files.push(file);
-
-            for mut m in file_matches {
-                m.file_index = file_result_idx;
-                if options.trim_whitespace {
-                    m.trim_leading_whitespace();
-                }
-                all_matches.push(m);
-            }
-
-            if all_matches.len() >= page_limit {
-                // Tighten files_consumed to the file that tipped us over so
-                // the next page resumes right after it.
-                files_consumed = batch_idx + 1;
-                page_filled = true;
-                break;
-            }
+        if result.append_batch(batch, options, count, first_skipped.load(Ordering::Relaxed)) {
+            return result;
         }
-
-        if page_filled || aborted {
-            break;
-        }
+        start = end;
     }
 
-    // No match and no abort means the whole slice was searched.
-    if result_files.is_empty() && !aborted {
-        files_consumed = files_to_search.len();
+    // Fuzzy callers use the last matched position on a partial final page.
+    if !fuzzy || result.files.is_empty() {
+        result.total_files_searched = count;
     }
-
-    let has_more = (aborted || page_filled) && files_consumed < files_to_search.len();
-
-    let next_file_offset = if has_more {
-        options.file_offset + files_consumed
-    } else {
-        0
-    };
-
-    GrepResult {
-        matches: all_matches,
-        files_with_matches: result_files.len(),
-        files: result_files,
-        total_files_searched: files_consumed,
-        total_files,
-        filtered_file_count,
-        next_file_offset,
-        regex_fallback_error: None,
-        literal_fallback: false,
-    }
+    result
 }
 
 #[cfg(test)]
@@ -704,7 +539,6 @@ mod tests {
         let file =
             FileItem::new_from_walk_parts(Path::new("file.rs"), Path::new("."), None, 100, 0).0;
         let finder = NeedleFinder::new(b"Needle", false);
-        let matcher = PlainTextMatcher { finder: &finder };
         for source in [
             "Needle();\nfn Needle() {}\nNeedle();\n",
             "fn Needle() {}\nNeedle();\nfn NeedleMore() {}\n",
@@ -721,19 +555,15 @@ mod tests {
                 } else {
                     2
                 };
+                let options = GrepSearchOptions {
+                    classify_definitions: mode,
+                    max_matches_per_file: 1,
+                    ..Default::default()
+                };
                 let mut sink = Counted {
                     inner: PlainTextSink {
-                        state: SinkState {
-                            file: &file,
-                            definition_mode: mode,
-                            file_index: 0,
-                            matches: Vec::new(),
-                            max_matches: 1,
-                            before_context: 0,
-                            after_context: 0,
-                        },
+                        state: SinkState::new(&file, &options, 0),
                         finder: &finder,
-                        pattern_len: 6,
                         multiline_segment_len: None,
                     },
                     candidates: 0,
@@ -741,7 +571,7 @@ mod tests {
                 SearcherBuilder::new()
                     .line_number(true)
                     .build()
-                    .search_slice(&matcher, source.as_bytes(), &mut sink)
+                    .search_slice(&finder, source.as_bytes(), &mut sink)
                     .unwrap();
                 assert_eq!(sink.candidates, expected_candidates, "{mode:?}: {source}");
                 assert_eq!(sink.inner.state.matches.len(), 1);

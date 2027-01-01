@@ -1323,6 +1323,16 @@ fn fuzzy_finds_exact_substring() {
 }
 
 #[test]
+fn long_fuzzy_queries_keep_the_full_score_threshold() {
+    let tmp = TempDir::new().unwrap();
+    let needle = "identifier".repeat(10);
+    let picker = create_picker(tmp.path(), &[("long.txt", &needle)]);
+    let result = picker.grep(&parse_grep_query(&needle), &fuzzy_opts());
+    assert_eq!(result.matches.len(), 1);
+    assert_eq!(result.matches[0].line_content, needle);
+}
+
+#[test]
 fn fuzzy_finds_scattered_characters() {
     let tmp = TempDir::new().unwrap();
     let picker = create_picker(

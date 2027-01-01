@@ -206,87 +206,48 @@ impl<'a> GrepResult<'a> {
         }
     }
 
-    pub(crate) fn collect(
-        per_file_results: Vec<(usize, &'a FileItem, Vec<GrepMatch>)>,
-        files_to_search_len: usize,
+    pub(super) fn append_batch(
+        &mut self,
+        batch: Vec<(usize, &'a FileItem, Vec<GrepMatch>)>,
         options: &GrepSearchOptions,
-        total_files: usize,
-        filtered_file_count: usize,
-        // Lowest unsearched index when an abort stopped the search.
-        abort_resume: Option<usize>,
-    ) -> Self {
-        let page_limit = options.page_limit;
-
-        // Each match stores a `file_index` pointing into `result_files` so that
-        // consumers (FFI JSON, Lua) can look up file metadata without duplicating
-        // it across every match from the same file
-        let mut result_files: Vec<&'a FileItem> = Vec::new();
-        let mut all_matches: Vec<GrepMatch> = Vec::new();
-        // files_consumed tracks how far into files_to_search we have advanced,
-        // counting every file whose results were emitted (with or without matches).
-        // We use the batch_idx of the last consumed file + 1, which is correct
-        // because per_file_results only contains files that had matches, and
-        // files between them that had no matches were still searched and can be
-        // safely skipped on the next page
-        let mut files_consumed: usize = 0;
-        let mut page_filled = false;
-
-        for (batch_idx, file, file_matches) in per_file_results {
-            // Matches past the abort point are dropped; the next page re-searches them.
-            if abort_resume.is_some_and(|at| batch_idx >= at) {
-                continue;
+        candidate_count: usize,
+        first_skipped: usize,
+    ) -> bool {
+        for (index, file, matches) in batch {
+            if index >= first_skipped {
+                break;
             }
-
-            // batch_idx is the 0-based position in files_to_search.
-            // Advance files_consumed to include this file and all no-match files before it.
-            files_consumed = batch_idx + 1;
-
-            let file_result_idx = result_files.len();
-            result_files.push(file);
-
-            for mut m in file_matches {
-                m.file_index = file_result_idx;
+            self.total_files_searched = index + 1;
+            let file_index = self.files.len();
+            self.files.push(file);
+            self.files_with_matches += 1;
+            let start = self.matches.len();
+            if start == 0 {
+                self.matches = matches;
+            } else {
+                self.matches.extend(matches);
+            }
+            for matched in &mut self.matches[start..] {
+                matched.file_index = file_index;
                 if options.trim_whitespace {
-                    m.trim_leading_whitespace();
+                    matched.trim_leading_whitespace();
                 }
-                all_matches.push(m);
             }
-
-            // page_limit is a soft cap: we always finish the current file before
-            // stopping, so no matches are dropped. A page may return up to
-            // page_limit + max_matches_per_file - 1 matches in the worst case
-            if all_matches.len() >= page_limit {
-                page_filled = true;
+            // A page always includes the complete last file.
+            if self.matches.len() >= options.page_limit {
                 break;
             }
         }
 
-        // A full page resumes after its last returned file, even if later workers aborted.
-        match abort_resume {
-            Some(resume_at) if !page_filled => files_consumed = resume_at.min(files_to_search_len),
-            None if result_files.is_empty() => files_consumed = files_to_search_len,
-            _ => {}
+        if self.matches.is_empty() || self.matches.len() < options.page_limit {
+            if first_skipped >= candidate_count {
+                return false;
+            }
+            self.total_files_searched = first_skipped;
         }
-
-        let has_more = files_consumed < files_to_search_len
-            && (abort_resume.is_some() || all_matches.len() >= page_limit);
-
-        let next_file_offset = if has_more {
-            options.file_offset + files_consumed
-        } else {
-            0
-        };
-
-        Self {
-            matches: all_matches,
-            files_with_matches: result_files.len(),
-            files: result_files,
-            total_files_searched: files_consumed,
-            total_files,
-            filtered_file_count,
-            next_file_offset,
-            regex_fallback_error: None,
-            literal_fallback: false,
+        if self.total_files_searched < candidate_count {
+            self.next_file_offset = options.file_offset + self.total_files_searched;
         }
+        true
     }
 }

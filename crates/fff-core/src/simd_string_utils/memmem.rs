@@ -159,43 +159,71 @@ fn find_candidates(haystack: &[u8], needle: &[u8], rare: usize, start: usize) ->
 /// ASCII case-insensitive substring search returning the leftmost match
 /// position. `needle_lower` must be pre-lowercased (ASCII).
 #[doc(hidden)]
+#[inline]
 pub fn find(haystack: &[u8], needle_lower: &[u8]) -> Option<usize> {
-    let n = needle_lower.len();
-    if n == 0 {
-        return Some(0);
-    }
-    if n > haystack.len() {
+    if needle_lower.len() > haystack.len() {
         return None;
     }
-
-    if n == 1 {
-        let first = needle_lower[0];
-        return if first.is_ascii_lowercase() {
-            memchr::memchr2(first, ascii_swap_case(first), haystack)
-        } else {
-            memchr::memchr(first, haystack)
-        };
-    }
-
-    let pair = select_rare_pair(needle_lower);
-    #[cfg(target_arch = "x86_64")]
-    if haystack.len() - n >= 31 && std::is_x86_feature_detected!("avx2") {
-        // SAFETY: AVX2 is available on this CPU.
-        return unsafe { find_packed_pair_avx2(haystack, needle_lower, pair) };
-    }
-    #[cfg(all(
-        target_arch = "aarch64",
-        target_feature = "neon",
-        target_endian = "little"
-    ))]
-    if haystack.len() - n >= 15 && rank(needle_lower[0]) >= 200 {
-        return find_packed_pair_neon(haystack, needle_lower, pair);
-    }
-    find_candidates(haystack, needle_lower, pair.0, 0)
+    Finder::new(needle_lower).find(haystack)
 }
 
-/// A case insensitive find that works better with smaller strings, doesn't unwrap a complicated
-/// AVX backend we use for grep because only cpu flags check takes usually more time than find itself
+pub(crate) struct Finder<'a> {
+    needle: &'a [u8],
+    pair: (usize, usize),
+}
+
+impl<'a> Finder<'a> {
+    pub(crate) fn new(needle: &'a [u8]) -> Self {
+        let pair = if needle.len() >= 2 {
+            select_rare_pair(needle)
+        } else {
+            (0, 0)
+        };
+        Self { needle, pair }
+    }
+
+    pub(crate) fn needle(&self) -> &[u8] {
+        self.needle
+    }
+
+    #[inline]
+    pub(crate) fn find(&self, haystack: &[u8]) -> Option<usize> {
+        let needle_lower = self.needle;
+        let pair = self.pair;
+        let n = needle_lower.len();
+        if n == 0 {
+            return Some(0);
+        }
+        if n > haystack.len() {
+            return None;
+        }
+
+        if n == 1 {
+            let first = needle_lower[0];
+            return if first.is_ascii_lowercase() {
+                memchr::memchr2(first, ascii_swap_case(first), haystack)
+            } else {
+                memchr::memchr(first, haystack)
+            };
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        if haystack.len() - n >= 31 && std::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 is available on this CPU.
+            return unsafe { find_packed_pair_avx2(haystack, needle_lower, pair) };
+        }
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        ))]
+        if haystack.len() - n >= 15 && rank(needle_lower[0]) >= 200 {
+            return find_packed_pair_neon(haystack, needle_lower, pair);
+        }
+        find_candidates(haystack, needle_lower, pair.0, 0)
+    }
+}
+
 pub fn find_case_insensitive_short(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     debug_assert!(haystack.len() < 1024);
     let mut needle_lower: SmallVec<[u8; 64]> = SmallVec::from_slice(needle);
