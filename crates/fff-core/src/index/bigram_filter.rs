@@ -1,14 +1,13 @@
 use ahash::AHashMap;
 use parking_lot::Mutex;
-use rayon::iter::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator};
-use rayon::slice::ParallelSliceMut;
+use rayon::iter::{IntoParallelRefIterator, ParallelBridge, ParallelIterator};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 
 #[cfg(test)]
 use crate::FileItem;
 use crate::index::ColumnSlab;
-use crate::{constants, types::file_io::ScanFile};
+use crate::types::file_io::ScanFile;
 
 /// Maximum number of distinct bigrams tracked in the inverted index.
 /// 95 printable ASCII chars (32..=126) after lowercasing → ~70 distinct → 4900 possible.
@@ -89,41 +88,32 @@ fn mark(seen: &mut Seen, hi: u8, lo: u8) {
 }
 
 #[inline]
-fn with_pairs(content: &[u8], visit: impl FnOnce(Pairs<'_>, Pairs<'_>)) {
-    NORM_BUF.with_borrow_mut(|buf| {
-        if buf.len() < content.len() {
-            buf.resize(content.len().next_power_of_two().max(4096), 0);
-        }
-        let n = &mut buf[..content.len()];
-        for (out, &byte) in n.iter_mut().zip(content) {
-            *out = if (b' '..=b'~').contains(&byte) {
-                byte.to_ascii_lowercase()
-            } else {
-                0
-            };
-        }
-        // Small files are cheaper to record directly than to scan the whole bitmap.
-        if n.len() < LONG_CONTENT_MIN_LEN {
-            return visit(Pairs::Direct(n, &n[1..]), Pairs::Direct(n, &n[2..]));
-        }
-        let mut adjacent = [0; SEEN_WORDS];
-        let mut skipped = [0; SEEN_WORDS];
-        let mut prev = n[0];
-        let mut last = n[1];
-        mark(&mut adjacent, prev, last);
-        for &cur in &n[2..] {
-            mark(&mut adjacent, last, cur);
-            mark(&mut skipped, prev, cur);
-            prev = last;
-            last = cur;
-        }
-        visit(Pairs::Bitmap(&adjacent), Pairs::Bitmap(&skipped));
-    });
+fn normalize(byte: u8) -> u8 {
+    if (b' '..=b'~').contains(&byte) {
+        byte.to_ascii_lowercase()
+    } else {
+        0
+    }
 }
 
-thread_local! {
-    static NORM_BUF: std::cell::RefCell<Vec<u8>> =
-        std::cell::RefCell::new(Vec::with_capacity(4096));
+#[inline]
+fn with_pairs(n: &[u8], visit: impl FnOnce(Pairs<'_>, Pairs<'_>)) {
+    // Small files are cheaper to record directly than to scan the whole bitmap.
+    if n.len() < LONG_CONTENT_MIN_LEN {
+        return visit(Pairs::Direct(n, &n[1..]), Pairs::Direct(n, &n[2..]));
+    }
+    let mut adjacent = [0; SEEN_WORDS];
+    let mut skipped = [0; SEEN_WORDS];
+    let mut prev = n[0];
+    let mut last = n[1];
+    mark(&mut adjacent, prev, last);
+    for &cur in &n[2..] {
+        mark(&mut adjacent, last, cur);
+        mark(&mut skipped, prev, cur);
+        prev = last;
+        last = cur;
+    }
+    visit(Pairs::Bitmap(&adjacent), Pairs::Bitmap(&skipped));
 }
 
 /// Builds dense bigram columns from files read in parallel.
@@ -209,7 +199,8 @@ impl BigramIndexBuilder {
         let (Some(consec), Some(skip)) = (self.slab(), skip_builder.slab()) else {
             return;
         };
-        with_pairs(content, |adjacent, skipped| {
+        let normalized: Vec<_> = content.iter().copied().map(normalize).collect();
+        with_pairs(&normalized, |adjacent, skipped| {
             self.record_pairs(adjacent, file_idx, consec.lock().as_mut_slice(), self.words);
             skip_builder.record_pairs(
                 skipped,
@@ -837,13 +828,6 @@ pub(super) const BIGRAM_CHUNK_FILES: usize = CHUNK_WORDS * 64;
 /// anything appearing in < 12 % of populated files.
 pub(crate) const SKIP_INDEX_MIN_DENSITY_PCT: u32 = 12;
 
-thread_local! {
-    /// Per-thread file read buffer, grown on demand and released after the build.
-    static READ_BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
-    static CHUNK_BUF: std::cell::RefCell<[Vec<u64>; 2]> =
-        const { std::cell::RefCell::new([Vec::new(), Vec::new()]) };
-}
-
 #[tracing::instrument(skip_all, name = "Building Bigram Index", level = tracing::Level::DEBUG)]
 pub(crate) fn build_bigram_index(
     files: &mut [ScanFile],
@@ -859,54 +843,54 @@ pub(crate) fn build_bigram_index(
     let base_dir = std::fs::File::open(base_path).ok();
     #[cfg(not(unix))]
     let base_dir = None;
-    let incomplete = Mutex::new(Vec::new());
-
-    // Use thread-local buffers because the watcher can invalidate cached mappings.
-    pool.install(|| {
+    // Assign whole chunks to workers so each can reuse its read buffer and column words.
+    let incomplete = pool.install(|| {
         files
-            .par_chunks_mut(BIGRAM_CHUNK_FILES)
+            .chunks_mut(BIGRAM_CHUNK_FILES)
             .enumerate()
-            .for_each(|(chunk_idx, chunk)| {
-                let base_idx = chunk_idx * BIGRAM_CHUNK_FILES;
-                CHUNK_BUF.with_borrow_mut(|buffers| {
-                    let [consec, skip] = buffers;
-                    for buf in [&mut *consec, &mut *skip] {
-                        buf.resize(MAX_BIGRAM_COLUMNS * CHUNK_WORDS, 0);
-                        buf.fill(0);
+            .par_bridge()
+            .map_init(
+                || (Vec::new(), Vec::new(), Vec::new()),
+                |(buf, consec, skip), (chunk_idx, chunk)| {
+                    let base_idx = chunk_idx * BIGRAM_CHUNK_FILES;
+                    for bits in [&mut *consec, &mut *skip] {
+                        bits.clear();
+                        bits.resize(MAX_BIGRAM_COLUMNS * CHUNK_WORDS, 0);
                     }
+                    let mut incomplete = Vec::new();
                     let mut populated = 0;
                     for (offset, file) in chunk.iter_mut().enumerate() {
                         if file.size == 0 {
                             continue;
                         }
 
-                        READ_BUF.with(|read_cell| {
-                            let mut buf = read_cell.borrow_mut();
-                            let result = file.read_for_index(
-                                base_path,
-                                arena,
-                                base_dir.as_ref(),
-                                follow_symlinks,
-                                &mut buf,
-                            );
-                            let bytes = match result {
-                                Ok(bytes) => bytes,
-                                Err(size) => {
-                                    incomplete.lock().push((base_idx + offset, size));
-                                    return;
-                                }
-                            };
-                            file.detected_binary = crate::types::detect_binary_content(bytes);
-                            if !file.detected_binary && bytes.len() >= 2 {
-                                with_pairs(bytes, |adjacent, skipped| {
-                                    builder.record_pairs(adjacent, offset, consec, CHUNK_WORDS);
-                                    skip_builder.record_pairs(skipped, offset, skip, CHUNK_WORDS);
-                                });
-                                populated += 1;
+                        let bytes = match file.read_for_index(
+                            base_path,
+                            arena,
+                            base_dir.as_ref(),
+                            follow_symlinks,
+                            buf,
+                        ) {
+                            Ok(bytes) => bytes,
+                            Err(size) => {
+                                incomplete.push((base_idx + offset, size));
+                                continue;
                             }
+                        };
+                        file.detected_binary = crate::types::detect_binary_content(bytes);
+                        if file.detected_binary || bytes.len() < 2 {
+                            continue;
+                        }
+                        for byte in &mut *bytes {
+                            *byte = normalize(*byte);
+                        }
+                        with_pairs(bytes, |adjacent, skipped| {
+                            builder.record_pairs(adjacent, offset, consec, CHUNK_WORDS);
+                            skip_builder.record_pairs(skipped, offset, skip, CHUNK_WORDS);
                         });
+                        populated += 1;
                     }
-                    if populated > 0
+                    if populated != 0
                         && let (Some(consec_base), Some(skip_base)) =
                             (builder.slab(), skip_builder.slab())
                     {
@@ -917,8 +901,11 @@ pub(crate) fn build_bigram_index(
                             .populated
                             .fetch_add(populated, Ordering::Relaxed);
                     }
-                });
-            });
+                    incomplete
+                },
+            )
+            .flatten_iter()
+            .collect::<Vec<_>>()
     });
 
     drop(base_dir);
@@ -927,7 +914,7 @@ pub(crate) fn build_bigram_index(
     let skip_index = skip_builder.compress_in_pool(Some(SKIP_INDEX_MIN_DENSITY_PCT), pool);
     let mut index = builder.compress_in_pool(None, pool);
     index.set_skip_index(skip_index);
-    index.incomplete = incomplete.into_inner().into_boxed_slice();
+    index.incomplete = incomplete.into_boxed_slice();
 
     index
 }
@@ -935,8 +922,6 @@ pub(crate) fn build_bigram_index(
 #[tracing::instrument(skip_all, name = "Sniffing Large Files Binary", level = tracing::Level::DEBUG)]
 pub(crate) fn sniff_binary_for_non_indexable(
     files: &mut [ScanFile],
-    file_offset: usize,
-    known_text: &[u64],
     base_path: &std::path::Path,
     arena: crate::simd_path::ArenaPtr,
     cancelled: &std::sync::atomic::AtomicBool,
@@ -953,15 +938,7 @@ pub(crate) fn sniff_binary_for_non_indexable(
             return;
         }
 
-        let file_index = file_offset + i;
-        // check only the files that we are able to grep
-        if file.needs_stat
-            || file.size == 0
-            || file.size > constants::MAX_FFFILE_SIZE
-            || known_text
-                .get(file_index / 64)
-                .is_some_and(|&word| word & (1u64 << (file_index % 64)) != 0)
-        {
+        if !file.needs_binary_check() {
             continue;
         }
 
@@ -970,17 +947,6 @@ pub(crate) fn sniff_binary_for_non_indexable(
             .write_absolute_path(arena, base_path, &mut path_buf);
         file.detected_binary = crate::types::file_io::is_binary(&abs, &mut chunk);
     }
-}
-
-// Release worker buffers after publishing the index, before allocator collection.
-pub(crate) fn release_thread_buffers(pool: &rayon::ThreadPool) {
-    fn release() {
-        READ_BUF.with_borrow_mut(|buf| *buf = Vec::new());
-        NORM_BUF.with_borrow_mut(|buf| *buf = Vec::new());
-        CHUNK_BUF.with_borrow_mut(|buf| *buf = [Vec::new(), Vec::new()]);
-    }
-    pool.broadcast(|_| release());
-    release();
 }
 
 #[cfg(test)]

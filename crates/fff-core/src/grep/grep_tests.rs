@@ -580,40 +580,15 @@ fn test_multi_grep_search() {
     .unwrap();
     picker.collect_files().unwrap();
 
-    let files = picker.get_files();
-    let arena = picker.arena_base_ptr();
-
     let options = super::GrepSearchOptions {
-        max_file_size: MAX_FFFILE_SIZE,
         max_matches_per_file: 0,
-        smart_case: true,
-        casing: None,
-        file_offset: 0,
-        page_limit: 100,
-        mode: super::GrepMode::PlainText,
         time_budget_ms: 0,
-        enforce_time_budget: false,
-        before_context: 0,
-        after_context: 0,
-        classify_definitions: Default::default(),
-        trim_whitespace: false,
-        abort_signal: None,
+        ..Default::default()
     };
-    let no_cancel = AtomicBool::new(false);
-
-    // Test with 3 patterns
-    let result = super::multi_grep_search(
-        files,
+    let result = picker.multi_grep(
         &["GrepMode", "GrepMatch", "PlainTextMatcher"],
         &[],
         &options,
-        picker.cache_budget(),
-        None,
-        None,
-        &no_cancel,
-        dir.path(),
-        false,
-        crate::index::layers::LayerArenas::uniform(arena),
     );
 
     assert!(
@@ -642,19 +617,7 @@ fn test_multi_grep_search() {
     assert_eq!(result.files.len(), 2, "Should match exactly 2 files");
 
     // Test with single pattern
-    let result2 = super::multi_grep_search(
-        files,
-        &["PlainTextMatcher"],
-        &[],
-        &options,
-        picker.cache_budget(),
-        None,
-        None,
-        &no_cancel,
-        dir.path(),
-        false,
-        crate::index::layers::LayerArenas::uniform(arena),
-    );
+    let result2 = picker.multi_grep(&["PlainTextMatcher"], &[], &options);
     assert_eq!(
         result2.matches.len(),
         1,
@@ -662,19 +625,7 @@ fn test_multi_grep_search() {
     );
 
     // Test with empty patterns
-    let result3 = super::multi_grep_search(
-        files,
-        &[],
-        &[],
-        &options,
-        picker.cache_budget(),
-        None,
-        None,
-        &no_cancel,
-        dir.path(),
-        false,
-        crate::index::layers::LayerArenas::uniform(arena),
-    );
+    let result3 = picker.multi_grep(&[], &[], &options);
     assert_eq!(
         result3.matches.len(),
         0,
@@ -1263,4 +1214,37 @@ fn metadata_only_revival_keeps_a_base_file_searchable() {
     );
     assert_eq!(result.matches.len(), 1);
     assert_eq!(result.files[0].relative_path(&picker), "changed.txt");
+}
+
+#[test]
+fn unwatched_search_picks_up_edits_and_deletions() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("changing.txt");
+    let mut file = std::fs::File::create(&path).unwrap();
+    file.write_all(b"old_result").unwrap();
+    file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000))
+        .unwrap();
+    drop(file);
+    let mut picker = FilePicker::new(FilePickerOptions {
+        base_path: root.path().to_string_lossy().into_owned(),
+        watch: false,
+        ..Default::default()
+    })
+    .unwrap();
+    picker.collect_files().unwrap();
+    let opts = GrepSearchOptions::default();
+    let count = |text| picker.grep(&parse_grep_query(text), &opts).matches.len();
+    assert_eq!(count("old_result"), 1);
+    std::fs::write(&path, "new_result").unwrap();
+    assert_eq!(count("old_result"), 0);
+    assert_eq!(
+        picker.multi_grep(&["new_result"], &[], &opts).matches.len(),
+        1
+    );
+    std::fs::write(&path, "new").unwrap();
+    assert_eq!(count("new_result"), 0);
+    assert_eq!(count("new"), 1);
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(count("old_result"), 0);
+    assert_eq!(count("new"), 0);
 }

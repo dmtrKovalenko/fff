@@ -34,7 +34,7 @@ use crate::error::Error;
 use crate::frecency::{FrecencyReader, FrecencyTracker};
 use crate::git::Status;
 use crate::git_recency::GitRecencyConfig;
-use crate::grep::{GrepResult, GrepSearchOptions, grep_search, multi_grep_search};
+use crate::grep::{GrepContext, GrepResult, GrepSearchOptions, grep_search, multi_grep_search};
 use crate::index::layers::{LayerArenas, LayerStack, SESSION_LAYER};
 use crate::index::{BigramFilter, BigramOverlay};
 use crate::query_tracker::QueryTracker;
@@ -45,7 +45,7 @@ use crate::scm::{ScmStatusCache, StatusMap};
 use crate::score::{fuzzy_match_and_score_files, fuzzy_match_byte_offsets_for_page};
 use crate::shared::{SharedFilePicker, SharedFrecency};
 use crate::simd_path::ArenaPtr;
-use crate::types::file_io::ScanFile;
+use crate::types::file_io::{self, ScanFile};
 use crate::types::{
     ContentCacheBudget, DirItem, DirSearchResult, FileItem, MixedItemRef, MixedSearchResult,
     PaginationArgs, Score, ScoringContext, SearchResult,
@@ -312,51 +312,42 @@ impl FileSync {
         })
     }
 
-    // Marks base files that `previous` already read as text with the same path, size and mtime,
-    // so a rescan only reads changed files. Binary verdicts are always checked again.
-    fn unchanged_text_files(&self, previous: &FileSync) -> Vec<u64> {
-        if previous.base_count == 0 {
-            return Vec::new();
+    // The prior scan owns its paths. Match them off the picker lock and only for files
+    // that need a separate binary check.
+    pub(crate) fn skip_unchanged_text(&self, files: &mut [ScanFile], arena: ArenaPtr) {
+        if self.base_count == 0 {
+            return;
         }
-        let mut known_text = vec![0u64; self.base_count.div_ceil(64)];
-
-        let arena = self.arena_base_ptr();
-        let previous_arena = previous.arena_base_ptr();
-        let mut buf = [0u8; PATH_BUF_SIZE];
-        let previous_dirs: Vec<Option<u32>> = self.dirs[..self.base_dirs_count]
-            .iter()
-            .map(|dir| {
-                let dir = dir.read_relative_path(arena, &mut buf);
-                previous.find_base_dir_index(dir).map(|i| i as u32)
-            })
-            .collect();
-
-        let mut name = String::new();
-        for (index, file) in self.files[..self.base_count].iter().enumerate() {
-            let Some(&Some(previous_dir)) = previous_dirs.get(file.parent_dir_index as usize)
+        let previous = self.arena_base_ptr();
+        let mut buf = [0; PATH_BUF_SIZE];
+        let mut parent = None;
+        let mut previous_dir = None;
+        for file in files {
+            if !file.needs_binary_check() {
+                continue;
+            }
+            let path = file.path.read_to_buf(arena, &mut buf);
+            let Some((dir, name)) = path.split_at_checked(usize::from(file.path.filename_offset))
             else {
                 continue;
             };
-
-            name.clear();
-            file.write_file_name_from_arena(arena, &mut name);
-            let Some(old) = previous
-                .find_base_file_index(previous_dir, &name, previous_arena)
-                .map(|i| &previous.files[i])
-            else {
-                continue;
-            };
-
-            if !old.is_deleted()
-                && !old.is_binary()
-                && old.size == file.size
-                && old.modified == file.modified
+            if parent != Some(file.parent) {
+                parent = Some(file.parent);
+                previous_dir = self.find_base_dir_index(dir);
+            }
+            if let Some(dir) = previous_dir
+                && let Some(index) = self.find_base_file_index(dir as u32, name, previous)
             {
-                known_text[index / 64] |= 1u64 << (index % 64);
+                let old = &self.files[index];
+                if !old.is_deleted()
+                    && !old.is_binary()
+                    && old.size == file.size
+                    && old.modified == file.modified
+                {
+                    file.size = 0;
+                }
             }
         }
-
-        known_text
     }
 
     // TODO remove this function and make a better way to remove all files
@@ -635,7 +626,7 @@ impl FileItem {
 /// Options for creating a [`FilePicker`].
 pub struct FilePickerOptions {
     pub base_path: String,
-    /// Pre-populate mmap caches for top-frecency files after the initial scan
+    /// Preload the content cache for high-frecency files after the initial scan.
     pub enable_mmap_cache: bool,
     /// Build content index after the initial scan for faster content-aware filtering
     pub enable_content_indexing: bool,
@@ -903,6 +894,11 @@ impl FilePicker {
     }
 
     pub fn set_cache_budget(&mut self, budget: ContentCacheBudget) {
+        if self.cache_budget.cached_count.load(Ordering::Relaxed) != 0 {
+            for file in &mut self.sync_data.files {
+                file.invalidate_mmap(&self.cache_budget);
+            }
+        }
         self.cache_budget = budget;
     }
 
@@ -1606,28 +1602,7 @@ impl FilePicker {
     /// If `options.abort_signal` is set it overrides the picker's internal
     /// cancellation flag, giving the caller full control over when to stop.
     pub fn grep(&self, query: &FFFQuery<'_>, options: &GrepSearchOptions) -> GrepResult<'_> {
-        let overlay_guard = self.sync_data.bigram_overlay.as_ref().map(|o| o.read());
-        let arenas = self.sync_data.layer_arenas();
-        let cancel = options
-            .abort_signal
-            .as_deref()
-            .unwrap_or(&self.signals.cancelled);
-
-        SEARCH_THREAD_POOL.install(|| {
-            grep_search(
-                self.get_files(),
-                self.live_file_count(),
-                query,
-                options,
-                self.cache_budget(),
-                self.sync_data.bigram_index.as_deref(),
-                overlay_guard.as_deref(),
-                cancel,
-                &self.base_path,
-                self.follow_symlinks,
-                arenas,
-            )
-        })
+        self.with_grep(options, |ctx| grep_search(ctx, query, options))
     }
 
     /// Multi-pattern grep search across indexed files.
@@ -1637,27 +1612,27 @@ impl FilePicker {
         constraints: &[fff_query_parser::Constraint<'_>],
         options: &GrepSearchOptions,
     ) -> GrepResult<'_> {
-        let overlay_guard = self.sync_data.bigram_overlay.as_ref().map(|o| o.read());
-        let arenas = self.sync_data.layer_arenas();
-        let cancel = options
-            .abort_signal
-            .as_deref()
-            .unwrap_or(&self.signals.cancelled);
+        self.with_grep(options, |ctx| {
+            multi_grep_search(ctx, patterns, constraints, options)
+        })
+    }
 
+    fn with_grep<'a>(
+        &'a self,
+        options: &GrepSearchOptions,
+        search: impl FnOnce(GrepContext<'a, '_>) -> GrepResult<'a> + Send,
+    ) -> GrepResult<'a> {
         SEARCH_THREAD_POOL.install(|| {
-            multi_grep_search(
-                self.get_files(),
-                patterns,
-                constraints,
-                options,
-                self.cache_budget(),
-                self.sync_data.bigram_index.as_deref(),
-                overlay_guard.as_deref(),
-                cancel,
-                &self.base_path,
-                self.follow_symlinks,
-                arenas,
-            )
+            let overlay = self.bigram_overlay().map(|o| o.read());
+            search(GrepContext {
+                picker: self,
+                arenas: self.sync_data.layer_arenas(),
+                overlay: overlay.as_deref(),
+                abort_signal: options
+                    .abort_signal
+                    .as_deref()
+                    .unwrap_or(&self.signals.cancelled),
+            })
         })
     }
 
@@ -1717,6 +1692,7 @@ impl FilePicker {
         flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .ok()?;
         Some(PostScanSnapshot {
+            files: self.scan_files(),
             arena,
             indexable_count: self.sync_data.indexable_count,
             base_path: self.base_path.clone(),
@@ -1724,12 +1700,8 @@ impl FilePicker {
         })
     }
 
-    pub(crate) fn scan_files(&self) -> Vec<ScanFile> {
+    fn scan_files(&self) -> Vec<ScanFile> {
         ScanFile::capture(self.files_in_layer(0))
-    }
-
-    pub(crate) fn unchanged_text_files(&self, previous: &FileSync) -> Vec<u64> {
-        self.sync_data.unchanged_text_files(previous)
     }
 
     // Explicit layers outlive a rescan. Returns the replaced base so the caller can
@@ -1884,9 +1856,7 @@ impl FilePicker {
         index.and_then(|i| self.get_file_mut(i))
     }
 
-    /// Handle the event of certain file being modified or adds a neww file if it is not added
-    /// If this function returns `None` it means that picker is in the invalid state, or the capacity
-    /// of index is exhausted and a new rescan needs to be triggered.
+    /// Update a changed file or add it to the index. Returns `None` if a rescan is needed.
     #[tracing::instrument(skip(self),level = Level::DEBUG)]
     pub fn handle_create_or_modify(&mut self, path: impl AsRef<Path> + Debug) -> Option<&FileItem> {
         let path = path.as_ref();
@@ -1919,26 +1889,28 @@ impl FilePicker {
         file.update_metadata(&self.cache_budget, modified_time, Some(size));
         file.mark_edited();
 
-        let restored = file.size_needs_stat();
-        if restored {
-            if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
-                file.set_binary(restored_binary_hint(name));
+        let overlay = sync
+            .bigram_overlay
+            .as_mut()
+            .filter(|_| pos < sync.indexable_count);
+        let mut keys = None;
+        // A rewrite can remove NUL bytes without changing size or mtime.
+        let binary = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(binary_extension_hint);
+        file.set_binary(binary);
+        if !file.size_needs_stat() && !binary {
+            if overlay.is_some() {
+                keys = read_overlay_bigrams(path, file);
             }
-        } else if !file.is_binary() {
-            let mut chunk = [0u8; crate::types::BINARY_CLASSIFICATION_CHUNK_SIZE];
-            file.detect_binary_per_byte(path, &mut chunk);
+            if keys.is_none() {
+                let mut chunk = [0; crate::types::BINARY_CLASSIFICATION_CHUNK_SIZE];
+                file.detect_binary_per_byte(path, &mut chunk);
+            }
         }
 
-        if pos < sync.indexable_count
-            && let Some(overlay) = &mut sync.bigram_overlay
-        {
-            // Restored paths keep needs_stat for checked reads. After an edit, bypass
-            // the old bigrams until a full scan rebuilds the content index.
-            let keys = if restored {
-                None
-            } else {
-                read_overlay_bigrams(path, size)
-            };
+        if let Some(overlay) = overlay {
             overlay.get_mut().set_modified(pos, keys);
         }
 
@@ -2237,6 +2209,7 @@ impl Drop for FilePicker {
 }
 
 pub(crate) struct PostScanSnapshot {
+    pub files: Vec<ScanFile>,
     pub arena: Arc<crate::simd_path::ChunkedPathStore>,
     pub indexable_count: usize,
     pub base_path: PathBuf,
@@ -2537,15 +2510,14 @@ pub(crate) fn is_ambiguous_binary_name(name: &str) -> bool {
     name.len() > 4 && name[name.len() - 4..].eq_ignore_ascii_case(b".blp")
 }
 
-// Restored files defer ambiguous extensions to grep's checked content read.
-pub(crate) fn restored_binary_hint(name: &str) -> bool {
+pub(crate) fn binary_extension_hint(name: &str) -> bool {
     is_known_binary_extension_basename(name) && !is_ambiguous_binary_name(name)
 }
 
 pub(crate) fn starts_with_binary_content(path: &Path) -> bool {
     use std::io::Read;
     let mut chunk = [0u8; 4096];
-    std::fs::File::open(path)
+    file_io::open_read_only(path)
         .and_then(|mut file| file.read(&mut chunk))
         .is_ok_and(|read| crate::types::detect_binary_content(&chunk[..read]))
 }
@@ -2694,24 +2666,56 @@ fn find_partitioned_file(
         .or_else(|| rest.binary_search_by(compare).ok().map(|pos| mid + pos))
 }
 
-fn read_overlay_bigrams(path: &Path, size: u64) -> Option<Vec<u16>> {
-    use std::io::Read;
-
-    if size > crate::constants::MAX_INDEXABLE_FILE_SIZE as u64 {
+fn read_overlay_bigrams(path: &Path, item: &FileItem) -> Option<Vec<u16>> {
+    if item.size > crate::constants::MAX_INDEXABLE_FILE_SIZE as u64 {
         return None;
     }
-    let file = std::fs::File::open(path).ok()?;
-    let mut content = Vec::with_capacity(size as usize + 1);
-    file.take(size + 1).read_to_end(&mut content).ok()?;
-    if content.len() as u64 != size {
+    let file = file_io::open_read_only(path).ok()?;
+    let mut buf = Vec::new();
+    let bytes = file_io::read_bounded(&file, item.size, item.size, &mut buf)?;
+    if bytes.len() as u64 != item.size {
         return None;
     }
-    Some(crate::index::extract_bigrams(&content))
+    if crate::types::detect_binary_content(bytes) {
+        item.set_binary(true);
+        return None;
+    }
+    Some(crate::index::extract_bigrams(bytes))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rescan_skips_only_unchanged_text_in_the_same_directory() {
+        let root = tempfile::tempdir().unwrap();
+        for dir in ["a", "b"] {
+            std::fs::create_dir(root.path().join(dir)).unwrap();
+            std::fs::write(root.path().join(dir).join("same.txt"), b"abc").unwrap();
+        }
+        let mut picker = FilePicker::new(FilePickerOptions {
+            base_path: root.path().to_string_lossy().into_owned(),
+            watch: false,
+            ..Default::default()
+        })
+        .unwrap();
+        picker.collect_files().unwrap();
+        let mut files = picker.scan_files();
+        picker.get_files()[1].set_binary(true);
+        picker
+            .sync_data
+            .skip_unchanged_text(&mut files, picker.arena_base_ptr());
+        assert!(!files[0].needs_binary_check());
+        assert!(files[1].needs_binary_check());
+
+        let mut files = picker.scan_files();
+        files[0].modified += 1;
+        picker
+            .sync_data
+            .skip_unchanged_text(&mut files, picker.arena_base_ptr());
+        assert!(files[0].needs_binary_check());
+    }
 
     #[test]
     fn grep_grown_after_walk_agrees_with_scan() {
@@ -2743,10 +2747,7 @@ mod tests {
 
             let opts = GrepSearchOptions::default();
             let query = parse_grep_query("abcdef");
-            #[cfg(unix)]
-            if size as u64 >= crate::constants::FRESH_MMAP_THRESHOLD {
-                assert_eq!(picker.grep(&query, &opts).files_with_matches, 1);
-            }
+            assert_eq!(picker.grep(&query, &opts).files_with_matches, 1);
             let index = crate::index::build_bigram_index(
                 &mut picker.scan_files(),
                 picker.base_path(),
@@ -2831,20 +2832,27 @@ mod tests {
         let path = dir.path().join("file");
         let mut overlay = BigramOverlay::new(1);
         let needle = crate::index::extract_bigrams(b"needle");
+        let mut item = FileItem::new_raw(0, 3, 0, None, false);
         overlay.modify_file(0, b"old");
-        overlay.set_modified(0, read_overlay_bigrams(&path, 3));
+        overlay.set_modified(0, read_overlay_bigrams(&path, &item));
         assert_eq!(overlay.query_modified(&needle), [0]);
 
         std::fs::write(&path, b"new").unwrap();
         for size in [2, 4, crate::constants::MAX_INDEXABLE_FILE_SIZE as u64 + 1] {
-            assert!(read_overlay_bigrams(&path, size).is_none());
+            item.size = size;
+            assert!(read_overlay_bigrams(&path, &item).is_none());
         }
-        overlay.set_modified(0, read_overlay_bigrams(&path, 3));
+        item.size = 3;
+        overlay.set_modified(0, read_overlay_bigrams(&path, &item));
         assert!(overlay.query_modified(&needle).is_empty());
         assert_eq!(
             overlay.query_modified(&crate::index::extract_bigrams(b"new")),
             [0]
         );
+
+        std::fs::write(&path, b"a\0b").unwrap();
+        assert!(read_overlay_bigrams(&path, &item).is_none());
+        assert!(item.is_binary());
     }
 
     #[test]

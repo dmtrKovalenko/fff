@@ -1,12 +1,11 @@
-use std::io::Read;
 use std::path::{Path, PathBuf};
 #[cfg(not(target_os = "windows"))]
 mod cache;
 pub(crate) mod file_io;
 use std::sync::atomic::{AtomicI32, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
-#[cfg(not(target_os = "windows"))]
-use crate::constants::{FRESH_MMAP_THRESHOLD, MMAP_THRESHOLD};
+#[cfg(all(test, not(target_os = "windows")))]
+use crate::constants::MMAP_THRESHOLD;
 use crate::constants::{MAX_CACHED_CONTENT_BYTES, MAX_FFFILE_SIZE, PATH_BUF_SIZE};
 use crate::index::constraints::Constrainable;
 use crate::index::layers::{LAYER_MASK, LAYER_SHIFT, LayerId};
@@ -293,13 +292,6 @@ pub struct FileItem {
     content: cache::Handle,
 }
 
-#[cfg(not(target_os = "windows"))]
-impl Drop for FileItem {
-    fn drop(&mut self) {
-        self.content.clear();
-    }
-}
-
 impl Clone for FileItem {
     fn clone(&self) -> Self {
         Self {
@@ -381,7 +373,7 @@ impl FileItem {
         self.set_size_needs_stat(true);
         if self.is_binary() {
             let name = self.path.filename_str(arena, scratch);
-            self.set_binary(crate::file_picker::restored_binary_hint(name));
+            self.set_binary(crate::file_picker::binary_extension_hint(name));
         }
         self.git_status = None;
         self.git_recency_score = 0;
@@ -590,17 +582,11 @@ impl FileItem {
 }
 
 impl FileItem {
-    /// Invalidate the cached mmap content, has to be called every time the file is updated.
-    ///
-    /// Call this when the background watcher detects that the file has been modified.
-    /// On Unix, a file that is truncated while mapped can cause SIGBUS. On Windows,
-    /// the stale buffer simply won't reflect the new contents. In both cases,
-    /// invalidating ensures a fresh read on the next access.
+    /// Discard cached contents after a file change. Existing readers keep their snapshot.
     #[cfg(not(target_os = "windows"))]
     pub fn invalidate_mmap(&mut self, budget: &ContentCacheBudget) {
         if self.content.clear() {
-            budget.cached_count.fetch_sub(1, Ordering::Relaxed);
-            budget.cached_bytes.fetch_sub(self.size, Ordering::Relaxed);
+            budget.release(self.size);
         }
     }
 
@@ -626,134 +612,179 @@ impl FileItem {
         }
     }
 
-    /// Get the cached file contents or lazily load and cache them.
-    ///
-    /// Returns `None` if the file is too large, empty, can't be opened, **or
-    /// the cache budget is exhausted**. Callers that need content regardless
-    /// of the budget should use [`get_content_for_search`].
-    ///
-    /// On Windows we never back this cache — `memmap2` would require a full
-    /// `std::fs::read` heap copy and the OS page cache already absorbs repeat
-    /// reopens. Returning `None` keeps callers on the scratch-read slow path
-    /// and avoids duplicating every indexed file on the heap.
-    #[cfg(target_os = "windows")]
-    pub(crate) fn get_cached_content(
-        &self,
-        _arena: ArenaPtr,
-        _base_path: &Path,
-        _budget: &ContentCacheBudget,
-    ) -> Option<&[u8]> {
-        None
-    }
-
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(all(test, not(target_os = "windows")))]
     pub(crate) fn get_cached_content(
         &self,
         arena: ArenaPtr,
         base_path: &Path,
         budget: &ContentCacheBudget,
     ) -> Option<cache::Cached> {
-        if let Some(content) = self.content.get() {
-            return Some(content);
-        }
-
-        if self.size < MMAP_THRESHOLD || self.size > budget.max_file_size {
-            return None;
-        }
-
-        // Check cache budget before creating a new persistent cache entry.
-        let count = budget.cached_count.load(Ordering::Relaxed);
-        let bytes = budget.cached_bytes.load(Ordering::Relaxed);
-        let max_files = budget.max_files;
-        let max_bytes = budget.max_bytes;
-        if count >= max_files || bytes + self.size > max_bytes {
-            return None;
-        }
-
-        let path = self.absolute_path(arena, base_path);
-        let file = std::fs::File::open(&path).ok()?;
-        // SAFETY: the mmap is backed by the kernel page cache and reflects
-        // file updates; the only risk is SIGBUS on a concurrent truncate,
-        // which the watcher mitigates by invalidating on modification.
-        let mmap = unsafe { memmap2::Mmap::map(&file) }.ok()?;
-        if self.content.install(mmap) {
-            budget.cached_count.fetch_add(1, Ordering::Relaxed);
-            budget.cached_bytes.fetch_add(self.size, Ordering::Relaxed);
-        }
+        SearchFiles::new(base_path, budget, 1, budget.max_file_size, false, true).read(
+            self,
+            arena,
+            &mut SearchBuffer::default(),
+        )?;
         self.content.get()
-    }
-
-    // Uncached files remain searchable after the persistent cache budget fills.
-    #[allow(clippy::too_many_arguments)]
-    #[inline]
-    pub(crate) fn get_content_for_search<'a>(
-        &'a self,
-        buf: &'a mut Vec<u8>,
-        #[cfg_attr(target_os = "windows", allow(unused_variables))] mmap_slot: &'a mut SearchMaps,
-        arena: ArenaPtr,
-        base_path: &Path,
-        budget: &ContentCacheBudget,
-        base_dir: Option<&std::fs::File>,
-        max_file_size: u64,
-        follow_symlinks: bool,
-    ) -> Option<&'a [u8]> {
-        let limit = budget.max_file_size.min(max_file_size);
-        if self.is_binary() {
-            return None;
-        }
-        if self.size_needs_stat() {
-            self.path
-                .read_current_file(arena, base_path, base_dir, follow_symlinks, limit, buf)?;
-            return (!detect_binary_content(buf)).then_some(buf.as_slice());
-        }
-
-        if self.size == 0 || self.size > limit {
-            return None;
-        }
-
-        #[cfg(not(target_os = "windows"))]
-        {
-            if let Some(cached) = self.get_cached_content(arena, base_path, budget) {
-                return Some(mmap_slot.cached.insert(cached));
-            }
-        }
-
-        let mut file = self.path.open_for_search(arena, base_path, base_dir)?;
-
-        #[cfg(not(target_os = "windows"))]
-        if self.size >= FRESH_MMAP_THRESHOLD {
-            let mmap = unsafe { memmap2::Mmap::map(&file) }.ok()?;
-            let stored = mmap_slot.fresh.insert(mmap);
-            return Some(stored);
-        } else {
-            let _ = (mmap_slot, arena);
-        }
-
-        let len = self.size as usize;
-        buf.resize(len, 0);
-
-        file.read_exact(buf).ok()?;
-        Some(buf)
     }
 }
 
-/// Per-thread scratch slot owning a transient mmap returned from
-/// [`FileItem::get_content_for_search`]. `Option<Mmap>` on Unix,
-/// unit on Windows where mmap is unused.
+/// Legacy slot type retained for Rust clients.
 #[cfg(not(target_os = "windows"))]
 pub type MmapSlot = Option<memmap2::Mmap>;
 #[cfg(target_os = "windows")]
 pub type MmapSlot = ();
 
-#[cfg(not(target_os = "windows"))]
 #[derive(Default)]
-pub(crate) struct SearchMaps {
-    fresh: MmapSlot,
+pub(crate) struct SearchBuffer {
+    bytes: Vec<u8>,
+    #[cfg(not(target_os = "windows"))]
     cached: Option<cache::Cached>,
 }
 
-#[cfg(target_os = "windows")]
-pub(crate) type SearchMaps = ();
+pub(crate) struct SearchFiles<'a> {
+    base_path: &'a Path,
+    base_dir: Option<std::fs::File>,
+    follow_symlinks: bool,
+    limit: u64,
+    #[cfg(not(windows))]
+    budget: &'a ContentCacheBudget,
+    #[cfg(not(windows))]
+    cache_limit: u64,
+    #[cfg(not(windows))]
+    watched: bool,
+}
+
+impl<'a> SearchFiles<'a> {
+    pub(crate) fn new(
+        base_path: &'a Path,
+        budget: &'a ContentCacheBudget,
+        #[cfg_attr(windows, allow(unused_variables))] file_count: usize,
+        max_file_size: u64,
+        follow_symlinks: bool,
+        #[cfg_attr(windows, allow(unused_variables))] watched: bool,
+    ) -> Self {
+        let limit = budget.max_file_size.min(max_file_size);
+        #[cfg(not(windows))]
+        let cache_limit = {
+            // On broad searches, spend the byte budget on avoiding many small file opens.
+            const SMALL: u64 = 32 * 1024;
+            if file_count.min(budget.max_files) as u64 > budget.max_bytes / SMALL {
+                SMALL
+            } else {
+                limit
+            }
+        };
+        Self {
+            base_path,
+            #[cfg(unix)]
+            base_dir: std::fs::File::open(base_path).ok(),
+            #[cfg(not(unix))]
+            base_dir: None,
+            follow_symlinks,
+            limit,
+            #[cfg(not(windows))]
+            budget,
+            #[cfg(not(windows))]
+            cache_limit,
+            #[cfg(not(windows))]
+            watched,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn read<'b>(
+        &self,
+        item: &FileItem,
+        arena: ArenaPtr,
+        scratch: &'b mut SearchBuffer,
+    ) -> Option<&'b [u8]> {
+        if item.is_binary() {
+            return None;
+        }
+        let buf = &mut scratch.bytes;
+        let dir = self.base_dir.as_ref();
+        if item.size_needs_stat() {
+            return self.read_current(item, arena, buf);
+        }
+        if item.size == 0 || item.size > self.limit {
+            return None;
+        }
+        #[cfg(not(windows))]
+        if let Some(cached) = item.content.get() {
+            // A watcher cannot invalidate edits made before it started.
+            let current = match &cached.stamp {
+                Some(stamp) => self.is_current(item, arena, stamp),
+                None => self.watched,
+            };
+            if current {
+                return Some(scratch.cached.insert(cached));
+            }
+            return self.read_current(item, arena, buf);
+        }
+
+        let file = item.path.open_for_search(arena, self.base_path, dir)?;
+        #[cfg(not(windows))]
+        let eligible = self.budget.can_cache(item.size, self.cache_limit);
+        #[cfg(not(windows))]
+        let stamp = if eligible && !self.watched {
+            file.metadata()
+                .ok()
+                .and_then(|meta| cache::Stamp::new(&meta))
+        } else {
+            None
+        };
+        let len = file_io::read_bounded(&file, item.size, self.limit, buf)?.len();
+        #[cfg(not(windows))]
+        if eligible
+            && (self.watched || stamp.is_some())
+            && len as u64 == item.size
+            && self.budget.try_reserve(item.size)
+        {
+            if !item.content.install(stamp, || {
+                if item.size >= crate::constants::FRESH_MMAP_THRESHOLD {
+                    buf.truncate(len);
+                    std::mem::take(buf).into_boxed_slice()
+                } else {
+                    buf[..len].into()
+                }
+            }) {
+                self.budget.release(item.size);
+            }
+            if let Some(cached) = item.content.get() {
+                return Some(scratch.cached.insert(cached));
+            }
+        }
+        buf.get(..len)
+    }
+
+    fn read_current<'b>(
+        &self,
+        item: &FileItem,
+        arena: ArenaPtr,
+        buf: &'b mut Vec<u8>,
+    ) -> Option<&'b [u8]> {
+        let bytes = item.path.read_current_file(
+            arena,
+            self.base_path,
+            self.base_dir.as_ref(),
+            self.follow_symlinks,
+            self.limit,
+            buf,
+        )?;
+        (!detect_binary_content(bytes)).then_some(bytes)
+    }
+
+    #[cfg(not(windows))]
+    fn is_current(&self, item: &FileItem, arena: ArenaPtr, stamp: &cache::Stamp) -> bool {
+        let mut buf = [0; PATH_BUF_SIZE];
+        let path = item
+            .path
+            .write_absolute_path(arena, self.base_path, &mut buf);
+        std::fs::metadata(path).is_ok_and(|meta| {
+            meta.len() == item.size && cache::Stamp::new(&meta).as_ref() == Some(stamp)
+        })
+    }
+}
 
 impl Constrainable for FileItem {
     #[inline]
@@ -912,21 +943,59 @@ impl ContentCacheBudget {
         }
     }
 
-    // Byte budget
+    #[cfg(not(windows))]
+    fn can_cache(&self, size: u64, preferred_size: u64) -> bool {
+        // Keep early pages hot, then favor small files on broad searches.
+        let limit = if size <= preferred_size {
+            self.max_bytes
+        } else {
+            self.max_bytes / 16
+        };
+        self.cached_count.load(Ordering::Relaxed) < self.max_files
+            && size <= limit.saturating_sub(self.cached_bytes.load(Ordering::Relaxed))
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn try_reserve(&self, size: u64) -> bool {
+        if size
+            > self
+                .max_bytes
+                .saturating_sub(self.cached_bytes.load(Ordering::Relaxed))
+        {
+            return false;
+        }
+        let count = self
+            .cached_count
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                n.checked_add(1).filter(|&next| next <= self.max_files)
+            });
+        if count.is_err() {
+            return false;
+        }
+        let bytes = self
+            .cached_bytes
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                n.checked_add(size).filter(|&next| next <= self.max_bytes)
+            });
+        if bytes.is_err() {
+            self.cached_count.fetch_sub(1, Ordering::Relaxed);
+            return false;
+        }
+        true
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn release(&self, size: u64) {
+        self.cached_count.fetch_sub(1, Ordering::Relaxed);
+        self.cached_bytes.fetch_sub(size, Ordering::Relaxed);
+    }
+
     pub fn is_exhausted(&self) -> bool {
         self.cached_count.load(Ordering::Relaxed) >= self.max_files
             || self.cached_bytes.load(Ordering::Relaxed) >= self.max_bytes
     }
 
     pub fn new_for_repo(file_count: usize) -> Self {
-        let max_files = if file_count > 50_000 {
-            5_000
-        } else if file_count > 10_000 {
-            10_000
-        } else {
-            30_000 // effectively unlimited for small repos
-        };
-
         let max_bytes = if file_count > 50_000 {
             128 * 1024 * 1024 // 128 MB
         } else if file_count > 10_000 {
@@ -936,7 +1005,7 @@ impl ContentCacheBudget {
         };
 
         Self {
-            max_files,
+            max_files: 30_000,
             max_bytes,
             max_file_size: MAX_FFFILE_SIZE,
             cached_count: AtomicUsize::new(0),
@@ -945,8 +1014,7 @@ impl ContentCacheBudget {
     }
 
     /// Apply an explicit file cap verbatim, keeping the default byte caps.
-    /// `0` means no persistent caching at all — files stay searchable through
-    /// the temporary mmaps that grep releases after each call.
+    /// With a zero cap grep reads files into a reusable buffer.
     pub fn with_max_files(max_files: usize) -> Self {
         Self {
             max_files,
@@ -1007,13 +1075,9 @@ mod content_cache_budget_tests {
 
     #[cfg(not(target_os = "windows"))]
     #[test]
-    fn cloned_files_do_not_share_cached_maps() {
+    fn cloned_files_do_not_share_cached_bytes() {
         let mut f = FileItem::new_raw(0, 0, 0, None, false);
-        let map = memmap2::MmapMut::map_anon(8192)
-            .unwrap()
-            .make_read_only()
-            .unwrap();
-        assert!(f.content.install(map));
+        assert!(f.content.install(None, || vec![0; 8192].into_boxed_slice()));
         assert!(f.clone().content.get().is_none());
         let held = f.content.get().unwrap();
         assert!(f.content.clear());
@@ -1057,18 +1121,21 @@ mod content_cache_budget_tests {
         let root = tempfile::tempdir().unwrap();
         let budget = ContentCacheBudget::default();
         let path = "cached.txt";
-        let bytes = vec![42; MMAP_THRESHOLD as usize + 1];
-        std::fs::write(root.path().join(path), &bytes).unwrap();
-        let mut file = FileItem::new_raw(0, bytes.len() as u64, 0, None, false);
-        let (store, paths) = crate::simd_path::build_chunked_path_store_from_strings(
-            &[path.into()],
-            std::slice::from_ref(&file),
-        );
-        file.set_path(paths.into_iter().next().unwrap());
-        for _ in 0..2 {
+        let mut store = crate::simd_path::ChunkedPathStoreBuilder::new(1);
+        let cached = store.add_file_immediate(path, 0);
+        for size in [
+            MMAP_THRESHOLD + 1,
+            crate::constants::FRESH_MMAP_THRESHOLD + 1,
+        ] {
+            let bytes = vec![42; size as usize];
+            std::fs::write(root.path().join(path), &bytes).unwrap();
+            let mut file = FileItem::new_raw(0, size, 0, None, false);
+            file.set_path(cached.clone());
+            let barrier = std::sync::Barrier::new(8);
             std::thread::scope(|scope| {
                 for _ in 0..8 {
                     scope.spawn(|| {
+                        barrier.wait();
                         let contents = file
                             .get_cached_content(store.as_arena_ptr(), root.path(), &budget)
                             .unwrap();
@@ -1084,15 +1151,128 @@ mod content_cache_budget_tests {
         }
     }
 
+    #[cfg(not(windows))]
+    #[test]
+    fn broad_search_can_cache_early_pages_within_the_byte_budget() {
+        let budget = ContentCacheBudget::new_for_repo(21_000);
+        let small = 32 * 1024;
+        let large = 256 * 1024;
+        assert!(budget.can_cache(large, small));
+        assert!(budget.try_reserve(budget.max_bytes / 16));
+        assert!(!budget.can_cache(large, small));
+        assert!(budget.can_cache(small, small));
+        assert!(budget.can_cache(large, large));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn broad_search_reads_large_files_without_crowding_out_small_files() {
+        let root = tempfile::tempdir().unwrap();
+        let budget = ContentCacheBudget::from_overrides(4, 64 * 1024, 0).unwrap();
+        let mut store = crate::simd_path::ChunkedPathStoreBuilder::new(2);
+        let large = vec![b'x'; 48 * 1024];
+        let mut first = FileItem::new_raw(0, large.len() as u64, 0, None, false);
+        let mut second = FileItem::new_raw(0, 4, 0, None, false);
+        first.set_path(store.add_file_immediate("large", 0));
+        second.set_path(store.add_file_immediate("small", 0));
+        std::fs::write(root.path().join("large"), &large).unwrap();
+        std::fs::write(root.path().join("small"), b"tiny").unwrap();
+        let arena = store.as_arena_ptr();
+        let mut scratch = SearchBuffer::default();
+        let reader = SearchFiles::new(root.path(), &budget, 4, MAX_FFFILE_SIZE, false, true);
+        assert_eq!(reader.read(&first, arena, &mut scratch).unwrap(), large);
+        assert_eq!(reader.read(&second, arena, &mut scratch).unwrap(), b"tiny");
+        assert_eq!(budget.cached_bytes.load(Ordering::Relaxed), 4);
+        assert!(
+            first
+                .get_cached_content(arena, root.path(), &budget)
+                .is_some()
+        );
+        let limited = SearchFiles::new(root.path(), &budget, 1, 1024, false, true);
+        assert!(limited.read(&first, arena, &mut scratch).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn watching_does_not_validate_a_snapshot_taken_before_startup() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("file");
+        let budget = ContentCacheBudget::default();
+        let mut paths = crate::simd_path::ChunkedPathStoreBuilder::new(1);
+        let mut file = FileItem::new_raw(0, 3, 0, None, false);
+        file.set_path(paths.add_file_immediate("file", 0));
+        let arena = paths.as_arena_ptr();
+        let mut scratch = SearchBuffer::default();
+        let reader = |watched| SearchFiles::new(root.path(), &budget, 1, 1024, false, watched);
+        std::fs::write(&path, b"old").unwrap();
+        assert_eq!(
+            reader(false).read(&file, arena, &mut scratch).unwrap(),
+            b"old"
+        );
+        assert!(file.content.get().is_some());
+        std::fs::write(&path, b"changed").unwrap();
+        assert_eq!(
+            reader(true).read(&file, arena, &mut scratch).unwrap(),
+            b"changed"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn truncating_a_cached_file_cannot_change_an_active_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("file.txt");
+        let size = MMAP_THRESHOLD as usize * 2;
+        let budget = ContentCacheBudget::default();
+        let mut file = FileItem::new_raw(0, size as u64, 0, None, false);
+        let mut paths = crate::simd_path::ChunkedPathStoreBuilder::new(1);
+        file.set_path(paths.add_file_immediate("file.txt", 0));
+        let arena = paths.as_arena_ptr();
+        std::fs::write(&path, vec![b'a'; size]).unwrap();
+        let held = file.get_cached_content(arena, tmp.path(), &budget).unwrap();
+        std::fs::write(&path, b"").unwrap();
+        file.invalidate_mmap(&budget);
+        assert!(held.iter().all(|&b| b == b'a'));
+        assert!(
+            file.get_cached_content(arena, tmp.path(), &budget)
+                .is_none()
+        );
+        std::fs::write(&path, vec![b'b'; size]).unwrap();
+        let next = file.get_cached_content(arena, tmp.path(), &budget).unwrap();
+        assert!(next.iter().all(|&b| b == b'b'));
+        assert_eq!(held.len(), next.len());
+        assert_eq!(budget.cached_bytes.load(Ordering::Relaxed), size as u64);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn parallel_reservations_respect_both_cache_limits() {
+        for (files, bytes) in [(2, 64), (16, 9)] {
+            let budget = ContentCacheBudget::from_overrides(files, bytes, 0).unwrap();
+            let start = std::sync::Barrier::new(8);
+            std::thread::scope(|scope| {
+                for _ in 0..8 {
+                    scope.spawn(|| {
+                        start.wait();
+                        budget.try_reserve(4);
+                    });
+                }
+            });
+            assert_eq!(budget.cached_count.load(Ordering::Relaxed), 2);
+            assert_eq!(budget.cached_bytes.load(Ordering::Relaxed), 8);
+            budget.release(4);
+            assert!(budget.try_reserve(4));
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn uncached_search_reads_relative_and_absolute_paths() {
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir(root.path().join("nested")).unwrap();
         let path = "nested/é file.txt";
-        let directory = std::fs::File::open(root.path()).unwrap();
         let budget = ContentCacheBudget::with_max_files(0);
-        for size in [17, FRESH_MMAP_THRESHOLD as usize + 17] {
+        for size in [17, crate::constants::FRESH_MMAP_THRESHOLD as usize + 17] {
             let contents = vec![b'x'; size];
             std::fs::write(root.path().join(path), &contents).unwrap();
             let mut file = FileItem::new_raw(7, size as u64, 0, None, false);
@@ -1101,20 +1281,15 @@ mod content_cache_budget_tests {
                 std::slice::from_ref(&file),
             );
             file.set_path(strings.into_iter().next().unwrap());
-            for base_dir in [Some(&directory), None] {
-                let mut buf = Vec::new();
-                let mut mmap = SearchMaps::default();
-                let actual = file
-                    .get_content_for_search(
-                        &mut buf,
-                        &mut mmap,
-                        store.as_arena_ptr(),
-                        root.path(),
-                        &budget,
-                        base_dir,
-                        budget.max_file_size,
-                        false,
-                    )
+            let mut reader =
+                SearchFiles::new(root.path(), &budget, 1, budget.max_file_size, false, true);
+            for use_dir in [true, false] {
+                if !use_dir {
+                    reader.base_dir = None;
+                }
+                let mut scratch = SearchBuffer::default();
+                let actual = reader
+                    .read(&file, store.as_arena_ptr(), &mut scratch)
                     .unwrap();
                 assert_eq!(actual, contents);
                 assert_eq!(budget.cached_count.load(Ordering::Relaxed), 0);
@@ -1139,7 +1314,7 @@ mod content_cache_budget_tests {
         let budget = ContentCacheBudget::with_max_files(0);
         assert_eq!(budget.max_files, 0);
         assert!(budget.is_exhausted());
-        // temporary-mmap grep is gated on max_file_size, which must survive
+        // uncached grep is gated on max_file_size, which must survive
         assert_eq!(budget.max_file_size, MAX_FFFILE_SIZE);
         assert!(budget.max_bytes > 0);
     }

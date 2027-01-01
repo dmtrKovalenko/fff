@@ -1,10 +1,13 @@
+mod support;
+
 use std::fs;
 use std::path::Path;
 use tempfile::TempDir;
 
+use fff_search::FilePickerOptions;
 use fff_search::file_picker::FilePicker;
 use fff_search::grep::{Casing, GrepMode, GrepSearchOptions, parse_grep_query};
-use fff_search::{FilePickerOptions, SharedFilePicker, SharedFrecency};
+use support::indexed_picker;
 
 /// Build a batch of test files and return a FilePicker with them indexed.
 fn create_picker(base: &Path, specs: &[(&str, &str)]) -> FilePicker {
@@ -26,63 +29,24 @@ fn create_picker(base: &Path, specs: &[(&str, &str)]) -> FilePicker {
     picker
 }
 
-/// Shorthand to build default options for plain text mode.
 fn plain_opts() -> GrepSearchOptions {
     GrepSearchOptions {
-        max_file_size: 10 * 1024 * 1024,
-        max_matches_per_file: 200,
-        smart_case: true,
-        casing: None,
-        file_offset: 0,
         page_limit: 200,
-        mode: GrepMode::PlainText,
-        time_budget_ms: 0,
-        enforce_time_budget: false,
-        before_context: 0,
-        after_context: 0,
-        classify_definitions: Default::default(),
-        trim_whitespace: false,
-        abort_signal: None,
+        ..Default::default()
     }
 }
 
-/// Shorthand to build default options for regex mode.
 fn regex_opts() -> GrepSearchOptions {
     GrepSearchOptions {
-        max_file_size: 10 * 1024 * 1024,
-        max_matches_per_file: 200,
-        smart_case: true,
-        casing: None,
-        file_offset: 0,
-        page_limit: 200,
         mode: GrepMode::Regex,
-        time_budget_ms: 0,
-        enforce_time_budget: false,
-        before_context: 0,
-        after_context: 0,
-        classify_definitions: Default::default(),
-        trim_whitespace: false,
-        abort_signal: None,
+        ..plain_opts()
     }
 }
 
-/// Shorthand to build default options for fuzzy mode.
 fn fuzzy_opts() -> GrepSearchOptions {
     GrepSearchOptions {
-        max_file_size: 10 * 1024 * 1024,
-        max_matches_per_file: 200,
-        smart_case: true,
-        casing: None,
-        file_offset: 0,
-        page_limit: 200,
         mode: GrepMode::Fuzzy,
-        time_budget_ms: 0,
-        enforce_time_budget: false,
-        before_context: 0,
-        after_context: 0,
-        classify_definitions: Default::default(),
-        trim_whitespace: false,
-        abort_signal: None,
+        ..plain_opts()
     }
 }
 
@@ -331,7 +295,7 @@ fn binary_payload_after_long_ascii_header_is_detected() {
     fs::write(base.join("header.txt"), &content).unwrap();
     fs::write(base.join("plain.txt"), b"match this text\n").unwrap();
 
-    let shared_picker = indexed_picker(base);
+    let (shared_picker, _) = indexed_picker(base, false);
 
     let guard = shared_picker.read().unwrap();
     let picker = guard.as_ref().unwrap();
@@ -370,7 +334,7 @@ fn unknown_extension_binary_added_after_scan_is_reclassified() {
     // Seed one tracked text file so the initial scan has something to work with.
     fs::write(base.join("seed.txt"), b"seed\n").unwrap();
 
-    let shared_picker = indexed_picker(base);
+    let (shared_picker, _) = indexed_picker(base, false);
 
     // Drop the file on disk after indexing finished, then announce it through
     // the watcher entry point. `.codex` is intentionally not in the extension
@@ -402,57 +366,39 @@ fn unknown_extension_binary_added_after_scan_is_reclassified() {
 }
 
 #[test]
-fn text_file_modified_to_binary_is_reclassified() {
-    // A file that started life as text and later got rewritten with NUL bytes
-    // (e.g. a generator overwrote a .log) must lose its text classification.
-
+fn same_size_rewrites_reclassify_binary_content_and_invalidate_cached_text() {
     let tmp = TempDir::new().unwrap();
-    let base = tmp.path();
+    let path = tmp.path().join("notes.txt");
+    fs::write(&path, b"hello world\n").unwrap();
+    let modified = fs::metadata(&path).unwrap().modified().unwrap();
+    let (shared, _) = indexed_picker(tmp.path(), false);
+    let mut guard = shared.write().unwrap();
+    let picker = guard.as_mut().unwrap();
+    let hits = |picker: &FilePicker, word: &str| {
+        picker
+            .grep(&parse_grep_query(word), &plain_opts())
+            .matches
+            .len()
+    };
+    let rewrite = |bytes: &[u8; 12]| {
+        fs::write(&path, bytes).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+    };
 
-    // Start as plain text with a known extension.
-    fs::write(base.join("notes.txt"), b"hello world\n").unwrap();
+    assert_eq!(hits(picker, "world"), 1);
+    rewrite(b"hello\0world\n");
+    assert!(picker.handle_create_or_modify(&path).unwrap().is_binary());
+    assert_eq!(hits(picker, "world"), 0);
 
-    let shared_picker = indexed_picker(base);
-
-    // Sanity: it's text right now.
-    {
-        let guard = shared_picker.read().unwrap();
-        let picker = guard.as_ref().unwrap();
-        let is_text = picker
-            .get_files()
-            .iter()
-            .any(|f| f.relative_path(picker).contains("notes.txt") && !f.is_binary());
-        assert!(is_text, "notes.txt should start as text");
-    }
-
-    // Overwrite with binary content and replay through the watcher entry point.
-    // Bump mtime so update_metadata records it as a real change.
-    std::thread::sleep(std::time::Duration::from_secs(1));
-    let mut payload = b"header text\n".to_vec();
-    payload.extend(std::iter::repeat_n(0u8, 256));
-    fs::write(base.join("notes.txt"), &payload).unwrap();
-
-    {
-        let mut guard = shared_picker.write().unwrap();
-        let picker = guard.as_mut().unwrap();
-        assert!(
-            picker
-                .handle_create_or_modify(base.join("notes.txt"))
-                .is_some(),
-            "handle_create_or_modify must succeed for the modify case"
-        );
-    }
-
-    let guard = shared_picker.read().unwrap();
-    let picker = guard.as_ref().unwrap();
-    let now_binary = picker
-        .get_files()
-        .iter()
-        .any(|f| f.relative_path(picker).contains("notes.txt") && f.is_binary());
-    assert!(
-        now_binary,
-        "notes.txt must flip to binary after being overwritten with NULs"
-    );
+    rewrite(b"hello again\n");
+    assert!(!picker.handle_create_or_modify(&path).unwrap().is_binary());
+    assert_eq!(hits(picker, "again"), 1);
+    assert_eq!(hits(picker, "world"), 0);
 }
 
 #[test]
@@ -477,7 +423,7 @@ fn large_unknown_extension_binary_is_classified_at_scan_time() {
     fs::write(base.join("codex_view"), &blob).unwrap();
     fs::write(base.join("plain.txt"), b"match this text\n").unwrap();
 
-    let shared_picker = indexed_picker(base);
+    let (shared_picker, _) = indexed_picker(base, false);
 
     let guard = shared_picker.read().unwrap();
     let picker = guard.as_ref().unwrap();
@@ -529,7 +475,7 @@ fn large_binary_with_nuls_past_header_is_classified() {
     fs::write(base.join("late_nul.dat"), &blob).unwrap();
     fs::write(base.join("plain.txt"), b"match this text\n").unwrap();
 
-    let shared_picker = indexed_picker(base);
+    let (shared_picker, _) = indexed_picker(base, false);
 
     let guard = shared_picker.read().unwrap();
     let picker = guard.as_ref().unwrap();
@@ -1840,33 +1786,4 @@ fn multi_grep_casing_insensitive_and_sensitive() {
             .len(),
         3
     );
-}
-
-fn indexed_picker(base: &Path) -> SharedFilePicker {
-    let picker = SharedFilePicker::default();
-    FilePicker::new_with_shared_state(
-        picker.clone(),
-        SharedFrecency::default(),
-        FilePickerOptions {
-            base_path: base.to_string_lossy().into_owned(),
-            enable_mmap_cache: false,
-            enable_content_indexing: true,
-            mode: fff_search::file_picker::FFFMode::Neovim,
-            watch: false,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    // Large-file binary detection can finish after the bigram index is published.
-    assert!(picker.wait_for_indexing_complete(std::time::Duration::from_secs(15)));
-    assert!(
-        picker
-            .read()
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .bigram_index()
-            .is_some()
-    );
-    picker
 }

@@ -2,12 +2,12 @@ use super::prefilter::prefilter_with_filepath_retry;
 use super::regex::{RegexMatcher, RegexSink, build_regex};
 use super::sink::{SinkState, debug_assert_newline_terminator, strip_line_terminators};
 use super::types::{GrepMatch, GrepMode, GrepResult, GrepSearchOptions};
+use crate::file_picker::FilePicker;
 use crate::index::{
-    BigramFilter, BigramOverlay, bigram_boundary, fuzzy_candidates, literal_candidates,
-    regex_candidates,
+    BigramOverlay, bigram_boundary, fuzzy_candidates, literal_candidates, regex_candidates,
 };
 use crate::simd_string_utils::memmem;
-use crate::types::{ContentCacheBudget, FileItem, SearchMaps};
+use crate::types::{FileItem, SearchBuffer, SearchFiles};
 use fff_grep::{
     Searcher, SearcherBuilder, Sink, SinkMatch,
     matcher::{Match, Matcher, NoError},
@@ -15,7 +15,6 @@ use fff_grep::{
 use fff_query_parser::{FFFQuery, GrepConfig, QueryParser};
 use rayon::prelude::*;
 use smallvec::SmallVec;
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tracing::Level;
 
@@ -187,38 +186,13 @@ impl Sink for PlainTextSink<'_> {
     }
 }
 
-/// Perform a grep search across all indexed files.
-///
-/// When `query` is empty, returns git-modified/untracked files sorted by
-/// frecency for the "welcome state" UI.
-#[tracing::instrument(skip_all, fields(file_count = files.len()))]
-#[allow(clippy::too_many_arguments)]
+#[tracing::instrument(skip_all, fields(file_count = ctx.picker.get_files().len()))]
 pub(crate) fn grep_search<'a>(
-    files: &'a [FileItem],
-    total_files: usize,
+    ctx: GrepContext<'a, '_>,
     query: &FFFQuery<'_>,
     options: &GrepSearchOptions,
-    budget: &ContentCacheBudget,
-    bigram_index: Option<&BigramFilter>,
-    bigram_overlay: Option<&BigramOverlay>,
-    abort_signal: &AtomicBool,
-    base_path: &Path,
-    follow_symlinks: bool,
-    arenas: crate::index::layers::LayerArenas,
 ) -> GrepResult<'a> {
-    let result = grep_search_parsed(
-        files,
-        total_files,
-        query,
-        options,
-        budget,
-        bigram_index,
-        bigram_overlay,
-        abort_signal,
-        base_path,
-        follow_symlinks,
-        arenas,
-    );
+    let result = grep_search_parsed(ctx, query, options);
 
     // Constraint parsing can swallow tokens the user meant literally (e.g. `!=`
     // becoming an exclusion). If the constrained search scanned everything and
@@ -230,7 +204,7 @@ pub(crate) fn grep_search<'a>(
         || query.constraints.is_empty()
         || options.mode == GrepMode::Regex
         || options.classify_definitions == super::DefinitionMode::DefinitionOnly
-        || abort_signal.load(Ordering::Relaxed)
+        || ctx.abort_signal.load(Ordering::Relaxed)
     {
         return result;
     }
@@ -243,19 +217,7 @@ pub(crate) fn grep_search<'a>(
             classify_definitions: Default::default(),
             ..options.clone()
         };
-        let unfiltered = grep_search_parsed(
-            files,
-            total_files,
-            query,
-            &probe,
-            budget,
-            bigram_index,
-            bigram_overlay,
-            abort_signal,
-            base_path,
-            follow_symlinks,
-            arenas,
-        );
+        let unfiltered = grep_search_parsed(ctx, query, &probe);
         if !unfiltered.matches.is_empty() || unfiltered.next_file_offset != 0 {
             return result;
         }
@@ -283,19 +245,7 @@ pub(crate) fn grep_search<'a>(
         location: None,
     };
 
-    let mut fallback = grep_search_parsed(
-        files,
-        total_files,
-        &literal_query,
-        options,
-        budget,
-        bigram_index,
-        bigram_overlay,
-        abort_signal,
-        base_path,
-        follow_symlinks,
-        arenas,
-    );
+    let mut fallback = grep_search_parsed(ctx, &literal_query, options);
 
     if fallback.matches.is_empty() {
         result
@@ -305,20 +255,16 @@ pub(crate) fn grep_search<'a>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn grep_search_parsed<'a>(
-    files: &'a [FileItem],
-    total_files: usize,
+    ctx: GrepContext<'a, '_>,
     query: &FFFQuery<'_>,
     options: &GrepSearchOptions,
-    budget: &ContentCacheBudget,
-    bigram_index: Option<&BigramFilter>,
-    bigram_overlay: Option<&BigramOverlay>,
-    abort_signal: &AtomicBool,
-    base_path: &Path,
-    follow_symlinks: bool,
-    arenas: crate::index::layers::LayerArenas,
 ) -> GrepResult<'a> {
+    let files = ctx.picker.get_files();
+    let total_files = ctx.picker.live_file_count();
+    let arenas = ctx.arenas;
+    let bigram_index = ctx.picker.bigram_index();
+    let bigram_overlay = ctx.overlay;
     let constraints_from_query = &query.constraints[..];
 
     let grep_text = extract_grep_text(query);
@@ -354,14 +300,9 @@ fn grep_search_parsed<'a>(
                 &grep_text,
                 &mut files_to_search,
                 options,
-                total_files,
+                ctx,
                 filtered_file_count,
                 case_insensitive,
-                budget,
-                abort_signal,
-                base_path,
-                follow_symlinks,
-                arenas,
             );
         }
         GrepMode::Regex => build_regex(&grep_text, casing)
@@ -434,16 +375,9 @@ fn grep_search_parsed<'a>(
     let mut result = perform_grep(
         &mut files_to_search,
         options,
-        &GrepContext {
-            total_files,
-            filtered_file_count,
-            budget,
-            base_path,
-            follow_symlinks,
-            arenas,
-            prefilter: should_prefilter.then_some(&finder),
-            abort_signal,
-        },
+        ctx,
+        filtered_file_count,
+        should_prefilter.then_some(&finder),
         // The single sink-selection point: every mode's matcher/sink pairing
         // is decided here based on the compiled pattern.
         |file: &FileItem, file_bytes: &[u8], max_matches: usize| {
@@ -554,21 +488,23 @@ fn extract_grep_text(query: &FFFQuery<'_>) -> String {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct GrepContext<'a, 'b> {
-    pub(super) total_files: usize,
-    pub(super) filtered_file_count: usize,
-    pub(super) budget: &'a ContentCacheBudget,
-    pub(super) base_path: &'a Path,
-    pub(super) follow_symlinks: bool,
-    pub(super) arenas: crate::index::layers::LayerArenas,
-    pub(super) prefilter: Option<&'a NeedleFinder<'b>>,
-    pub(super) abort_signal: &'a AtomicBool,
+pub(crate) struct GrepContext<'a, 'b> {
+    pub(crate) picker: &'a FilePicker,
+    pub(crate) arenas: crate::index::layers::LayerArenas,
+    pub(crate) overlay: Option<&'b BigramOverlay>,
+    pub(crate) abort_signal: &'b AtomicBool,
 }
 
-impl GrepContext<'_, '_> {
-    #[inline]
-    fn arena_for_file(&self, file: &FileItem) -> crate::simd_path::ArenaPtr {
-        self.arenas.get(file.layer_id())
+impl<'a> GrepContext<'a, '_> {
+    pub(super) fn reader(self, file_count: usize, limit: u64) -> SearchFiles<'a> {
+        SearchFiles::new(
+            self.picker.base_path(),
+            self.picker.cache_budget(),
+            file_count,
+            limit,
+            self.picker.follows_symlinks(),
+            self.picker.is_watcher_ready(),
+        )
     }
 }
 
@@ -580,7 +516,9 @@ impl GrepContext<'_, '_> {
 pub(super) fn perform_grep<'a, F>(
     files_to_search: &mut super::prefilter::RankedFiles<'a>,
     options: &GrepSearchOptions,
-    ctx: &GrepContext<'_, '_>,
+    ctx: GrepContext<'a, '_>,
+    filtered_file_count: usize,
+    prefilter: Option<&NeedleFinder<'_>>,
     search_file: F,
 ) -> GrepResult<'a>
 where
@@ -593,10 +531,8 @@ where
     };
 
     let search_start = std::time::Instant::now();
-    #[cfg(unix)]
-    let base_dir = std::fs::File::open(ctx.base_path).ok();
-    #[cfg(not(unix))]
-    let base_dir = None;
+    let total_files = ctx.picker.live_file_count();
+    let reader = ctx.reader(files_to_search.len(), options.max_file_size);
     let page_limit = options.page_limit;
     // Lowest index an abort skipped; everything below it was searched, so it is
     // the resume point for the next page. usize::MAX means no abort happened.
@@ -611,7 +547,7 @@ where
     // Grow empty batches to avoid repeated barriers. A strong prefilter caps
     // growth low (bounds over-scan past a filled page) and resets on a match.
     let base_chunk = rayon::current_num_threads() * 4;
-    let prefilter_strong = ctx.total_files > 0 && files_to_search.len() * 2 < ctx.total_files;
+    let prefilter_strong = total_files > 0 && files_to_search.len() * 2 < total_files;
     let max_chunk = if prefilter_strong {
         base_chunk * 8
     } else {
@@ -633,11 +569,8 @@ where
             .par_iter()
             .enumerate()
             .map_init(
-                // tested it out a few times, this is just fine for rayon worker in this specific
-                // case it doesn't reallocate this many times and it is actually faster than using
-                // scoped threads with a predefined local scratch buffers because of spawn cost
-                || (Vec::with_capacity(64 * 1024), SearchMaps::default(), false),
-                |(buf, mmap_slot, aborted), (local_idx, file)| {
+                || (SearchBuffer::default(), false),
+                |(scratch, aborted), (local_idx, file)| {
                     // check the clock on every 8th file only; `aborted` latches for the
                     // rest of this worker's range. File 0 is never skipped so a page
                     // always consumes at least one file (cursor 0 means "done").
@@ -651,21 +584,12 @@ where
                         return None;
                     }
 
-                    let content = file.get_content_for_search(
-                        buf,
-                        mmap_slot,
-                        ctx.arena_for_file(file),
-                        ctx.base_path,
-                        ctx.budget,
-                        base_dir.as_ref(),
-                        options.max_file_size,
-                        ctx.follow_symlinks,
-                    )?;
+                    let content = reader.read(file, ctx.arenas.get(file.layer_id()), scratch)?;
 
                     // Fast whole-file memmem check before entering the
                     // grep-searcher machinery. Skips Vec alloc, Searcher
                     // setup, and line-splitting for files that can't match.
-                    if let Some(pf) = ctx.prefilter
+                    if let Some(pf) = prefilter
                         && pf.find(content).is_none()
                     {
                         return None;
@@ -680,7 +604,7 @@ where
                     Some((idx, *file, file_matches))
                 },
             )
-            .flatten()
+            .flatten_iter()
             .collect();
 
         chunk_size = if prefilter_strong && !chunk_results.is_empty() {
@@ -743,8 +667,8 @@ where
         files_with_matches: result_files.len(),
         files: result_files,
         total_files_searched: files_consumed,
-        total_files: ctx.total_files,
-        filtered_file_count: ctx.filtered_file_count,
+        total_files,
+        filtered_file_count,
         next_file_offset,
         regex_fallback_error: None,
         literal_fallback: false,
@@ -755,6 +679,7 @@ where
 mod tests {
     use super::*;
     use crate::grep::DefinitionMode;
+    use std::path::Path;
 
     #[test]
     fn sinks_stop_when_the_retained_match_limit_is_reached() {

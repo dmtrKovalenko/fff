@@ -289,7 +289,7 @@ impl ScanJob {
         }
 
         if let Some(snapshot) = snapshot {
-            Self::run_post_scan(&shared_picker, &signals, &config, &snapshot, previous);
+            Self::run_post_scan(&shared_picker, &signals, &config, snapshot, previous);
         }
 
         // 5. Install filesystem watcher (initial scan only).
@@ -345,24 +345,21 @@ impl ScanJob {
         shared_picker: &SharedFilePicker,
         signals: &ScanSignals,
         config: &ScanConfig,
-        snapshot: &PostScanSnapshot,
+        mut snapshot: PostScanSnapshot,
         previous: FileSync,
     ) {
-        let Some((mut files, known_text)) = shared_picker.read().ok().and_then(|guard| {
-            let picker = guard.as_ref().filter(|picker| signals.owns(picker))?;
-            Some((picker.scan_files(), picker.unchanged_text_files(&previous)))
-        }) else {
+        if signals.cancelled.load(Ordering::Acquire) {
             return;
-        };
-
-        drop(previous);
+        }
         let arena = snapshot.arena.as_arena_ptr();
         let split = if config.content_indexing {
             snapshot.indexable_count
         } else {
             0
         };
-        let (indexable, rest) = files.split_at_mut(split);
+        let (indexable, rest) = snapshot.files.split_at_mut(split);
+        previous.skip_unchanged_text(rest, arena);
+        drop(previous);
         if config.content_indexing {
             let pool = indexing_pool();
             let index = build_bigram_index(
@@ -381,18 +378,10 @@ impl ScanJob {
                 mark_binaries(picker, binaries);
                 picker.set_bigram_index(index);
             }
-            crate::index::release_thread_buffers(pool);
             crate::file_picker::hint_allocator_collect(pool);
         }
 
-        sniff_binary_for_non_indexable(
-            rest,
-            split,
-            &known_text,
-            &snapshot.base_path,
-            arena,
-            &signals.cancelled,
-        );
+        sniff_binary_for_non_indexable(rest, &snapshot.base_path, arena, &signals.cancelled);
         let binaries = detected_binaries(rest, split);
         if !binaries.is_empty()
             && let Ok(guard) = shared_picker.read()
@@ -608,7 +597,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn restored_index_checks_target_files_before_indexing() {
-        use std::os::unix::ffi::OsStrExt;
+        use nix::{sys::stat::Mode, unistd::mkfifo};
         let source = tempfile::tempdir().unwrap();
         let target = tempfile::tempdir().unwrap();
         for name in ["fifo", "link", "grown", "large", "empty"] {
@@ -623,9 +612,7 @@ mod tests {
         let snapshot = LayerSnapshot::load(saved).unwrap();
         let shared = SharedFilePicker::default();
         *shared.write().unwrap() = Some(collected(target.path()));
-        let fifo =
-            std::ffi::CString::new(target.path().join("fifo").as_os_str().as_bytes()).unwrap();
-        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        mkfifo(&target.path().join("fifo"), Mode::S_IRUSR | Mode::S_IWUSR).unwrap();
         let outside = source.path().join("outside");
         std::fs::write(&outside, "restore_needle").unwrap();
         std::os::unix::fs::symlink(outside, target.path().join("link")).unwrap();
@@ -706,17 +693,14 @@ mod tests {
         let path = root.path().join("data.unknown");
         std::fs::write(&path, b"nul\0").unwrap();
         let mut picker = collected(root.path());
-        let snapshot = picker.post_scan_snapshot().unwrap();
-        let mut files = picker.scan_files();
+        let mut snapshot = picker.post_scan_snapshot().unwrap();
         sniff_binary_for_non_indexable(
-            &mut files,
-            0,
-            &[],
+            &mut snapshot.files,
             root.path(),
             snapshot.arena.as_arena_ptr(),
             &AtomicBool::new(false),
         );
-        let binaries = detected_binaries(&files, 0);
+        let binaries = detected_binaries(&snapshot.files, 0);
         assert_eq!(binaries, [0]);
 
         // Same-size writes can also share the same modification timestamp.
@@ -797,8 +781,7 @@ mod tests {
             enable_fs_root_scanning: false,
             enable_home_dir_scanning: false,
         };
-        ScanJob::run_post_scan(&shared, &signals, &config, &snapshot, FileSync::new());
-        drop(snapshot);
+        ScanJob::run_post_scan(&shared, &signals, &config, snapshot, FileSync::new());
         drop(old);
 
         let guard = shared.read().unwrap();

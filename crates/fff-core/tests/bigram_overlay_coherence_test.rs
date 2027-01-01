@@ -1,19 +1,4 @@
-//! Stress tests for the bigram overlay layer.
-//!
-//! These tests create a real git repository with many files, build the bigram
-//! index, then perform loops of creates / edits / deletes and verify that grep
-//! always returns correct results through the overlay. Finally, a git commit +
-//! rescan cycle verifies the index is rebuilt cleanly.
-//!
-//! # Known bugs exposed by these tests
-//!
-//! 1. **Overflow files invisible to grep** — `grep_search` only iterates
-//!    base-file bits from the bigram candidate bitset. Overflow files
-//!    (index >= base_count) are never included. `BigramOverlay::query_added`
-//!    exists but is dead code — never called from the grep path.
-//!    See: grep.rs lines ~1787-1855.
-
-mod overflow_frecency_segfault;
+mod support;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -21,11 +6,10 @@ use std::process::Command;
 use std::time::Duration;
 use tempfile::TempDir;
 
-use fff_search::file_picker::{FFFMode, FilePicker, FuzzySearchOptions};
+use fff_search::file_picker::{FilePicker, FuzzySearchOptions};
 use fff_search::grep::{GrepMode, GrepSearchOptions, parse_grep_query};
-use fff_search::{
-    FilePickerOptions, PaginationArgs, QueryParser, SharedFilePicker, SharedFrecency,
-};
+use fff_search::{PaginationArgs, QueryParser};
+use support::indexed_picker;
 
 /// Stress test: 200 base files, 3 rounds of edits + deletes. New files
 /// are tracked but NOT verified via grep (see Group 3 for that bug).
@@ -37,8 +21,7 @@ fn bigram_overlay_coherence_stress_base_edits_and_deletes() {
     let initial_files = seed_realistic_repo(base);
     git_init_and_commit(base);
 
-    let (shared_picker, _shared_frecency) = make_picker(base);
-    wait_for_bigram(&shared_picker);
+    let (shared_picker, _) = indexed_picker(base, true);
 
     // Sanity: all 200 tokens findable.
     {
@@ -54,9 +37,6 @@ fn bigram_overlay_coherence_stress_base_edits_and_deletes() {
 
     let mut live_tokens: Vec<(String, String)> = initial_files.clone();
     let mut dead_tokens: Vec<String> = Vec::new();
-
-    // Sleep so mtime advances past the scan snapshot.
-    std::thread::sleep(Duration::from_millis(1100));
 
     for round in 0..3 {
         // -- DELETE: remove first 5 live base files --
@@ -116,8 +96,6 @@ fn bigram_overlay_coherence_stress_base_edits_and_deletes() {
             }
         }
     }
-
-    stop_picker(&shared_picker);
 }
 
 /// Simulate a long editing session: 10 rounds of edits to 20 base files.
@@ -132,10 +110,7 @@ fn bigram_overlay_coherence_long_session_incremental_edits() {
     let edits_per_file = 10;
     git_init_and_commit(base);
 
-    let (shared_picker, _shared_frecency) = make_picker(base);
-    wait_for_bigram(&shared_picker);
-
-    std::thread::sleep(Duration::from_millis(1100));
+    let (shared_picker, _) = indexed_picker(base, true);
 
     let mut latest_tokens: Vec<String> = repo_files[..file_count]
         .iter()
@@ -187,8 +162,6 @@ fn bigram_overlay_coherence_long_session_incremental_edits() {
             );
         }
     }
-
-    stop_picker(&shared_picker);
 }
 
 /// Resurrect tombstoned base files: delete then re-create with new content.
@@ -200,10 +173,7 @@ fn bigram_overlay_coherence_resurrect_tombstoned_file() {
     let repo_files = seed_realistic_repo(base);
     git_init_and_commit(base);
 
-    let (shared_picker, _shared_frecency) = make_picker(base);
-    wait_for_bigram(&shared_picker);
-
-    std::thread::sleep(Duration::from_millis(1100));
+    let (shared_picker, _) = indexed_picker(base, true);
 
     let (ref target_name, ref target_seed_token) = repo_files[3];
     let target_path = base.join(target_name);
@@ -243,8 +213,6 @@ fn bigram_overlay_coherence_resurrect_tombstoned_file() {
             "old token should not be findable after resurrect"
         );
     }
-
-    stop_picker(&shared_picker);
 }
 
 /// Prove the overlay is doing real work for base file modifications.
@@ -257,10 +225,7 @@ fn bigram_overlay_coherence_proves_contribution_for_modified_base() {
     let repo_files = seed_realistic_repo(base);
     git_init_and_commit(base);
 
-    let (shared_picker, _shared_frecency) = make_picker(base);
-    wait_for_bigram(&shared_picker);
-
-    std::thread::sleep(Duration::from_millis(1100));
+    let (shared_picker, _) = indexed_picker(base, true);
 
     // Pick the 2nd file from the realistic repo to modify.
     let (ref target_name, _) = repo_files[1];
@@ -287,8 +252,6 @@ fn bigram_overlay_coherence_proves_contribution_for_modified_base() {
         let with_overlay = grep_count(picker, unique);
         assert_eq!(with_overlay, 1, "overlay should find the new token");
     }
-
-    stop_picker(&shared_picker);
 }
 
 /// Rapidly create-then-delete the same base file path 10 times.
@@ -303,8 +266,7 @@ fn bigram_overlay_coherence_rapid_create_delete_same_base_path() {
     fs::write(base.join("volatile.rs"), "initial volatile content\n").unwrap();
     git_init_and_commit(base);
 
-    let (shared_picker, _shared_frecency) = make_picker(base);
-    wait_for_bigram(&shared_picker);
+    let (shared_picker, _) = indexed_picker(base, true);
 
     // Sanity: a token from the realistic repo is findable.
     {
@@ -316,8 +278,6 @@ fn bigram_overlay_coherence_rapid_create_delete_same_base_path() {
             "sanity: realistic repo token should be findable"
         );
     }
-
-    std::thread::sleep(Duration::from_millis(1100));
 
     let volatile_path = base.join("volatile.rs");
 
@@ -375,8 +335,6 @@ fn bigram_overlay_coherence_rapid_create_delete_same_base_path() {
             picker.handle_create_or_modify(&volatile_path);
         }
     }
-
-    stop_picker(&shared_picker);
 }
 
 /// New overflow files should be searchable via grep.
@@ -398,8 +356,7 @@ fn bigram_overlay_coherence_overflow_files_searchable_via_grep() {
     seed_realistic_repo(base);
     git_init_and_commit(base);
 
-    let (shared_picker, _shared_frecency) = make_picker(base);
-    wait_for_bigram(&shared_picker);
+    let (shared_picker, _) = indexed_picker(base, true);
 
     // Verify bigram index was built and is effective.
     {
@@ -414,8 +371,6 @@ fn bigram_overlay_coherence_overflow_files_searchable_via_grep() {
             "sanity: known content should be findable"
         );
     }
-
-    std::thread::sleep(Duration::from_millis(1100));
 
     // Add a new overflow file whose content has bigrams shared with
     // existing files (e.g., "SELECT" shares bigrams with group A files).
@@ -455,8 +410,6 @@ fn bigram_overlay_coherence_overflow_files_searchable_via_grep() {
              bigram prefiltering skips overflow files"
         );
     }
-
-    stop_picker(&shared_picker);
 }
 
 /// Mixed tombstones and overflow: delete base files AND add new ones.
@@ -469,10 +422,7 @@ fn bigram_overlay_coherence_mixed_tombstones_and_overflow() {
     let repo_files = seed_realistic_repo(base);
     git_init_and_commit(base);
 
-    let (shared_picker, _shared_frecency) = make_picker(base);
-    wait_for_bigram(&shared_picker);
-
-    std::thread::sleep(Duration::from_millis(1100));
+    let (shared_picker, _) = indexed_picker(base, true);
 
     // Delete first 15 base files.
     let deleted_tokens: Vec<String> = repo_files[..15]
@@ -529,8 +479,6 @@ fn bigram_overlay_coherence_mixed_tombstones_and_overflow() {
             );
         }
     }
-
-    stop_picker(&shared_picker);
 }
 
 #[test]
@@ -541,14 +489,11 @@ fn bigram_overlay_coherence_full_stress_loop_with_overflow() {
     let initial_files = seed_realistic_repo(base);
     git_init_and_commit(base);
 
-    let (shared_picker, _shared_frecency) = make_picker(base);
-    wait_for_bigram(&shared_picker);
+    let (shared_picker, _) = indexed_picker(base, true);
 
     let mut live_base: Vec<(String, String)> = initial_files;
     let mut live_overflow: Vec<(String, String)> = Vec::new();
     let mut dead_tokens: Vec<String> = Vec::new();
-
-    std::thread::sleep(Duration::from_millis(1100));
 
     for round in 0..3 {
         // -- DELETE 5 base files --
@@ -613,8 +558,6 @@ fn bigram_overlay_coherence_full_stress_loop_with_overflow() {
             }
         }
     }
-
-    stop_picker(&shared_picker);
 }
 
 /// Overflow files can be edited and deleted through the picker.
@@ -628,10 +571,7 @@ fn bigram_overlay_coherence_overflow_file_edit_and_delete() {
     seed_realistic_repo(base);
     git_init_and_commit(base);
 
-    let (shared_picker, _shared_frecency) = make_picker(base);
-    wait_for_bigram(&shared_picker);
-
-    std::thread::sleep(Duration::from_millis(1100));
+    let (shared_picker, _) = indexed_picker(base, true);
 
     // Add overflow files and track their paths.
     let mut overflow_files: Vec<(PathBuf, String)> = Vec::new();
@@ -697,8 +637,6 @@ fn bigram_overlay_coherence_overflow_file_edit_and_delete() {
             "should have 5 live overflow files after deleting 5"
         );
     }
-
-    stop_picker(&shared_picker);
 }
 
 // ===================================================================
@@ -721,10 +659,7 @@ fn bigram_overlay_coherence_rescan_after_git_commit() {
     let base_count = repo_files.len(); // 200
     git_init_and_commit(base);
 
-    let (shared_picker, shared_frecency) = make_picker(base);
-    wait_for_bigram(&shared_picker);
-
-    std::thread::sleep(Duration::from_millis(1100));
+    let (shared_picker, shared_frecency) = indexed_picker(base, true);
 
     // Edit 10 base files and add 5 new files.
     let mut edited_tokens = Vec::new();
@@ -808,8 +743,6 @@ fn bigram_overlay_coherence_rescan_after_git_commit() {
             );
         }
     }
-
-    stop_picker(&shared_picker);
 }
 
 // ===================================================================
@@ -826,10 +759,7 @@ fn bigram_overlay_coherence_full_lifecycle_seed_edit_commit_rescan_edit() {
     let repo_files = seed_realistic_repo(base);
     git_init_and_commit(base);
 
-    let (shared_picker, shared_frecency) = make_picker(base);
-    wait_for_bigram(&shared_picker);
-
-    std::thread::sleep(Duration::from_millis(1100));
+    let (shared_picker, shared_frecency) = indexed_picker(base, true);
 
     // -- Phase 1: Pre-commit overlay edits (base files only) --
     let mut phase1_tokens = Vec::new();
@@ -906,8 +836,6 @@ fn bigram_overlay_coherence_full_lifecycle_seed_edit_commit_rescan_edit() {
         }
     }
 
-    std::thread::sleep(Duration::from_millis(1100));
-
     // -- Phase 3: More overlay edits after rescan --
     let mut phase3_tokens = Vec::new();
     for (i, (name, _)) in repo_files[..5].iter().enumerate() {
@@ -951,8 +879,6 @@ fn bigram_overlay_coherence_full_lifecycle_seed_edit_commit_rescan_edit() {
             );
         }
     }
-
-    stop_picker(&shared_picker);
 }
 
 // ===================================================================
@@ -968,8 +894,7 @@ fn bigram_overlay_coherence_nested_directory_edits() {
     let repo_files = seed_realistic_repo(base);
     git_init_and_commit(base);
 
-    let (shared_picker, _shared_frecency) = make_picker(base);
-    wait_for_bigram(&shared_picker);
+    let (shared_picker, _) = indexed_picker(base, true);
 
     // Verify all initial tokens findable.
     {
@@ -982,8 +907,6 @@ fn bigram_overlay_coherence_nested_directory_edits() {
             );
         }
     }
-
-    std::thread::sleep(Duration::from_millis(1100));
 
     // Edit one file from each subdir group (the realistic repo rotates
     // through 8 subdirs, so indices 0,1,2,...,7 cover all dirs).
@@ -1009,8 +932,6 @@ fn bigram_overlay_coherence_nested_directory_edits() {
             );
         }
     }
-
-    stop_picker(&shared_picker);
 }
 
 // ===================================================================
@@ -1059,8 +980,7 @@ fn bigram_overlay_coherence_fuzzy_search_base_overflow_and_deleted() {
 
     git_init_and_commit(base);
 
-    let (shared_picker, _shared_frecency) = make_picker(base);
-    wait_for_bigram(&shared_picker);
+    let (shared_picker, _) = indexed_picker(base, true);
 
     // Fuzzy search for "controller" -- should find both controller files.
     {
@@ -1080,8 +1000,6 @@ fn bigram_overlay_coherence_fuzzy_search_base_overflow_and_deleted() {
             "should find controller_user.rs"
         );
     }
-
-    std::thread::sleep(Duration::from_millis(1100));
 
     // Delete controller_user.rs (tombstone).
     let user_path = base.join("controller_user.rs");
@@ -1129,8 +1047,6 @@ fn bigram_overlay_coherence_fuzzy_search_base_overflow_and_deleted() {
             "base file controller_auth.rs should still be in fuzzy results"
         );
     }
-
-    stop_picker(&shared_picker);
 }
 
 /// Fuzzy search works after rescan: base files + committed new files all
@@ -1149,10 +1065,7 @@ fn bigram_overlay_coherence_fuzzy_search_after_rescan() {
 
     git_init_and_commit(base);
 
-    let (shared_picker, shared_frecency) = make_picker(base);
-    wait_for_bigram(&shared_picker);
-
-    std::thread::sleep(Duration::from_millis(1100));
+    let (shared_picker, shared_frecency) = indexed_picker(base, true);
 
     // Add a new file and delete an existing one.
     fs::write(base.join("router_grpc.rs"), "grpc router\n").unwrap();
@@ -1199,8 +1112,6 @@ fn bigram_overlay_coherence_fuzzy_search_after_rescan() {
             "deleted router_web.rs should not be in results"
         );
     }
-
-    stop_picker(&shared_picker);
 }
 
 /// Combined: fuzzy search + grep on the same overlay state. Exercises
@@ -1213,10 +1124,7 @@ fn bigram_overlay_coherence_fuzzy_and_grep_combined() {
     let repo_files = seed_realistic_repo(base);
     git_init_and_commit(base);
 
-    let (shared_picker, _shared_frecency) = make_picker(base);
-    wait_for_bigram(&shared_picker);
-
-    std::thread::sleep(Duration::from_millis(1100));
+    let (shared_picker, _) = indexed_picker(base, true);
 
     // Edit a base file.
     let (ref edit_name, ref _edit_old_token) = repo_files[5];
@@ -1293,66 +1201,18 @@ fn bigram_overlay_coherence_fuzzy_and_grep_combined() {
             "fuzzy should find edited file by name"
         );
     }
-
-    stop_picker(&shared_picker);
 }
 
 fn grep_opts() -> GrepSearchOptions {
     GrepSearchOptions {
-        max_file_size: 10 * 1024 * 1024,
-        max_matches_per_file: 200,
-        smart_case: true,
-        casing: None,
-        file_offset: 0,
         page_limit: 500,
-        mode: GrepMode::PlainText,
-        time_budget_ms: 0,
-        enforce_time_budget: false,
-        before_context: 0,
-        after_context: 0,
-        classify_definitions: Default::default(),
-        trim_whitespace: false,
-        abort_signal: None,
+        ..Default::default()
     }
 }
 
 fn grep_count(picker: &FilePicker, query: &str) -> usize {
     let parsed = parse_grep_query(query);
     picker.grep(&parsed, &grep_opts()).matches.len()
-}
-
-/// Wait for scanning to finish (no bigram requirement).
-/// Use after `trigger_rescan` which replaces sync_data but does not
-/// rebuild the bigram index.
-fn wait_for_bigram(shared_picker: &SharedFilePicker) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        std::thread::sleep(Duration::from_millis(50));
-        let ready = shared_picker
-            .read()
-            .ok()
-            .map(|guard| {
-                guard
-                    .as_ref()
-                    .is_some_and(|p| !p.is_scan_active() && p.bigram_index().is_some())
-            })
-            .unwrap_or(false);
-        if ready {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "Timed out waiting for bigram build"
-        );
-    }
-}
-
-fn stop_picker(shared_picker: &SharedFilePicker) {
-    if let Ok(mut guard) = shared_picker.write()
-        && let Some(ref mut picker) = *guard
-    {
-        picker.stop_background_monitor();
-    }
 }
 
 fn git_run(dir: &Path, args: &[&str]) {
@@ -1382,27 +1242,6 @@ fn git_init_and_commit(dir: &Path) {
 fn git_add_and_commit(dir: &Path, msg: &str) {
     git_run(dir, &["add", "-A"]);
     git_run(dir, &["commit", "-m", msg]);
-}
-
-fn make_picker(base: &Path) -> (SharedFilePicker, SharedFrecency) {
-    let shared_picker = SharedFilePicker::default();
-    let shared_frecency = SharedFrecency::default();
-
-    FilePicker::new_with_shared_state(
-        shared_picker.clone(),
-        shared_frecency.clone(),
-        FilePickerOptions {
-            base_path: base.to_string_lossy().to_string(),
-            enable_mmap_cache: true,
-            enable_content_indexing: true,
-            mode: FFFMode::Neovim,
-            watch: false, // we drive events manually
-            ..Default::default()
-        },
-    )
-    .expect("Failed to create FilePicker");
-
-    (shared_picker, shared_frecency)
 }
 
 /// Generate a file with a unique token embedded.
@@ -1581,8 +1420,7 @@ fn bigram_overlay_coherence_fuzzy_grep_finds_overflow_files() {
     seed_realistic_repo(base);
     git_init_and_commit(base);
 
-    let (shared_picker, _shared_frecency) = make_picker(base);
-    wait_for_bigram(&shared_picker);
+    let (shared_picker, _) = indexed_picker(base, true);
 
     {
         let guard = shared_picker.read().unwrap();
@@ -1598,8 +1436,6 @@ fn bigram_overlay_coherence_fuzzy_grep_finds_overflow_files() {
             idx.columns_used()
         );
     }
-
-    std::thread::sleep(Duration::from_millis(1100));
 
     // Add overflow file using "graphics" vocabulary -- its bigrams ("vertex",
     // "shader", etc.) appear in ~25% of base files, so the prefilter will
@@ -1645,6 +1481,4 @@ fn bigram_overlay_coherence_fuzzy_grep_finds_overflow_files() {
              candidate bitset length"
         );
     }
-
-    stop_picker(&shared_picker);
 }

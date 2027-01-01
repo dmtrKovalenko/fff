@@ -107,8 +107,8 @@ pub(crate) struct Args {
     full_parallel_indexing: bool,
 
     /// Maximum number of files whose content is kept persistently in memory.
-    /// Files beyond this limit are still searchable via temporary mmaps that
-    /// are released after each grep. `0` disables persistent caching entirely.
+    /// Files beyond this limit remain searchable through reusable read buffers.
+    /// `0` disables persistent caching entirely.
     /// Unset: auto-sized from the scanned file count.
     /// Also settable via the FFF_MAX_CACHED_FILES environment variable.
     #[arg(long = "max-cached-files", env = "FFF_MAX_CACHED_FILES")]

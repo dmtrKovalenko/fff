@@ -114,6 +114,9 @@ dunce = { workspace = true }
 signal-hook-registry = { workspace = true }
 rustix = { version = "1", features = ["fs"] }
 
+[target.'cfg(unix)'.dev-dependencies]
+nix = { version = "0.31", features = ["fs"] }
+
 [dev-dependencies]
 git2 = { workspace = true }
 criterion = { version = "0.5", features = ["html_reports"] }

@@ -1,5 +1,5 @@
 /// Largest file whose full content fff will touch: the default grep read cap
-/// (`GrepSearchOptions::max_file_size`) and the content-cache mmap cap
+/// (`GrepSearchOptions::max_file_size`) and the content-cache cap
 /// (`ContentCacheBudget::max_file_size`). Binary detection also streams up to
 /// this far so nothing grep would read is left unclassified.
 pub const MAX_FFFILE_SIZE: u64 = 10 * 1024 * 1024;
@@ -8,11 +8,10 @@ pub const MAX_FFFILE_SIZE: u64 = 10 * 1024 * 1024;
 /// big probability it will only bloat the available bigrams and will anyway pop ut from the prefilter
 pub const MAX_INDEXABLE_FILE_SIZE: usize = 2 * 1024 * 1024;
 
-/// Total bytes the persistent content mmap cache may hold for a small repo.
+/// Total bytes the persistent content cache may hold for a small repo.
 pub const MAX_CACHED_CONTENT_BYTES: u64 = 512 * 1024 * 1024;
 
-/// Files below one page waste the remainder when mmapped, so the cache skips
-/// them and falls back to chunked reads. Unused on Windows (no content cache)
+/// Legacy minimum mapped size, retained for Rust callers.
 #[cfg(all(not(target_os = "windows"), target_arch = "aarch64"))]
 pub const MMAP_THRESHOLD: u64 = 16 * 1024;
 #[cfg(all(not(target_os = "windows"), not(target_arch = "aarch64")))]
@@ -31,10 +30,7 @@ pub const RESCAN_MIN_INTERVAL_LARGE_INDEX: std::time::Duration =
 /// Live-file count at which [`RESCAN_MIN_INTERVAL_LARGE_INDEX`] takes over.
 pub const LARGE_INDEX_FILE_COUNT: usize = 1_000_000;
 
-/// Fresh-mmap threshold: files at or above this size get mmapped directly on
-/// cache miss instead of chunked reads into Vec. Empirically tuned per-platform.
-/// Only referenced on Unix; Windows uses the `std::fs::read` fallback so this
-/// constant is gated to non-Windows targets to keep `-D unused-imports` happy.
+/// Move large read buffers into the cache to avoid a second full-size allocation.
 #[cfg(target_os = "macos")]
 pub const FRESH_MMAP_THRESHOLD: u64 = 1024 * 1024;
 #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]

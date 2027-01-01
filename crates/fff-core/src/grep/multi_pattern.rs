@@ -2,16 +2,14 @@ use super::grep::{GrepContext, perform_grep};
 use super::prefilter::prefilter_files;
 use super::sink::{SinkState, debug_assert_newline_terminator, strip_line_terminators};
 use super::types::{GrepResult, GrepSearchOptions};
-use crate::index::{BigramFilter, BigramOverlay, bigram_boundary, literal_candidates};
-use crate::types::{ContentCacheBudget, FileItem, FileSliceExt};
+use crate::index::{bigram_boundary, literal_candidates};
+use crate::types::FileItem;
 use aho_corasick::AhoCorasick;
 use fff_grep::{
     Searcher, SearcherBuilder, Sink, SinkMatch,
     matcher::{Match, Matcher, NoError},
 };
 use smallvec::SmallVec;
-use std::path::Path;
-use std::sync::atomic::AtomicBool;
 
 /// A `grep_matcher::Matcher` backed by Aho-Corasick for multi-pattern search.
 ///
@@ -95,35 +93,21 @@ impl Sink for AhoCorasickSink<'_> {
     }
 }
 
-/// Multi-pattern OR search using Aho-Corasick.
-///
-/// Builds a single automaton from all patterns and searches each file in one
-/// pass. This is significantly faster than regex alternation for literal text
-/// searches because Aho-Corasick uses SIMD-accelerated multi-needle matching.
-///
-/// Returns the same `GrepResult` type as `grep_search`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn multi_grep_search<'a>(
-    files: &'a [FileItem],
+    ctx: GrepContext<'a, '_>,
     patterns: &[&str],
     constraints: &[fff_query_parser::Constraint<'_>],
     options: &GrepSearchOptions,
-    budget: &ContentCacheBudget,
-    bigram_index: Option<&BigramFilter>,
-    bigram_overlay: Option<&BigramOverlay>,
-    abort_signal: &AtomicBool,
-    base_path: &Path,
-    follow_symlinks: bool,
-    arenas: crate::index::layers::LayerArenas,
 ) -> GrepResult<'a> {
-    let total_files = files.live_count();
+    let files = ctx.picker.get_files();
+    let total_files = ctx.picker.live_file_count();
 
     if patterns.is_empty() || patterns.iter().all(|p| p.is_empty()) {
         return GrepResult::empty(total_files, total_files);
     }
 
-    let bigram_candidates = literal_candidates(bigram_index, bigram_overlay, patterns);
-    let base_file_count = bigram_boundary(bigram_overlay, files.len());
+    let bigram_candidates = literal_candidates(ctx.picker.bigram_index(), ctx.overlay, patterns);
+    let base_file_count = bigram_boundary(ctx.overlay, files.len());
 
     // Constraints are separate from patterns, so a miss must not broaden the search.
     let (mut files_to_search, filtered_file_count) = prefilter_files(
@@ -132,7 +116,7 @@ pub(crate) fn multi_grep_search<'a>(
         bigram_candidates.as_deref(),
         base_file_count,
         options,
-        arenas,
+        ctx.arenas,
     );
 
     if files_to_search.is_empty() {
@@ -158,16 +142,9 @@ pub(crate) fn multi_grep_search<'a>(
     perform_grep(
         &mut files_to_search,
         options,
-        &GrepContext {
-            total_files,
-            filtered_file_count,
-            budget,
-            base_path,
-            follow_symlinks,
-            arenas,
-            prefilter: None, // no memmem prefilter for multi-pattern search
-            abort_signal,
-        },
+        ctx,
+        filtered_file_count,
+        None,
         |file: &FileItem, file_bytes: &[u8], max_matches: usize| {
             let state = SinkState {
                 file,

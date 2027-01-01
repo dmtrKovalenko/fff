@@ -54,3 +54,39 @@ fn zero_cap_keeps_the_budget_exhausted_after_the_scan() {
     assert_eq!(picker.cache_budget().max_files, 0);
     assert!(picker.cache_budget().is_exhausted());
 }
+
+#[cfg(unix)]
+#[test]
+fn changing_the_budget_discards_old_entries() {
+    use fff_search::{GrepSearchOptions, parse_grep_query};
+    use std::sync::atomic::Ordering;
+
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("file.txt");
+    fs::write(&path, "original\n".repeat(4096)).unwrap();
+    let mut picker = FilePicker::new(FilePickerOptions {
+        base_path: dir.path().to_string_lossy().into_owned(),
+        watch: false,
+        ..Default::default()
+    })
+    .unwrap();
+    picker.collect_files().unwrap();
+    let opts = GrepSearchOptions::default();
+    picker.grep(&parse_grep_query("missing"), &opts);
+    assert_eq!(
+        picker.cache_budget().cached_count.load(Ordering::Relaxed),
+        1
+    );
+    picker.set_cache_budget(ContentCacheBudget::with_max_files(0));
+    fs::write(&path, "replaced\n".repeat(4096)).unwrap();
+    assert_eq!(
+        picker
+            .grep(&parse_grep_query("replaced"), &opts)
+            .files_with_matches,
+        1
+    );
+    assert_eq!(
+        picker.cache_budget().cached_count.load(Ordering::Relaxed),
+        0
+    );
+}
