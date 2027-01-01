@@ -2,6 +2,7 @@ use std::ffi::{c_char, c_void};
 use std::ptr;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicPtr;
 
 use fff::{WatchEvent, WatchId, WatchOptions};
 
@@ -114,25 +115,20 @@ unsafe fn watch_options_from_ffi(
     Ok(WatchOptions { ignore })
 }
 
-// The caller guarantees user_data is safe on the callback thread.
-struct UserData(*mut c_void);
-unsafe impl Send for UserData {}
-
-// Shared so a closure surviving an unwatch race never dangles.
+// AtomicPtr carries the opaque pointer across threads. Publish the pair under one lock.
 #[derive(Default)]
-pub(crate) struct WatchCallbackSlot(Mutex<Option<(FffWatchCallback, UserData)>>);
+pub(crate) struct WatchCallbackSlot(Mutex<Option<(FffWatchCallback, AtomicPtr<c_void>)>>);
 
 impl WatchCallbackSlot {
     fn get(&self) -> Option<(FffWatchCallback, *mut c_void)> {
-        self.0
-            .lock()
-            .ok()
-            .and_then(|guard| guard.as_ref().map(|(cb, ud)| (*cb, ud.0)))
+        let mut slot = self.0.lock().ok()?;
+        let (callback, user_data) = slot.as_mut()?;
+        Some((*callback, *user_data.get_mut()))
     }
 
     fn set(&self, callback: FffWatchCallback, user_data: *mut c_void) {
         if let Ok(mut guard) = self.0.lock() {
-            *guard = Some((callback, UserData(user_data)));
+            *guard = Some((callback, AtomicPtr::new(user_data)));
         }
     }
 
@@ -148,8 +144,8 @@ impl WatchCallbackSlot {
 ///
 /// ## Safety
 /// * `fff_handle` must be a valid instance pointer from `fff_create_instance`.
-/// * `callback` must remain callable until fff_unwatch called
-///   `fff_destroy(fff_handle)` returns.
+/// * `callback` and `user_data` must be safe to use on the dispatch thread
+///   until `fff_destroy(fff_handle)` returns, including calls already in flight.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fff_set_watch_callback(
     fff_handle: InstanceRef<'_>,
@@ -205,6 +201,7 @@ pub unsafe extern "C" fn fff_watch(
     let result = inst.picker.watch(pattern_str, options, move |id, events| {
         if let Some((cb, user_data)) = slot.get() {
             let batch = batch_into_raw(events);
+            // SAFETY: registration covers in-flight calls and the callback owns this batch.
             unsafe { cb(id.0, batch, user_data) };
         }
     });
@@ -359,6 +356,25 @@ mod tests {
     use super::*;
     use fff::WatchEventKind;
     use std::ffi::CStr;
+
+    #[test]
+    fn destroy_clears_the_replaced_watch_callback() {
+        extern "C" fn callback(_: u64, _: *mut FffWatchEventBatch, _: *mut c_void) {}
+
+        let instance = Box::<crate::FffInstance>::default();
+        let slot = Arc::clone(&instance.watch_callback);
+        let mut data = 42;
+        let ptr = std::ptr::from_mut(&mut data).cast();
+        assert!(slot.get().is_none());
+        slot.set(callback, ptr);
+        assert_eq!(slot.get().unwrap().1, ptr);
+        slot.set(callback, std::ptr::null_mut());
+        assert!(slot.get().unwrap().1.is_null());
+        std::thread::spawn(move || crate::fff_destroy(crate::OwnedInstance(Some(instance))))
+            .join()
+            .unwrap();
+        assert!(slot.get().is_none());
+    }
 
     #[test]
     fn watch_options_check_null_before_using_the_count() {
