@@ -6,7 +6,7 @@ use tracing::{error, info};
 
 use crate::FileSync;
 use crate::error::Error;
-use crate::file_picker::{FFFMode, FilePicker, FilePickerIgnoreOptions};
+use crate::file_picker::{FFFMode, FilePicker, FilePickerIgnoreOptions, PostScanSnapshot};
 use crate::index::snapshot::LayerSnapshot;
 use crate::index::{build_bigram_index, sniff_binary_for_non_indexable};
 use crate::parallelism::{BACKGROUND_THREAD_POOL, indexing_pool};
@@ -41,7 +41,6 @@ impl ScanSignals {
 /// Which optional phases a scan should run.
 #[derive(Clone, Default, Debug)]
 pub(crate) struct ScanConfig {
-    pub(crate) warmup: bool,
     pub(crate) content_indexing: bool,
     pub(crate) watch: bool,
     pub(crate) auto_cache_budget: bool,
@@ -117,7 +116,6 @@ impl ScanJob {
         let trace_span = picker.trace_span();
 
         let new_scan_config = ScanConfig {
-            warmup: picker.has_mmap_cache(),
             content_indexing: picker.has_content_indexing(),
             watch: picker.has_watcher(),
             auto_cache_budget: !picker.has_explicit_cache_budget(),
@@ -270,14 +268,13 @@ impl ScanJob {
                 .on_workspace_scan(shared_picker.weaken(), shared_frecency.clone());
         }
 
-        // BUG pinning: take the snapshot *before* the storing the scan=true, otherwise there is a tiny
-        // race window when there scanned is set to true, but `post_scan_indexing_active` flag is `false`
+        // Reserve indexing before marking the walk complete so another scan cannot slip in.
         let snapshot = if !signals.cancelled.load(Ordering::Acquire) {
             shared_picker.read().ok().and_then(|guard| {
                 guard
                     .as_ref()
                     .filter(|picker| signals.owns(picker))
-                    .and_then(|picker| unsafe { picker.post_scan_snapshot() })
+                    .and_then(FilePicker::post_scan_snapshot)
             })
         } else {
             None
@@ -291,27 +288,9 @@ impl ScanJob {
             resubscribe_watcher_post_scan(&shared_picker, &signals);
         }
 
-        // The post scan skips files the previous index already read as text and that did not change
-        let known_text = shared_picker
-            .read()
-            .ok()
-            .and_then(|guard| {
-                guard
-                    .as_ref()
-                    .filter(|picker| picker.base_path() == base_path)
-                    .map(|picker| picker.unchanged_text_files(&previous))
-            })
-            .unwrap_or_default();
-        drop(previous);
-
-        // 3. Runs post scna in parallel with git status collection
-        if !signals.cancelled.load(Ordering::Acquire)
-            && let Some(snap) = snapshot.as_ref()
-        {
-            Self::run_post_scan(&shared_picker, &signals, &config, snap, &known_text);
+        if let Some(snapshot) = snapshot {
+            Self::run_post_scan(&shared_picker, &signals, &config, &snapshot, previous);
         }
-
-        drop(snapshot); // SNAPSHOT SHOULD NOT BE USED AFTER THIS POINT
 
         // 5. Install filesystem watcher (initial scan only).
         if config.install_watcher && config.watch && !signals.cancelled.load(Ordering::Acquire) {
@@ -361,85 +340,66 @@ impl ScanJob {
         }
     }
 
-    /// THIS IS VERY VERY IMPORTANT THAT ANYTHING INSIDE THIS FUNCTION TO NOT READ ANYTHING CLEARABLE OUTSIDE
-    /// this is a very silly off lock implementation that actually matters, and that's why it is crafted
-    /// to never read anything from the picker, it can only WRITE information using single instructions
-    ///
-    /// Things that are safe and immutable - file list, indexes of files, paths, and signals.
-    #[tracing::instrument(skip_all, fields(warmup = ?config.warmup, indexing = ?config.content_indexing))]
+    #[tracing::instrument(skip_all, fields(indexing = ?config.content_indexing))]
     fn run_post_scan(
         shared_picker: &SharedFilePicker,
         signals: &ScanSignals,
         config: &ScanConfig,
-        unsafe_snapshot: &crate::file_picker::PostScanUnsafeSnapshot,
-        known_text: &[u64],
+        snapshot: &PostScanSnapshot,
+        previous: FileSync,
     ) {
-        let Some(arena) = unsafe_snapshot
-            .arena // we are never touching overlays so this arena is always correct
-            .as_ref()
-            .map(|s| s.as_arena_ptr())
-        else {
-            tracing::error!("Failed to run post scan: arena is invalid");
+        let Some((mut files, known_text)) = shared_picker.read().ok().and_then(|guard| {
+            let picker = guard.as_ref().filter(|picker| signals.owns(picker))?;
+            Some((picker.scan_files(), picker.unchanged_text_files(&previous)))
+        }) else {
             return;
         };
 
-        let files: &[crate::types::FileItem] = &unsafe_snapshot.files[..unsafe_snapshot.base_count];
-        if signals.cancelled.load(Ordering::Acquire) {
-            return;
-        }
-
+        drop(previous);
+        let arena = snapshot.arena.as_arena_ptr();
+        let split = if config.content_indexing {
+            snapshot.indexable_count
+        } else {
+            0
+        };
+        let (indexable, rest) = files.split_at_mut(split);
         if config.content_indexing {
-            let indexable_count = unsafe_snapshot.indexable_count.min(files.len());
-            let (indexable_files, non_indexable_files) = files.split_at(indexable_count);
             let pool = indexing_pool();
             let index = build_bigram_index(
-                indexable_files,
-                &unsafe_snapshot.base_path,
+                indexable,
+                &snapshot.base_path,
                 arena,
                 pool,
                 config.follow_symlinks,
             );
-
-            // A root change may have replaced the picker while this index was building.
+            let binaries = detected_binaries(indexable, 0);
             if let Ok(mut guard) = shared_picker.write()
                 && let Some(picker) = guard.as_mut()
                 && signals.owns(picker)
-                && picker.base_path() == unsafe_snapshot.base_path
+                && picker.base_path() == snapshot.base_path
             {
+                mark_binaries(picker, binaries);
                 picker.set_bigram_index(index);
             }
             crate::index::release_thread_buffers(pool);
             crate::file_picker::hint_allocator_collect(pool);
-
-            // Bigram only sniffs files <= MAX_INDEXABLE_FILE_SIZE; large
-            // unknown-extension binaries slip past it and would otherwise be
-            // grep-able as text. Cheap header sniff catches those.
-            if !signals.cancelled.load(Ordering::Acquire) {
-                sniff_binary_for_non_indexable(
-                    non_indexable_files,
-                    indexable_count,
-                    known_text,
-                    &unsafe_snapshot.base_path,
-                    arena,
-                    &signals.cancelled,
-                );
-            }
-        } else {
-            // this potentially a long running as we are not parallelizing it but it's okay
-            sniff_binary_for_non_indexable(
-                files,
-                0,
-                known_text,
-                &unsafe_snapshot.base_path,
-                arena,
-                &signals.cancelled,
-            );
         }
 
-        // TODO Skipped as potentially unsafe - figure this out later
-        // if config.warmup && !signals.cancelled.load(Ordering::Acquire) {
-        //     warmup_mmaps(files, budget, &unsafe_snapshot.base_path, arena);
-        // }
+        sniff_binary_for_non_indexable(
+            rest,
+            split,
+            &known_text,
+            &snapshot.base_path,
+            arena,
+            &signals.cancelled,
+        );
+        let binaries = detected_binaries(rest, split);
+        if !binaries.is_empty()
+            && let Ok(guard) = shared_picker.read()
+            && let Some(picker) = guard.as_ref().filter(|picker| signals.owns(picker))
+        {
+            mark_binaries(picker, binaries);
+        }
     }
 }
 
@@ -478,6 +438,20 @@ fn resubscribe_watcher_post_scan(shared_picker: &SharedFilePicker, signals: &Sca
         watcher.request_watch_dir(dir.to_path_buf());
         std::ops::ControlFlow::Continue(())
     });
+}
+
+fn detected_binaries(files: &[crate::types::file_io::ScanFile], offset: usize) -> Vec<usize> {
+    files
+        .iter()
+        .enumerate()
+        .filter_map(|(i, f)| f.detected_binary.then_some(i + offset))
+        .collect()
+}
+
+fn mark_binaries(picker: &FilePicker, binaries: Vec<usize>) {
+    for i in binaries {
+        picker.get_files()[i].mark_scanned_binary();
+    }
 }
 
 #[cfg(test)]
@@ -727,6 +701,32 @@ mod tests {
     }
 
     #[test]
+    fn watcher_edits_win_over_pending_binary_classification() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("data.unknown");
+        std::fs::write(&path, b"nul\0").unwrap();
+        let mut picker = collected(root.path());
+        let snapshot = picker.post_scan_snapshot().unwrap();
+        let mut files = picker.scan_files();
+        sniff_binary_for_non_indexable(
+            &mut files,
+            0,
+            &[],
+            root.path(),
+            snapshot.arena.as_arena_ptr(),
+            &AtomicBool::new(false),
+        );
+        let binaries = detected_binaries(&files, 0);
+        assert_eq!(binaries, [0]);
+
+        // Same-size writes can also share the same modification timestamp.
+        std::fs::write(&path, "text").unwrap();
+        picker.handle_create_or_modify(&path).unwrap();
+        mark_binaries(&picker, binaries);
+        assert!(!picker.get_file_by_path(path).unwrap().is_binary());
+    }
+
+    #[test]
     fn progress_tracks_post_scan_work_without_a_bigram_index() {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("source"), "hello").unwrap();
@@ -737,8 +737,7 @@ mod tests {
         })
         .unwrap();
         picker.collect_files().unwrap();
-        // SAFETY: the picker owns its files for the lifetime of this snapshot.
-        let snapshot = unsafe { picker.post_scan_snapshot() }.unwrap();
+        let snapshot = picker.post_scan_snapshot().unwrap();
         assert!(!picker.get_scan_progress().is_warmup_complete);
         drop(snapshot);
         assert!(picker.get_scan_progress().is_warmup_complete);
@@ -781,7 +780,7 @@ mod tests {
             .read()
             .unwrap()
             .as_ref()
-            .and_then(|picker| unsafe { picker.post_scan_snapshot() })
+            .and_then(FilePicker::post_scan_snapshot)
             .unwrap();
         // Keep the old picker alive while replacing it at the same root.
         std::fs::remove_file(old_root.path().join("a.txt")).unwrap();
@@ -789,7 +788,6 @@ mod tests {
         std::fs::write(old_root.path().join("new.txt"), "isolated_marker").unwrap();
         let old = shared.write().unwrap().replace(collected(old_root.path()));
         let config = ScanConfig {
-            warmup: false,
             content_indexing: true,
             watch: false,
             auto_cache_budget: false,
@@ -799,7 +797,7 @@ mod tests {
             enable_fs_root_scanning: false,
             enable_home_dir_scanning: false,
         };
-        ScanJob::run_post_scan(&shared, &signals, &config, &snapshot, &[]);
+        ScanJob::run_post_scan(&shared, &signals, &config, &snapshot, FileSync::new());
         drop(snapshot);
         drop(old);
 

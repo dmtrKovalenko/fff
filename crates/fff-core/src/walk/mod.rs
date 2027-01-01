@@ -35,13 +35,6 @@ pub(crate) struct WalkIgnoreRules {
     inner: ::ignore::IncrementalIgnore,
 }
 
-// SAFETY: the underlying storage is immutable, heap-owned, and thread-safe to
-// read from concurrently (mirrors zlob's `IgnoreRules: Send + Sync`).
-#[cfg(feature = "zlob")]
-unsafe impl Send for WalkIgnoreRules {}
-#[cfg(feature = "zlob")]
-unsafe impl Sync for WalkIgnoreRules {}
-
 impl std::fmt::Debug for WalkIgnoreRules {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("WalkIgnoreRules")

@@ -878,6 +878,7 @@ dependencies = [
  "regex",
  "regex-syntax",
  "rkyv",
+ "rustix",
  "serde",
  "sharded-slab",
  "signal-hook-registry",

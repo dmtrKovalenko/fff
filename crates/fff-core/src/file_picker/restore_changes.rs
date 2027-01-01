@@ -78,9 +78,6 @@ impl FilePicker {
             target.modified = source.modified;
             target.set_binary(source.is_binary());
         } else {
-            if self.sync_data.ensure_capacity(1, 0) {
-                self.cache_budget.reset();
-            }
             self.append_session_file(source, path);
         }
     }

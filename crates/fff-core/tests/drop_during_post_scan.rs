@@ -74,8 +74,7 @@ fn drop_picker_during_walk_no_segfault() {
     std::thread::sleep(Duration::from_millis(200));
 }
 
-/// Drop picker while post-scan indexing is running. The snapshot holds
-/// Arc clones that keep the buffers alive.
+/// Drop the picker while the worker is still reading its snapshot.
 #[test]
 fn drop_picker_during_post_scan_no_segfault() {
     let tmp = TempDir::new().unwrap();

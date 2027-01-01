@@ -13,7 +13,6 @@ use crate::index::layers::{LayerArenas, LayerId, LayerInfo, LayerStack, SESSION_
 use crate::index::snapshot::{LayerSnapshot, dir_name_key};
 use crate::parallelism::BACKGROUND_THREAD_POOL;
 use crate::simd_path::{ArenaPtr, ChunkedPathStoreBuilder};
-use crate::stable_vec::StableVec;
 use crate::types::{ContentCacheBudget, DirItem, FileItem};
 
 impl FileSync {
@@ -25,13 +24,9 @@ impl FileSync {
         let added_dirs = self.dirs.len() - dirs_len;
 
         if added_dirs > 0 && dirs_end < dirs_len {
-            let dirs_total = self.dirs.len();
-            self.dirs
-                .range_mut(dirs_end..dirs_total)
-                .rotate_right(added_dirs);
+            self.dirs[dirs_end..].rotate_right(added_dirs);
             // Earlier imports can also reference a directory owned by the session.
-            let total = self.files.len();
-            for file in self.files.range_mut(self.base_count..total) {
+            for file in &mut self.files[self.base_count..] {
                 let parent = file.parent_dir_index as usize;
                 if parent >= dirs_len {
                     file.parent_dir_index -= (dirs_len - dirs_end) as u32;
@@ -41,10 +36,7 @@ impl FileSync {
             }
         }
         if added_files > 0 && files_end < files_len {
-            let files_total = self.files.len();
-            self.files
-                .range_mut(files_end..files_total)
-                .rotate_right(added_files);
+            self.files[files_end..].rotate_right(added_files);
         }
 
         self.layers
@@ -65,32 +57,6 @@ impl FileSync {
         true
     }
 
-    // `true` when the file table was reallocated, which drops its mmap caches.
-    // Dirs hold no mappings, so growing them alone keeps the cache budget.
-    pub(super) fn ensure_capacity(&mut self, files_extra: usize, dirs_extra: usize) -> bool {
-        if self.dirs.len() + dirs_extra > self.dirs.capacity() {
-            let reserve = MAX_OVERFLOW_FILES.max(self.dirs.len() / 2);
-            self.dirs = self.dirs.reallocate_with_reserve(dirs_extra + reserve);
-        }
-        if self.files.len() + files_extra <= self.files.capacity() {
-            return false;
-        }
-        self.files = self
-            .files
-            .reallocate_with_reserve(files_extra.max(MAX_OVERFLOW_FILES));
-
-        true
-    }
-
-    fn reserve_import(&mut self, files: usize, dirs: usize) -> bool {
-        let (start, end) = self
-            .layers
-            .file_range(SESSION_LAYER, self.files.len())
-            .unwrap();
-        let remaining = MAX_OVERFLOW_FILES.saturating_sub(end - start);
-        self.ensure_capacity(files + remaining, dirs)
-    }
-
     fn attach_snapshot(&mut self, id: LayerId, snapshot: LayerSnapshot, attach: Attach) -> usize {
         let LayerSnapshot {
             label,
@@ -100,8 +66,10 @@ impl FileSync {
             indexable_count,
         } = snapshot;
         let (files_len, dirs_len) = (self.files.len(), self.dirs.len());
+        self.files.reserve(files.len());
+        self.dirs.reserve(dirs.len());
         let arena = store.as_arena_ptr();
-        self.layers.insert_sealed(id, label, store);
+        self.layers.insert_sealed(id, label, Arc::clone(&store));
         let mut dir_map: Vec<u32> = Vec::with_capacity(dirs.len());
         let mut dir_buf = [0u8; PATH_BUF_SIZE];
         for mut dir in dirs {
@@ -114,7 +82,6 @@ impl FileSync {
                 None => {
                     dir.set_layer(id);
                     self.push_overlay_dir(dir)
-                        .expect("reserved snapshot directory capacity")
                 }
             };
             dir_map.push(idx);
@@ -143,7 +110,7 @@ impl FileSync {
             file.set_layer(id);
             file.set_deleted(false);
             file.parent_dir_index = dir_idx;
-            assert!(self.files.push(file), "reserved snapshot file capacity");
+            self.files.push(file);
             self.live_count += 1;
             self.revive_dir(dir_idx);
             added_indexable += usize::from(pos < indexable_count);
@@ -181,9 +148,9 @@ impl FileSync {
             Some(())
         };
 
-        for global in dir_start..dir_end {
-            if !self.dirs[global].is_deleted() {
-                register(global as u32);
+        for (offset, dir) in self.dirs[dir_start..dir_end].iter().enumerate() {
+            if !dir.is_deleted() {
+                register((dir_start + offset) as u32);
             }
         }
         let mut files: Vec<FileItem> = Vec::with_capacity(end - start);
@@ -290,7 +257,6 @@ impl FileSync {
             else {
                 continue;
             };
-            self.reserve_import(snapshot.files.len(), snapshot.dirs.len());
             let added = self.attach_snapshot(id, snapshot, Attach::Adopt);
             debug!(layer = id, added, "Adopted index layer across rescan");
         }
@@ -307,7 +273,7 @@ impl FileSync {
         let LayerSnapshot {
             store,
             mut files,
-            dirs,
+            mut dirs,
             indexable_count,
             ..
         } = snapshot;
@@ -347,12 +313,14 @@ impl FileSync {
 
         let base_count = files.len();
         let base_dirs_count = dirs.len();
+        files.reserve_exact(MAX_OVERFLOW_FILES);
+        dirs.reserve_exact(MAX_OVERFLOW_FILES);
         Self {
-            files: StableVec::from_vec_with_reserve(files, MAX_OVERFLOW_FILES),
+            files,
             indexable_count,
             base_count,
             live_count: base_count,
-            dirs: StableVec::from_vec_with_reserve(dirs, MAX_OVERFLOW_FILES),
+            dirs,
             base_dirs_count,
             live_dirs_count: base_dirs_count,
             layers: LayerStack::new(base_count, base_dirs_count),
@@ -380,13 +348,13 @@ impl FilePicker {
     pub fn layers(&self) -> Vec<LayerInfo> {
         self.sync_data
             .layers
-            .info(self.sync_data.files(), self.sync_data.dirs.len())
+            .info(self.get_files(), self.sync_data.dirs.len())
     }
 
     /// Files owned by `layer` (0 = base scan), tombstones included. Empty
     /// for unknown ids.
     pub fn files_in_layer(&self, layer: LayerId) -> &[FileItem] {
-        let files = self.sync_data.files();
+        let files = self.get_files();
         if layer == 0 {
             return &files[..self.sync_data.base_count];
         }
@@ -414,7 +382,6 @@ impl FilePicker {
     pub fn import_layer(&mut self, snapshot: LayerSnapshot) -> Result<LayerId, Error> {
         self.ensure_index_idle()?;
         let id = self.sync_data.layers.free_id().ok_or(Error::LayerLimit)?;
-        self.reserve_index(snapshot.files.len(), snapshot.dirs.len())?;
         let added = self.sync_data.attach_snapshot(id, snapshot, Attach::Import);
         info!(layer = id, added, "Imported index layer");
 
@@ -486,7 +453,7 @@ impl FilePicker {
         self.commit_new_sync(sync);
 
         if !self.has_explicit_cache_budget {
-            self.cache_budget = Arc::new(ContentCacheBudget::new_for_repo(file_count));
+            self.cache_budget = ContentCacheBudget::new_for_repo(file_count);
         }
         info!(file_count, elapsed = ?started.elapsed(), "Imported base index");
 
@@ -506,15 +473,6 @@ impl FilePicker {
             .export_layer(layer)
             .ok_or(Error::LayerFormat("no such layer"))?;
         snapshot.save(path)
-    }
-
-    fn reserve_index(&mut self, files: usize, dirs: usize) -> Result<(), Error> {
-        self.ensure_index_idle()?;
-        if self.sync_data.reserve_import(files, dirs) {
-            self.cache_budget.reset();
-        }
-
-        Ok(())
     }
 
     // Layer mutations are refused while a scan or post-scan indexing owns the tables.
@@ -603,11 +561,9 @@ mod tests {
         let mut picker = scanned(tmp.path());
         let free = picker.sync_data.dirs.capacity() - picker.sync_data.dirs.len();
         // Room for the files, so only the dir table runs out.
-        picker
-            .sync_data
-            .ensure_capacity(free + MAX_OVERFLOW_FILES, 0);
+        picker.sync_data.files.reserve(free + MAX_OVERFLOW_FILES);
         for i in 0..free {
-            picker.sync_data.find_or_add_dir(&format!("v{i}/")).unwrap();
+            picker.sync_data.find_or_add_dir(&format!("v{i}/"));
         }
         assert_eq!(
             picker.sync_data.dirs.len(),
@@ -622,22 +578,29 @@ mod tests {
         assert_eq!(session.files.len(), 1);
     }
 
+    #[cfg(not(windows))]
     #[test]
-    fn growing_only_the_dir_table_keeps_the_cache_budget() {
+    fn growing_the_tables_keeps_cached_files() {
         let tmp = tempfile::tempdir().unwrap();
+        let size = crate::constants::MMAP_THRESHOLD as usize;
+        let cached = tmp.path().join("cached.rs");
+        std::fs::write(&cached, vec![b'x'; size]).unwrap();
         let mut picker = scanned(tmp.path());
-        picker.cache_budget.cached_count.store(1, Ordering::Relaxed);
+        let file = picker.get_file_by_path(&cached).unwrap();
+        let map = file
+            .get_cached_content(picker.arena_base_ptr(), tmp.path(), picker.cache_budget())
+            .unwrap();
 
-        let sync = &picker.sync_data;
-        let free_dirs = sync.dirs.capacity() - sync.dirs.len();
-        picker.reserve_index(0, free_dirs + 1).unwrap();
-        assert!(picker.sync_data.dirs.capacity() > free_dirs);
+        picker.sync_data.files.shrink_to_fit();
+        picker.sync_data.dirs.shrink_to_fit();
+        picker.import_layer(snapshot(&["src/added.rs"])).unwrap();
+
+        let file = picker.get_file_by_path(&cached).unwrap();
+        let current = file
+            .get_cached_content(picker.arena_base_ptr(), tmp.path(), picker.cache_budget())
+            .unwrap();
+        assert_eq!(current.as_ptr(), map.as_ptr());
         assert_eq!(picker.cache_budget.cached_count.load(Ordering::Relaxed), 1);
-
-        let sync = &picker.sync_data;
-        let free_files = sync.files.capacity() - sync.files.len();
-        picker.reserve_index(free_files + 1, 0).unwrap();
-        assert_eq!(picker.cache_budget.cached_count.load(Ordering::Relaxed), 0);
     }
 
     #[test]

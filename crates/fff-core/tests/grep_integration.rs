@@ -2,9 +2,9 @@ use std::fs;
 use std::path::Path;
 use tempfile::TempDir;
 
-use fff_search::FilePickerOptions;
 use fff_search::file_picker::FilePicker;
 use fff_search::grep::{Casing, GrepMode, GrepSearchOptions, parse_grep_query};
+use fff_search::{FilePickerOptions, SharedFilePicker, SharedFrecency};
 
 /// Build a batch of test files and return a FilePicker with them indexed.
 fn create_picker(base: &Path, specs: &[(&str, &str)]) -> FilePicker {
@@ -314,9 +314,6 @@ fn binary_payload_after_long_ascii_header_is_detected() {
     // first ~1KB is plain ASCII and the binary payload (NULs) starts later.
     // The legacy 512-byte sniff missed these; the bigram-build memchr scan
     // over the whole indexed buffer must catch them.
-    use fff_search::file_picker::FFFMode;
-    use fff_search::{SharedFilePicker, SharedFrecency};
-    use std::time::Duration;
 
     let tmp = TempDir::new().unwrap();
     let base = tmp.path();
@@ -334,42 +331,7 @@ fn binary_payload_after_long_ascii_header_is_detected() {
     fs::write(base.join("header.txt"), &content).unwrap();
     fs::write(base.join("plain.txt"), b"match this text\n").unwrap();
 
-    let shared_picker = SharedFilePicker::default();
-    let shared_frecency = SharedFrecency::default();
-
-    FilePicker::new_with_shared_state(
-        shared_picker.clone(),
-        shared_frecency.clone(),
-        FilePickerOptions {
-            base_path: base.to_string_lossy().to_string(),
-            enable_mmap_cache: false,
-            enable_content_indexing: true,
-            mode: FFFMode::Neovim,
-            watch: false,
-            ..Default::default()
-        },
-    )
-    .expect("Failed to create FilePicker");
-
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        std::thread::sleep(Duration::from_millis(25));
-        let ready = shared_picker
-            .read()
-            .ok()
-            .and_then(|g| {
-                g.as_ref()
-                    .map(|p| !p.is_scan_active() && p.bigram_index().is_some())
-            })
-            .unwrap_or(false);
-        if ready {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "Timed out waiting for bigram build"
-        );
-    }
+    let shared_picker = indexed_picker(base);
 
     let guard = shared_picker.read().unwrap();
     let picker = guard.as_ref().unwrap();
@@ -401,9 +363,6 @@ fn unknown_extension_binary_added_after_scan_is_reclassified() {
     // The initial-scan path runs detect_binary_content as part of bigram build,
     // but the watcher path used to fall back to extension-only triage and
     // missed binary files with unknown extensions like `.codex`.
-    use fff_search::file_picker::FFFMode;
-    use fff_search::{SharedFilePicker, SharedFrecency};
-    use std::time::Duration;
 
     let tmp = TempDir::new().unwrap();
     let base = tmp.path();
@@ -411,42 +370,7 @@ fn unknown_extension_binary_added_after_scan_is_reclassified() {
     // Seed one tracked text file so the initial scan has something to work with.
     fs::write(base.join("seed.txt"), b"seed\n").unwrap();
 
-    let shared_picker = SharedFilePicker::default();
-    let shared_frecency = SharedFrecency::default();
-
-    FilePicker::new_with_shared_state(
-        shared_picker.clone(),
-        shared_frecency.clone(),
-        FilePickerOptions {
-            base_path: base.to_string_lossy().to_string(),
-            enable_mmap_cache: false,
-            enable_content_indexing: true,
-            mode: FFFMode::Neovim,
-            watch: false,
-            ..Default::default()
-        },
-    )
-    .expect("Failed to create FilePicker");
-
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        std::thread::sleep(Duration::from_millis(25));
-        let ready = shared_picker
-            .read()
-            .ok()
-            .and_then(|g| {
-                g.as_ref()
-                    .map(|p| !p.is_scan_active() && p.bigram_index().is_some())
-            })
-            .unwrap_or(false);
-        if ready {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "Timed out waiting for bigram build"
-        );
-    }
+    let shared_picker = indexed_picker(base);
 
     // Drop the file on disk after indexing finished, then announce it through
     // the watcher entry point. `.codex` is intentionally not in the extension
@@ -481,9 +405,6 @@ fn unknown_extension_binary_added_after_scan_is_reclassified() {
 fn text_file_modified_to_binary_is_reclassified() {
     // A file that started life as text and later got rewritten with NUL bytes
     // (e.g. a generator overwrote a .log) must lose its text classification.
-    use fff_search::file_picker::FFFMode;
-    use fff_search::{SharedFilePicker, SharedFrecency};
-    use std::time::Duration;
 
     let tmp = TempDir::new().unwrap();
     let base = tmp.path();
@@ -491,42 +412,7 @@ fn text_file_modified_to_binary_is_reclassified() {
     // Start as plain text with a known extension.
     fs::write(base.join("notes.txt"), b"hello world\n").unwrap();
 
-    let shared_picker = SharedFilePicker::default();
-    let shared_frecency = SharedFrecency::default();
-
-    FilePicker::new_with_shared_state(
-        shared_picker.clone(),
-        shared_frecency.clone(),
-        FilePickerOptions {
-            base_path: base.to_string_lossy().to_string(),
-            enable_mmap_cache: false,
-            enable_content_indexing: true,
-            mode: FFFMode::Neovim,
-            watch: false,
-            ..Default::default()
-        },
-    )
-    .expect("Failed to create FilePicker");
-
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        std::thread::sleep(Duration::from_millis(25));
-        let ready = shared_picker
-            .read()
-            .ok()
-            .and_then(|g| {
-                g.as_ref()
-                    .map(|p| !p.is_scan_active() && p.bigram_index().is_some())
-            })
-            .unwrap_or(false);
-        if ready {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "Timed out waiting for bigram build"
-        );
-    }
+    let shared_picker = indexed_picker(base);
 
     // Sanity: it's text right now.
     {
@@ -541,7 +427,7 @@ fn text_file_modified_to_binary_is_reclassified() {
 
     // Overwrite with binary content and replay through the watcher entry point.
     // Bump mtime so update_metadata records it as a real change.
-    std::thread::sleep(Duration::from_secs(1));
+    std::thread::sleep(std::time::Duration::from_secs(1));
     let mut payload = b"header text\n".to_vec();
     payload.extend(std::iter::repeat_n(0u8, 256));
     fs::write(base.join("notes.txt"), &payload).unwrap();
@@ -575,10 +461,6 @@ fn large_unknown_extension_binary_is_classified_at_scan_time() {
     // so without a separate header sniff they default to is_binary=false and
     // pollute grep results with NUL-laden lines (e.g. a committed ELF blob
     // named `codex_view` with no extension).
-    use fff_search::file_picker::FFFMode;
-    use fff_search::grep::{GrepSearchOptions, parse_grep_query};
-    use fff_search::{SharedFilePicker, SharedFrecency};
-    use std::time::Duration;
 
     let tmp = TempDir::new().unwrap();
     let base = tmp.path();
@@ -595,27 +477,7 @@ fn large_unknown_extension_binary_is_classified_at_scan_time() {
     fs::write(base.join("codex_view"), &blob).unwrap();
     fs::write(base.join("plain.txt"), b"match this text\n").unwrap();
 
-    let shared_picker = SharedFilePicker::default();
-    let shared_frecency = SharedFrecency::default();
-
-    FilePicker::new_with_shared_state(
-        shared_picker.clone(),
-        shared_frecency.clone(),
-        FilePickerOptions {
-            base_path: base.to_string_lossy().to_string(),
-            enable_mmap_cache: false,
-            enable_content_indexing: true,
-            mode: FFFMode::Neovim,
-            watch: false,
-            ..Default::default()
-        },
-    )
-    .expect("Failed to create FilePicker");
-
-    assert!(
-        shared_picker.wait_for_indexing_complete(Duration::from_secs(15)),
-        "Timed out waiting for content indexing"
-    );
+    let shared_picker = indexed_picker(base);
 
     let guard = shared_picker.read().unwrap();
     let picker = guard.as_ref().unwrap();
@@ -651,10 +513,6 @@ fn large_binary_with_nuls_past_header_is_classified() {
     // fixed header window (the old code only checked the first 8 KB) but has
     // NULs deeper in. Grep reads the whole file up to max_file_size, so the
     // detector must scan the same range or the binary tail leaks as "text".
-    use fff_search::file_picker::FFFMode;
-    use fff_search::grep::{GrepSearchOptions, parse_grep_query};
-    use fff_search::{SharedFilePicker, SharedFrecency};
-    use std::time::Duration;
 
     let tmp = TempDir::new().unwrap();
     let base = tmp.path();
@@ -671,41 +529,7 @@ fn large_binary_with_nuls_past_header_is_classified() {
     fs::write(base.join("late_nul.dat"), &blob).unwrap();
     fs::write(base.join("plain.txt"), b"match this text\n").unwrap();
 
-    let shared_picker = SharedFilePicker::default();
-    let shared_frecency = SharedFrecency::default();
-    FilePicker::new_with_shared_state(
-        shared_picker.clone(),
-        shared_frecency.clone(),
-        FilePickerOptions {
-            base_path: base.to_string_lossy().to_string(),
-            enable_mmap_cache: false,
-            enable_content_indexing: true,
-            mode: FFFMode::Neovim,
-            watch: false,
-            ..Default::default()
-        },
-    )
-    .expect("Failed to create FilePicker");
-
-    let deadline = std::time::Instant::now() + Duration::from_secs(15);
-    loop {
-        std::thread::sleep(Duration::from_millis(25));
-        let ready = shared_picker
-            .read()
-            .ok()
-            .and_then(|g| {
-                g.as_ref()
-                    .map(|p| !p.is_scan_active() && p.bigram_index().is_some())
-            })
-            .unwrap_or(false);
-        if ready {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "Timed out waiting for bigram build"
-        );
-    }
+    let shared_picker = indexed_picker(base);
 
     let guard = shared_picker.read().unwrap();
     let picker = guard.as_ref().unwrap();
@@ -1998,4 +1822,33 @@ fn multi_grep_casing_insensitive_and_sensitive() {
             .len(),
         3
     );
+}
+
+fn indexed_picker(base: &Path) -> SharedFilePicker {
+    let picker = SharedFilePicker::default();
+    FilePicker::new_with_shared_state(
+        picker.clone(),
+        SharedFrecency::default(),
+        FilePickerOptions {
+            base_path: base.to_string_lossy().into_owned(),
+            enable_mmap_cache: false,
+            enable_content_indexing: true,
+            mode: fff_search::file_picker::FFFMode::Neovim,
+            watch: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    // Large-file binary detection can finish after the bigram index is published.
+    assert!(picker.wait_for_indexing_complete(std::time::Duration::from_secs(15)));
+    assert!(
+        picker
+            .read()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .bigram_index()
+            .is_some()
+    );
+    picker
 }
