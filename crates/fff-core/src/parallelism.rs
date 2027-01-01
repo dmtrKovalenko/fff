@@ -1,57 +1,21 @@
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Dedicated thread pool for background work (scan, warmup, bigram build).
-pub static BACKGROUND_THREAD_POOL: LazyLock<rayon::ThreadPool> = LazyLock::new(|| {
-    rayon::ThreadPoolBuilder::new()
-        .num_threads(background_thread_count())
-        .thread_name(|i| format!("fff-bg-{i}"))
-        .start_handler(|_| {
-            // Request user-initiated scheduling priority.
-            #[cfg(target_os = "macos")]
-            unsafe {
-                let _ = libc::pthread_set_qos_class_self_np(
-                    libc::qos_class_t::QOS_CLASS_USER_INITIATED,
-                    0,
-                );
-            }
-        })
-        .build()
-        .expect("failed to create background rayon pool")
-});
+/// Dedicated pool for scans, warmup and indexing.
+pub static BACKGROUND_THREAD_POOL: LazyLock<rayon::ThreadPool> =
+    LazyLock::new(|| thread_pool("bg", background_thread_count()));
 
-/// Search pool sized to non-efficiency cores on macOS and full parallelism elsewhere.
+/// Use non-efficiency cores on macOS and full parallelism elsewhere.
 pub static SEARCH_THREAD_POOL: LazyLock<rayon::ThreadPool> = LazyLock::new(|| {
     #[cfg(target_os = "macos")]
     let threads = non_efficiency_core_count();
     #[cfg(not(target_os = "macos"))]
-    let threads = std::thread::available_parallelism()
-        .map(|p| p.get())
-        .unwrap_or(4);
-
-    rayon::ThreadPoolBuilder::new()
-        .num_threads(threads)
-        .thread_name(|i| format!("fff-search-{i}"))
-        .start_handler(|_| {
-            #[cfg(target_os = "macos")]
-            unsafe {
-                let _ = libc::pthread_set_qos_class_self_np(
-                    libc::qos_class_t::QOS_CLASS_USER_INITIATED,
-                    0,
-                );
-            }
-        })
-        .build()
-        .expect("failed to create search rayon pool")
+    let threads = logical_threads();
+    thread_pool("search", threads)
 });
 
-/// Background work is mostly syscall-bound; halving parallelism leaves
-/// cores for search/UI at negligible throughput cost.
 pub fn background_thread_count() -> usize {
-    let total = std::thread::available_parallelism()
-        .map(|p| p.get())
-        .unwrap_or(4);
-    (total / 2).max(2)
+    (logical_threads() / 2).max(2)
 }
 
 static FULL_PARALLEL_INDEXING: AtomicBool = AtomicBool::new(false);
@@ -70,6 +34,24 @@ pub(crate) fn indexing_pool() -> &'static rayon::ThreadPool {
     }
 }
 
+fn logical_threads() -> usize {
+    std::thread::available_parallelism().map_or(4, usize::from)
+}
+
+fn thread_pool(name: &'static str, threads: usize) -> rayon::ThreadPool {
+    let builder = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .thread_name(move |i| format!("fff-{name}-{i}"));
+    #[cfg(target_os = "macos")]
+    let builder = builder.start_handler(|_| {
+        // SAFETY: sets the calling thread's QoS with a valid relative priority.
+        unsafe {
+            libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INITIATED, 0);
+        }
+    });
+    builder.build().expect("failed to create fff thread pool")
+}
+
 #[cfg(target_os = "macos")]
 fn non_efficiency_core_count() -> usize {
     let detected = sysctl_count(c"hw.nperflevels").and_then(|levels| {
@@ -83,11 +65,7 @@ fn non_efficiency_core_count() -> usize {
     // Unknown topology falls back to all logical cores, never to a single thread.
     detected
         .or_else(|| sysctl_count(c"hw.perflevel0.physicalcpu").filter(|&count| count > 0))
-        .unwrap_or_else(|| {
-            std::thread::available_parallelism()
-                .map(|p| p.get())
-                .unwrap_or(4)
-        })
+        .unwrap_or_else(logical_threads)
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -112,45 +90,39 @@ fn count_non_efficiency_cores(
 
 #[cfg(target_os = "macos")]
 fn sysctl_count(name: &std::ffi::CStr) -> Option<usize> {
-    let mut value: libc::c_int = 0;
-    let mut size = std::mem::size_of_val(&value);
-    let status = unsafe {
-        libc::sysctlbyname(
-            name.as_ptr(),
-            &mut value as *mut _ as *mut libc::c_void,
-            &mut size,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if status != 0 || size != std::mem::size_of_val(&value) {
-        return None;
-    }
-    usize::try_from(value).ok()
+    let mut bytes = [0; size_of::<libc::c_int>()];
+    let count = libc::c_int::from_ne_bytes(read_sysctl(name, &mut bytes)?.try_into().ok()?);
+    usize::try_from(count).ok()
 }
 
 #[cfg(target_os = "macos")]
 fn sysctl_name(name: &std::ffi::CStr) -> Option<String> {
-    let mut value = [0u8; 64];
-    let mut size = value.len();
-    let status = unsafe {
-        libc::sysctlbyname(
-            name.as_ptr(),
-            value.as_mut_ptr().cast(),
-            &mut size,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if status != 0 || size > value.len() {
-        return None;
-    }
-    std::ffi::CStr::from_bytes_with_nul(&value[..size])
+    let mut bytes = [0; 64];
+    std::ffi::CStr::from_bytes_with_nul(read_sysctl(name, &mut bytes)?)
         .ok()?
         .to_str()
         .ok()
         .filter(|name| !name.is_empty())
         .map(str::to_owned)
+}
+
+#[cfg(target_os = "macos")]
+fn read_sysctl<'a>(name: &std::ffi::CStr, bytes: &'a mut [u8]) -> Option<&'a [u8]> {
+    let mut size = bytes.len();
+    // SAFETY: NUL-terminated name, writable buffer and its exact capacity, no new value.
+    let status = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            bytes.as_mut_ptr().cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if status != 0 {
+        return None;
+    }
+    bytes.get(..size)
 }
 
 #[cfg(test)]

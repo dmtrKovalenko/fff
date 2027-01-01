@@ -28,36 +28,33 @@ fn write_crash_report(header: &str, body: &str) {
 // handler is unsafe due to path-resolution allocs). Unix only.
 #[cfg(unix)]
 mod sigsegv {
-    use std::os::fd::IntoRawFd;
+    use std::os::fd::AsRawFd;
     use std::path::Path;
+    use std::sync::OnceLock;
     use std::sync::atomic::{AtomicI32, Ordering};
 
     static LOG_FD: AtomicI32 = AtomicI32::new(-1);
 
-    // Must `create(true)` — this runs before init_tracing opens/creates the
-    // writer file, so an append-only open on a non-existent path silently
-    // fails, LOG_FD stays -1, and the SIGSEGV banner never reaches the log.
     pub fn set_log_fd(path: &Path) {
+        // Keep the file alive for the lifetime of the signal handler.
+        static FILE: OnceLock<std::fs::File> = OnceLock::new();
         if let Ok(file) = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(path)
         {
-            let prev = LOG_FD.swap(file.into_raw_fd(), Ordering::Relaxed);
-            if prev >= 0 {
-                unsafe { libc::close(prev) };
-            }
+            LOG_FD.store(FILE.get_or_init(|| file).as_raw_fd(), Ordering::Relaxed);
         }
     }
 
-    // Body must be async-signal-safe: write(2), atomic load, signal(2). Nothing else.
     fn handler(_info: &libc::siginfo_t) {
         const BANNER: &[u8] = b"\n=== CRASH SIGSEGV (fff) ===\n\
             fff.nvim's rust extension hit a segfault and is about to die.\n\
             Please file the bug at https://github.com/dmtrKovalenko/fff/issues with this banner attached.\n\
             === CRASH END SIGSEGV ===\n";
+        // SAFETY: the banner is static and both descriptors stay open for this handler.
         unsafe {
-            libc::write(2, BANNER.as_ptr().cast(), BANNER.len());
+            libc::write(libc::STDERR_FILENO, BANNER.as_ptr().cast(), BANNER.len());
             let log_fd = LOG_FD.load(Ordering::Relaxed);
             if log_fd >= 0 {
                 libc::write(log_fd, BANNER.as_ptr().cast(), BANNER.len());
@@ -69,7 +66,7 @@ mod sigsegv {
     }
 
     pub fn install() {
-        // signal-hook-registry chains to LuaJIT's prior handler automatically.
+        // SAFETY: the handler only loads an atomic and calls async-signal-safe write and signal.
         unsafe {
             let _ = signal_hook_registry::register_unchecked(libc::SIGSEGV, handler);
         }
