@@ -10,7 +10,6 @@ use git2::Repository;
 use std::path::{Path, PathBuf};
 
 pub(in crate::scm) fn discover(path: &Path) -> Option<ScmWorkspace> {
-    super::libgit2_status::tune_libgit2_for_local_reads();
     let repo = Repository::discover(path).ok()?;
     let workdir = crate::path_utils::normalize(repo.workdir()?.to_owned());
     let shared_root = repo
