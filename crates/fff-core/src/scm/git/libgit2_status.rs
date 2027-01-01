@@ -5,17 +5,6 @@ use ahash::AHashSet;
 use git2::{Repository, StatusOptions};
 use std::{fmt::Debug, path::Path};
 
-pub(crate) fn tune_libgit2_for_local_reads() {
-    static TUNE: std::sync::Once = std::sync::Once::new();
-    TUNE.call_once(|| {
-        // Same tradeoff cargo makes: local objects are trusted, skip hashing.
-        git2::opts::strict_hash_verification(false);
-        // SAFETY: only raises the per-tree limit within the existing process-wide cache cap.
-        let _ =
-            unsafe { git2::opts::set_cache_object_limit(git2::ObjectType::Tree, 8 * 1024 * 1024) };
-    });
-}
-
 pub(crate) fn default_status_options() -> StatusOptions {
     let mut opts = StatusOptions::new();
     opts.include_untracked(true)

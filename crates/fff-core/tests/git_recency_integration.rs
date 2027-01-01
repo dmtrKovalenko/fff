@@ -28,6 +28,44 @@ fn collect_files_applies_recency_scores() {
     assert_eq!(recency_score(&picker, &base, "src/hot_nested.rs"), 1);
 }
 
+#[test]
+fn recency_keeps_both_branch_histories_and_skips_bulk_changes() {
+    let (_tmp, base) = init_repo();
+    commit_file(&base, "src/main.rs", "1", "start");
+    commit_file(&base, "old.rs", "old", "add file");
+    git(&base, &["checkout", "-b", "topic"]);
+    commit_file(&base, "new/module.rs", "feature", "topic");
+    git(&base, &["checkout", "main"]);
+    git(&base, &["mv", "old.rs", "moved.rs"]);
+    git(&base, &["commit", "-m", "move", "--no-gpg-sign"]);
+    git(
+        &base,
+        &["merge", "--no-ff", "--no-edit", "--no-gpg-sign", "topic"],
+    );
+    fs::write(base.join("bulk.rs"), "bulk").unwrap();
+    fs::write(base.join("new/other.rs"), "bulk").unwrap();
+    commit_file(&base, "src/main.rs", "2", "bulk edit");
+    commit_file(&base, "src/main.rs", "3", "single edit");
+
+    let mut picker = FilePicker::new(FilePickerOptions {
+        base_path: base.to_string_lossy().into_owned(),
+        watch: false,
+        git_recency: fff_search::GitRecencyConfig {
+            max_files_per_commit: 2,
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .unwrap();
+    picker.collect_files().unwrap();
+
+    assert_eq!(recency_score(&picker, &base, "src/main.rs"), 2);
+    assert_eq!(recency_score(&picker, &base, "moved.rs"), 1);
+    assert_eq!(recency_score(&picker, &base, "new/module.rs"), 1);
+    assert_eq!(recency_score(&picker, &base, "new/other.rs"), 0);
+    assert_eq!(recency_score(&picker, &base, "bulk.rs"), 0);
+}
+
 /// Git reports repo-relative paths while the index is relative to base_path,
 /// so a picker rooted below the repo root has to strip the subdirectory.
 #[test]

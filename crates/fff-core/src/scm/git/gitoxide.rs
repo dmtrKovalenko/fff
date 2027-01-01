@@ -78,8 +78,7 @@ impl RepositoryOps for gitoxide::Repository {
             walk = walk.with_hidden([common]);
         }
         let subdir = base_path_within_repo(self.workdir()?, base);
-        let mut paths = Vec::new();
-        Some(config.score_commits(walk.all().ok()?, |info, scores| {
+        Some(config.score_commits(walk.all().ok()?, |info| {
             let info = info.ok()?;
             if info.parent_ids.len() > 1 {
                 return None;
@@ -93,7 +92,7 @@ impl RepositoryOps for gitoxide::Repository {
             diff.options(|opts| {
                 opts.track_path().track_rewrites(None);
             });
-            paths.clear();
+            let mut paths = Vec::new();
             diff.for_each_to_obtain_tree(&tree, |change| {
                 if !change.entry_mode().is_tree()
                     && let Some(path) =
@@ -108,14 +107,7 @@ impl RepositoryOps for gitoxide::Repository {
                 })
             })
             .ok()?;
-            if paths.len() > config.max_files_per_commit {
-                return None;
-            }
-            for path in paths.drain(..) {
-                let score = scores.entry(path).or_default();
-                *score = score.saturating_add(1);
-            }
-            Some(())
+            Some(paths)
         }))
     }
 
