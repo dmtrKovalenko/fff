@@ -1,6 +1,6 @@
 use super::types::GrepSearchOptions;
-use crate::index::BigramFilter;
 use crate::index::constraints::{ConstraintPlan, ConstraintsBuffers};
+use crate::index::{BigramFilter, clear_lowest_set_bit};
 use crate::types::FileItem;
 use fff_query_parser::Constraint;
 use std::cmp::Ordering;
@@ -180,7 +180,7 @@ pub(super) fn prefilter_files<'a>(
             // Padding in the last word must never select an overlay file.
             let Some(file) = chunk.get(bit) else { break };
             consider(word * 64 + bit, file);
-            bits &= bits - 1;
+            bits = clear_lowest_set_bit(bits);
         }
     }
     for (offset, file) in tail.iter().enumerate() {

@@ -4,7 +4,8 @@ use super::sink::{SinkState, prepare_line};
 use super::types::{GrepMatch, GrepMode, GrepResult, GrepSearchOptions};
 use crate::file_picker::FilePicker;
 use crate::index::{
-    BigramOverlay, bigram_boundary, fuzzy_candidates, literal_candidates, regex_candidates,
+    BigramOverlay, bigram_boundary, fuzzy_candidates, literal_candidates, parse_regex_hir,
+    regex_candidates,
 };
 use crate::simd_string_utils::memmem;
 use crate::types::{FileItem, SearchFiles};
@@ -264,12 +265,24 @@ fn grep_search_parsed<'a>(
         options.after_context
     };
 
-    // PlainText (or regex-fallback-to-plain): literal bigram query.
-    // Regex: decompose the pattern HIR into an AND/OR bigram query tree.
-    let bigram_candidates = if regex.is_none() {
-        literal_candidates(bigram_index, bigram_overlay, &[&effective_pattern])
-    } else {
-        regex_candidates(bigram_index, bigram_overlay, &effective_pattern)
+    if case_insensitive {
+        effective_pattern.make_ascii_lowercase();
+    }
+    let literal = match &regex {
+        None => Some(effective_pattern.as_str()),
+        Some(_) if !is_multiline => super::regex::literal_body(&effective_pattern),
+        _ => None,
+    };
+    // Share the parsed pattern between the index and the window scanner.
+    let hir = regex
+        .as_ref()
+        .filter(|_| literal.is_none() && (bigram_index.is_some() || !is_multiline))
+        .and_then(|re| parse_regex_hir(re.as_str(), case_insensitive));
+    let bigram_candidates = match literal {
+        Some(word) => literal_candidates(bigram_index, bigram_overlay, &[word]),
+        None => hir
+            .as_ref()
+            .and_then(|hir| regex_candidates(bigram_index, bigram_overlay, hir)),
     };
 
     let (mut files_to_search, filtered_file_count) = prefilter_with_filepath_retry(
@@ -288,18 +301,10 @@ fn grep_search_parsed<'a>(
         };
     }
 
-    if case_insensitive {
-        effective_pattern.make_ascii_lowercase();
-    }
-    let literal = match &regex {
-        None => Some(effective_pattern.as_str()),
-        Some(_) if !is_multiline => super::regex::literal_body(&effective_pattern),
-        _ => None,
-    };
-    let required = regex
+    let required = hir
         .as_ref()
-        .filter(|_| literal.is_none() && !is_multiline)
-        .and_then(|re| super::regex::required_text(re.as_str(), case_insensitive));
+        .filter(|_| !is_multiline)
+        .and_then(|hir| super::regex::required_text(hir, case_insensitive));
     let literal = literal
         .map(str::as_bytes)
         .or_else(|| required.as_ref().map(|t| t.first.as_slice()));
@@ -394,16 +399,13 @@ fn extract_grep_text(query: &FFFQuery<'_>) -> String {
         return query.grep_text();
     }
 
-    // if constraint-only or empty query we use raw_query for backslash-escape handling
-    let t = query.raw_query.trim();
-    if t.starts_with('\\') && t.len() > 1 {
-        let suffix = &t[1..];
-        let parser = QueryParser::new(GrepConfig);
-        if !parser.parse(suffix).constraints.is_empty() {
-            return suffix.to_string();
-        }
+    let text = query.raw_query.trim();
+    if let Some(suffix) = text.strip_prefix('\\')
+        && !parse_grep_query(suffix).constraints.is_empty()
+    {
+        return suffix.to_owned();
     }
-    t.to_string()
+    text.to_owned()
 }
 
 #[derive(Clone, Copy)]
@@ -598,6 +600,50 @@ mod tests {
     use super::*;
     use crate::grep::DefinitionMode;
     use std::path::Path;
+
+    #[test]
+    fn an_empty_pattern_unescapes_only_constraint_syntax() {
+        let mut query = parse_grep_query("");
+        for (raw, expected) in [
+            ("", ""),
+            ("  *.rs  ", "*.rs"),
+            ("  \\*.rs ", "*.rs"),
+            ("\\", "\\"),
+            ("\\text", "\\text"),
+            ("étude", "étude"),
+        ] {
+            query.raw_query = raw;
+            assert_eq!(extract_grep_text(&query), expected);
+        }
+        assert_eq!(
+            extract_grep_text(&parse_grep_query("first *.rs last")),
+            "first last"
+        );
+    }
+
+    #[test]
+    fn needle_offsets_use_the_original_origin_and_the_exact_line_suffix() {
+        let suffix = Some(3);
+        for insensitive in [false, true] {
+            let finder = NeedleFinder::new(b"abc", insensitive);
+            let text = b"abc xx abc";
+            let hit = finder.find_at(text, 3).unwrap().unwrap();
+            assert_eq!((hit.start(), hit.end()), (7, 10));
+            assert_eq!(finder.find_at(text, text.len()).unwrap(), None);
+            assert_eq!(
+                finder.line_terminator(),
+                Some(fff_grep::LineTerminator::byte(b'\n'))
+            );
+
+            let multi = NeedleFinder::new(b"abc\nend", insensitive);
+            assert_eq!(multi.offsets(text, suffix).as_slice(), [(7, 10)]);
+            assert_eq!(!multi.offsets(b"xx AbC", suffix).is_empty(), insensitive);
+            assert!(multi.offsets(b"abc!", suffix).is_empty());
+            assert!(multi.offsets(b"ab", suffix).is_empty());
+        }
+        let leading = NeedleFinder::new(b"\nabc", false);
+        assert!(leading.offsets(b"line", Some(0)).is_empty());
+    }
 
     #[test]
     fn sinks_stop_when_the_retained_match_limit_is_reached() {

@@ -2413,6 +2413,43 @@ fn unwatched_search_notices_atomic_replacement_with_the_same_size_and_mtime() {
     assert_eq!(count("after"), 1);
 }
 
+#[test]
+fn indexed_regex_keeps_nonprintable_and_optional_alternatives() {
+    let root = tempfile::tempdir().unwrap();
+    for (i, text) in [
+        "xa", "xk", "aa", "x\t", "xé", "xK", "xba", "xy", "xay", "xaay",
+    ]
+    .iter()
+    .enumerate()
+    {
+        for copy in 0..2 {
+            std::fs::write(root.path().join(format!("{i}-{copy}.txt")), text).unwrap();
+        }
+    }
+    let plain = unindexed_picker(&root);
+    let mut indexed = unindexed_picker(&root);
+    index_fixture(&mut indexed);
+    let options = GrepSearchOptions {
+        mode: GrepMode::Regex,
+        casing: Some(Casing::Insensitive),
+        time_budget_ms: 0,
+        ..Default::default()
+    };
+    let patterns = [r"x[a\t]", "x(?u:[aé])", "(?u:xk)", "x(.?a)", "x(a?){2}y"];
+    let search = |picker: &FilePicker| {
+        patterns.map(|pattern| {
+            let hits = picker.grep(&parse_grep_query(pattern), &options);
+            assert!(hits.regex_fallback_error.is_none(), "{pattern}");
+            let mut lines: Vec<_> = hits.matches.into_iter().map(|m| m.line_content).collect();
+            lines.sort_unstable();
+            lines
+        })
+    };
+    let expected = search(&plain);
+    assert!(expected.iter().all(|lines| lines.len() >= 4));
+    assert_eq!(search(&indexed), expected);
+}
+
 fn index_fixture(picker: &mut FilePicker) {
     let builder = BigramIndexBuilder::new(picker.get_files().len());
     let skip = BigramIndexBuilder::new(picker.get_files().len());

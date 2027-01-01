@@ -128,15 +128,7 @@ pub(super) struct RequiredText {
     pub(super) scope: Scope,
 }
 
-pub(super) fn required_text(pattern: &str, insensitive: bool) -> Option<RequiredText> {
-    let hir = regex_syntax::ParserBuilder::new()
-        .unicode(false)
-        .utf8(false)
-        .multi_line(true)
-        .case_insensitive(insensitive)
-        .build()
-        .parse(pattern)
-        .ok()?;
+pub(super) fn required_text(hir: &Hir, insensitive: bool) -> Option<RequiredText> {
     let HirKind::Concat(parts) = hir.kind() else {
         return None;
     };
@@ -182,7 +174,7 @@ pub(super) fn required_text(pattern: &str, insensitive: bool) -> Option<Required
     // matcher retries each line separately when a class consumes a newline.
     let scope = if hir.properties().look_set().is_empty() && !first.contains(&b'\n') {
         Scope::Lines
-    } else if !line_local(&hir, anchored) {
+    } else if !line_local(hir, anchored) {
         Scope::WholeFile
     } else if anchored {
         Scope::FirstLine
@@ -214,6 +206,11 @@ fn line_local(hir: &Hir, anchored: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn required_text(pattern: &str, insensitive: bool) -> Option<RequiredText> {
+        let hir = crate::index::parse_regex_hir(pattern, insensitive)?;
+        super::required_text(&hir, insensitive)
+    }
 
     #[test]
     fn literal_body_accepts_only_plain_text_and_line_local_wrappers() {
