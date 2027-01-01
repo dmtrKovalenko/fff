@@ -90,6 +90,10 @@ test-setup:
 test-rust:
 	cargo test --workspace --no-default-features --features zlob --exclude fff-nvim --exclude fff-python
 
+.PHONY: test-proofs
+test-proofs:
+	@cd proofs && for model in *.lean; do echo "Checking $$model"; lean -DwarningAsError=true "$$model" || exit 1; done
+
 bench-search:
 	cargo bench -p fff-search --no-default-features --features zlob,libgit2 --bench fuzzy_search_bench -- $(BENCH_ARGS)
 
