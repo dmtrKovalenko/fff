@@ -208,8 +208,8 @@ fn main() {
 
     let bench = GrepBench::new(&picker);
 
-    eprintln!("[2/7] Cold cache benchmarks (first search, mmap not yet loaded)");
-    eprintln!("  Each query runs once with fresh FileItem mmaps.\n");
+    eprintln!("[2/7] Cold cache benchmarks (first search, empty content cache)");
+    eprintln!("  Each query starts with an empty content cache.\n");
     print_header();
 
     let cold_queries: Vec<(&str, &str)> = vec![
@@ -224,14 +224,14 @@ fn main() {
     ];
 
     for (name, query) in &cold_queries {
-        // Re-load files to get fresh FileItems with no cached mmaps
+        // Reload files to clear the content cache.
         let fresh_picker = create_picker(&canonical);
         let fresh_bench = GrepBench::new(&fresh_picker);
         let (stats, matches, files_searched) = fresh_bench.bench_query(query, 1);
         print_row(name, &stats, matches, files_searched, 1);
     }
 
-    eprintln!("\n[3/7] Warm cache benchmarks (plain text, mmap cache populated)");
+    eprintln!("\n[3/7] Warm cache benchmarks (plain text, content cache populated)");
     eprintln!("  Running 3 warmup iterations, then measuring.\n");
     print_header();
 
@@ -253,7 +253,7 @@ fn main() {
         ("warm_dir_constraint", "mutex /kernel/", 15),
     ];
 
-    // Warmup pass - populate mmap cache
+    // Warmup pass - populate content cache
     for (_, query, _) in &warm_queries {
         for _ in 0..3 {
             bench.run_once(query);

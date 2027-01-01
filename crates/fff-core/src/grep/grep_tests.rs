@@ -1296,3 +1296,35 @@ fn unwatched_search_picks_up_edits_and_deletions() {
     assert_eq!(count("old_result"), 0);
     assert_eq!(count("new"), 0);
 }
+
+#[cfg(unix)]
+#[test]
+fn unwatched_search_notices_atomic_replacement_with_the_same_size_and_mtime() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("file.txt");
+    let replacement = root.path().join("replacement");
+    let write = |path: &std::path::Path, bytes: &[u8]| {
+        let mut file = std::fs::File::create(path).unwrap();
+        file.write_all(bytes).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH).unwrap();
+    };
+    write(&path, b"before");
+    let mut picker = FilePicker::new(FilePickerOptions {
+        base_path: root.path().to_string_lossy().into_owned(),
+        watch: false,
+        ..Default::default()
+    })
+    .unwrap();
+    picker.collect_files().unwrap();
+    let count = |text| {
+        picker
+            .grep(&parse_grep_query(text), &GrepSearchOptions::default())
+            .matches
+            .len()
+    };
+    assert_eq!(count("before"), 1);
+    write(&replacement, b"after!");
+    std::fs::rename(replacement, path).unwrap();
+    assert_eq!(count("before"), 0);
+    assert_eq!(count("after"), 1);
+}

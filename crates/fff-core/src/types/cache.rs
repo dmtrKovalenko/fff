@@ -32,9 +32,12 @@ impl std::ops::Deref for Snapshot {
     }
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Stamp {
+    #[cfg(not(unix))]
     modified: std::time::SystemTime,
+    #[cfg(unix)]
+    modified: (i64, i64),
     #[cfg(unix)]
     inode: u64,
     #[cfg(unix)]
@@ -42,14 +45,34 @@ pub(super) struct Stamp {
 }
 
 impl Stamp {
+    pub(super) fn for_file(file: &std::fs::File, size: u64) -> Option<Self> {
+        let metadata = file.metadata().ok()?;
+        if metadata.len() != size {
+            return None;
+        }
+        Self::new(&metadata)
+    }
+
     pub(super) fn new(metadata: &std::fs::Metadata) -> Option<Self> {
         Some(Self {
+            #[cfg(not(unix))]
             modified: metadata.modified().ok()?,
+            #[cfg(unix)]
+            modified: (metadata.mtime(), metadata.mtime_nsec()),
             #[cfg(unix)]
             inode: metadata.ino(),
             #[cfg(unix)]
             changed: (metadata.ctime(), metadata.ctime_nsec()),
         })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn from_stat(stat: &rustix::fs::Stat) -> Self {
+        Self {
+            modified: (stat.st_mtime as _, stat.st_mtime_nsec as _),
+            inode: stat.st_ino as _,
+            changed: (stat.st_ctime as _, stat.st_ctime_nsec as _),
+        }
     }
 }
 

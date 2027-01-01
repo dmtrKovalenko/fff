@@ -72,7 +72,7 @@ fn seen_key_slot(key: usize) -> usize {
 // Avoid waking the pool for indexes smaller than 512 KiB.
 const PARALLEL_ENCODE_MIN_WORDS: usize = 1 << 16;
 
-const LONG_CONTENT_MIN_LEN: usize = 1024;
+const LONG_CONTENT_MIN_LEN: usize = 640;
 
 type Seen = [u64; SEEN_WORDS];
 
@@ -81,37 +81,36 @@ enum Pairs<'a> {
     Bitmap(&'a Seen),
 }
 
-#[inline(always)]
-fn mark(seen: &mut Seen, hi: u8, lo: u8) {
-    let key = seen_key(hi, lo);
-    seen[(key >> 6) & (SEEN_WORDS - 1)] |= 1u64 << (key & 63);
-}
-
-#[inline]
-fn normalize(byte: u8) -> u8 {
-    if (b' '..=b'~').contains(&byte) {
-        byte.to_ascii_lowercase()
-    } else {
-        0
+// Each normalized byte has a two-word row when first in a pair and a single bit when second.
+const PAIR_BITS: [(u64, u8, u8); 256] = {
+    let mut table = [(0, 0, 0); 256];
+    let mut i = b' ';
+    while i <= b'~' {
+        let b = i.to_ascii_lowercase();
+        table[i as usize] = (1 << (b & 63), b << 1, b >> 6);
+        i += 1;
     }
-}
+    table
+};
 
 #[inline]
-fn with_pairs(n: &[u8], visit: impl FnOnce(Pairs<'_>, Pairs<'_>)) {
-    // Small files are cheaper to record directly than to scan the whole bitmap.
-    if n.len() < LONG_CONTENT_MIN_LEN {
-        return visit(Pairs::Direct(n, &n[1..]), Pairs::Direct(n, &n[2..]));
+fn with_pairs(bytes: &[u8], visit: impl FnOnce(Pairs<'_>, Pairs<'_>)) {
+    // On short files, setting a bit twice is cheaper than tracking duplicates.
+    if bytes.len() < LONG_CONTENT_MIN_LEN {
+        return visit(
+            Pairs::Direct(bytes, &bytes[1..]),
+            Pairs::Direct(bytes, &bytes[2..]),
+        );
     }
     let mut adjacent = [0; SEEN_WORDS];
     let mut skipped = [0; SEEN_WORDS];
-    let mut prev = n[0];
-    let mut last = n[1];
-    mark(&mut adjacent, prev, last);
-    for &cur in &n[2..] {
-        mark(&mut adjacent, last, cur);
-        mark(&mut skipped, prev, cur);
+    let (mut prev, mut last) = (0, 0);
+    for &byte in bytes {
+        let (bit, row, word) = PAIR_BITS[byte as usize];
+        adjacent[usize::from(last | word)] |= bit;
+        skipped[usize::from(prev | word)] |= bit;
         prev = last;
-        last = cur;
+        last = row;
     }
     visit(Pairs::Bitmap(&adjacent), Pairs::Bitmap(&skipped));
 }
@@ -199,8 +198,7 @@ impl BigramIndexBuilder {
         let (Some(consec), Some(skip)) = (self.slab(), skip_builder.slab()) else {
             return;
         };
-        let normalized: Vec<_> = content.iter().copied().map(normalize).collect();
-        with_pairs(&normalized, |adjacent, skipped| {
+        with_pairs(content, |adjacent, skipped| {
             self.record_pairs(adjacent, file_idx, consec.lock().as_mut_slice(), self.words);
             skip_builder.record_pairs(
                 skipped,
@@ -226,37 +224,29 @@ impl BigramIndexBuilder {
         let seen = match pairs {
             Pairs::Bitmap(seen) => seen,
             Pairs::Direct(first, second) => {
-                let mut seen = [0u64; SEEN_WORDS];
+                let normalize = |byte: u8| {
+                    let (_, row, _) = PAIR_BITS[byte as usize];
+                    row >> 1
+                };
                 for (&hi, &lo) in first.iter().zip(second) {
+                    let (hi, lo) = (normalize(hi), normalize(lo));
                     if hi != 0 && lo != 0 {
-                        let key = seen_key(hi, lo);
-                        let word = &mut seen[(key >> 6) & (SEEN_WORDS - 1)];
-                        let bit = 1u64 << (key & 63);
-                        if *word & bit == 0 {
-                            *word |= bit;
-                            record(key);
-                        }
+                        record(seen_key(hi, lo));
                     }
                 }
                 return;
             }
         };
-        // SEEN_WORDS is a multiple of 8, so the remainder is always empty.
-        for (blk, block) in seen.as_chunks::<8>().0.iter().enumerate() {
-            // OR-test whole blocks so the mostly-empty bitmap scans fast.
+        // Non-printable leading bytes use row zero. The first printable row is the space.
+        const START: usize = b' ' as usize * SEEN_WORDS_PER_BYTE / 8;
+        for (blk, block) in seen.as_chunks::<8>().0.iter().enumerate().skip(START) {
             if block.iter().fold(0u64, |a, &w| a | w) == 0 {
                 continue;
             }
-            for (j, &word_bits) in block.iter().enumerate() {
-                let w = blk * 8 + j;
-                // Skip 0-sentinel pairs: (0, x) fills the first words, (x, 0) is bit 0 of each run.
-                let mut bits = match w % SEEN_WORDS_PER_BYTE {
-                    _ if w < SEEN_WORDS_PER_BYTE => 0,
-                    0 => word_bits & !1,
-                    _ => word_bits,
-                };
+            for (j, &word) in block.iter().enumerate() {
+                let mut bits = word;
                 while bits != 0 {
-                    let key = w << 6 | bits.trailing_zeros() as usize;
+                    let key = (blk * 8 + j) << 6 | bits.trailing_zeros() as usize;
                     bits &= bits - 1;
                     record(key);
                 }
@@ -877,18 +867,15 @@ pub(crate) fn build_bigram_index(
                                 continue;
                             }
                         };
-                        file.detected_binary = crate::types::detect_binary_content(bytes);
-                        if file.detected_binary || bytes.len() < 2 {
-                            continue;
+                        let binary = crate::types::detect_binary_content(bytes);
+                        if !binary && bytes.len() >= 2 {
+                            with_pairs(bytes, |adjacent, skipped| {
+                                builder.record_pairs(adjacent, offset, consec, CHUNK_WORDS);
+                                skip_builder.record_pairs(skipped, offset, skip, CHUNK_WORDS);
+                            });
+                            populated += 1;
                         }
-                        for byte in &mut *bytes {
-                            *byte = normalize(*byte);
-                        }
-                        with_pairs(bytes, |adjacent, skipped| {
-                            builder.record_pairs(adjacent, offset, consec, CHUNK_WORDS);
-                            skip_builder.record_pairs(skipped, offset, skip, CHUNK_WORDS);
-                        });
-                        populated += 1;
+                        file.detected_binary = binary;
                     }
                     if populated != 0
                         && let (Some(consec_base), Some(skip_base)) =
@@ -1115,17 +1102,21 @@ mod tests {
     }
 
     #[test]
-    fn seen_keys_match_query_slots_and_sentinel_masks() {
-        for hi in 32..=126u8 {
-            for lo in 32..=126u8 {
-                let seen = seen_key(hi, lo);
+    fn pair_bits_match_query_slots_for_every_byte() {
+        for hi in 0..=u8::MAX {
+            let (_, row, _) = PAIR_BITS[hi as usize];
+            for lo in 0..=u8::MAX {
+                let (bit, _, word) = PAIR_BITS[lo as usize];
+                if !(32..=126).contains(&hi) || !(32..=126).contains(&lo) {
+                    assert!(row == 0 || bit == 0);
+                    continue;
+                }
+                let seen = seen_key(hi.to_ascii_lowercase(), lo.to_ascii_lowercase());
                 assert!(seen >> 6 < SEEN_WORDS);
-                assert_eq!(seen_key_slot(seen), key_slot(u16::from_be_bytes([hi, lo])));
+                assert_eq!(usize::from(row | word), seen >> 6);
+                assert_eq!(bit, 1 << (seen & 63));
+                assert_eq!(seen_key_slot(seen), key_slot(key(hi, lo)));
             }
-            assert!(seen_key(0, hi) >> 6 < SEEN_WORDS_PER_BYTE);
-            let tail = seen_key(hi, 0);
-            assert_eq!(tail & 63, 0);
-            assert_eq!((tail >> 6) % SEEN_WORDS_PER_BYTE, 0);
         }
     }
 
@@ -1304,9 +1295,9 @@ mod tests {
 
     #[test]
     fn add_file_repeats_are_deduped() {
-        // "ababab" has many repeats of "ab", "ba" — each unique bigram should
-        // be recorded exactly once (the stack-local `seen_*` dedup works).
-        run_and_compare(b"ababababab");
+        let repeated = b"ab".repeat(LONG_CONTENT_MIN_LEN);
+        run_and_compare(&repeated[..LONG_CONTENT_MIN_LEN - 1]);
+        run_and_compare(&repeated);
     }
 
     #[test]
@@ -1392,6 +1383,9 @@ mod tests {
             LONG_CONTENT_MIN_LEN - 1,
             LONG_CONTENT_MIN_LEN,
             LONG_CONTENT_MIN_LEN + 1,
+            1023,
+            1024,
+            1025,
             bytes.len(),
         ] {
             run_and_compare(&bytes[..len]);

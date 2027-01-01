@@ -647,6 +647,18 @@ impl FileItem {
         }
     }
 
+    #[cfg(not(windows))]
+    fn cache_bytes(
+        &self,
+        budget: &ContentCacheBudget,
+        stamp: Option<cache::Stamp>,
+        bytes: impl FnOnce() -> Box<[u8]>,
+    ) {
+        if budget.try_reserve(self.size) && !self.content.install(stamp, bytes) {
+            budget.release(self.size);
+        }
+    }
+
     #[cfg(all(test, not(target_os = "windows")))]
     pub(crate) fn get_cached_content(
         &self,
@@ -699,16 +711,6 @@ impl<'a> SearchFiles<'a> {
         #[cfg_attr(windows, allow(unused_variables))] watched: bool,
     ) -> Self {
         let limit = budget.max_file_size.min(max_file_size);
-        #[cfg(not(windows))]
-        let cache_limit = {
-            // On broad searches, spend the byte budget on avoiding many small file opens.
-            const SMALL: u64 = 32 * 1024;
-            if file_count.min(budget.max_files) as u64 > budget.max_bytes / SMALL {
-                SMALL
-            } else {
-                limit
-            }
-        };
         Self {
             base_path,
             #[cfg(unix)]
@@ -719,8 +721,9 @@ impl<'a> SearchFiles<'a> {
             limit,
             #[cfg(not(windows))]
             budget,
+            // Prefer files that fit an equal share of this search's cache budget.
             #[cfg(not(windows))]
-            cache_limit,
+            cache_limit: budget.max_bytes / file_count.min(budget.max_files).max(1) as u64,
             #[cfg(not(windows))]
             watched,
         }
@@ -748,7 +751,7 @@ impl<'a> SearchFiles<'a> {
         if let Some(cached) = item.content.get() {
             // A watcher cannot invalidate edits made before it started.
             let current = match &cached.stamp {
-                Some(stamp) => self.is_current(item, arena, stamp),
+                Some(stamp) => self.is_current(item, arena, stamp, &mut [0; PATH_BUF_SIZE]),
                 None => self.watched,
             };
             if current {
@@ -762,29 +765,21 @@ impl<'a> SearchFiles<'a> {
         let eligible = self.budget.can_cache(item.size, self.cache_limit);
         #[cfg(not(windows))]
         let stamp = if eligible && !self.watched {
-            file.metadata()
-                .ok()
-                .and_then(|meta| cache::Stamp::new(&meta))
+            cache::Stamp::for_file(&file, item.size)
         } else {
             None
         };
         let len = file_io::read_bounded(&file, item.size, self.limit, buf)?.len();
         #[cfg(not(windows))]
-        if eligible
-            && (self.watched || stamp.is_some())
-            && len as u64 == item.size
-            && self.budget.try_reserve(item.size)
-        {
-            if !item.content.install(stamp, || {
+        if eligible && (self.watched || stamp.is_some()) && len as u64 == item.size {
+            item.cache_bytes(self.budget, stamp, || {
                 if item.size >= crate::constants::FRESH_MMAP_THRESHOLD {
                     buf.truncate(len);
                     std::mem::take(buf).into_boxed_slice()
                 } else {
                     buf[..len].into()
                 }
-            }) {
-                self.budget.release(item.size);
-            }
+            });
             if let Some(cached) = item.content.get() {
                 return Some(scratch.cached.insert(cached));
             }
@@ -810,11 +805,22 @@ impl<'a> SearchFiles<'a> {
     }
 
     #[cfg(not(windows))]
-    fn is_current(&self, item: &FileItem, arena: ArenaView, stamp: &cache::Stamp) -> bool {
-        let mut buf = [0; PATH_BUF_SIZE];
-        let path = item
-            .path
-            .write_absolute_path(arena, self.base_path, &mut buf);
+    fn is_current(
+        &self,
+        item: &FileItem,
+        arena: ArenaView,
+        stamp: &cache::Stamp,
+        buf: &mut [u8; PATH_BUF_SIZE],
+    ) -> bool {
+        #[cfg(target_os = "linux")]
+        if let Some(dir) = &self.base_dir
+            && let Some(path) = item.path.write_relative_cstr(arena, buf)
+        {
+            return rustix::fs::statat(dir, path, rustix::fs::AtFlags::empty()).is_ok_and(|stat| {
+                stat.st_size as u64 == item.size && cache::Stamp::from_stat(&stat) == *stamp
+            });
+        }
+        let path = item.path.write_absolute_path(arena, self.base_path, buf);
         std::fs::metadata(path).is_ok_and(|meta| {
             meta.len() == item.size && cache::Stamp::new(&meta).as_ref() == Some(stamp)
         })

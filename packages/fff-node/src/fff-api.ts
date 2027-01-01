@@ -58,9 +58,8 @@ export interface InitOptions {
   /** @deprecated no-op */
   useUnsafeNoLock?: boolean;
   /**
-   * Disable mmap cache warmup after the initial scan. When mmap cache is
-   * enabled (the default), the first grep search is as fast as subsequent
-   * ones at the cost of a longer scan time and higher initial memory usage.
+   * Skip cache warmup. This also disables content indexing unless
+   * disableContentIndexing is set explicitly. Grep can still cache files as it reads them.
    */
   disableMmapCache?: boolean;
   /**
