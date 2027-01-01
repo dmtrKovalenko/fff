@@ -957,17 +957,24 @@ try {
 }
 ```
 
-Only map an intact snapshot saved by this build on the same platform. FFF checks the
-archive structure but trusts the path records. Corrupt records can crash the process.
+Only map trusted, intact FFF snapshots from the same platform. Mapping checks the
+archive structure but trusts V5 path records. Corrupt records can crash the process.
+Rust callers can use `LayerSnapshot::load` to validate the paths and load them into memory.
 The mapped finder uses the saved file list without walking or watching the directory.
 Grep reads current file contents under the supplied root. To add a mapped overlay to
 a running Node or Bun finder, use `finder.mapLayer(indexPath)`. The C equivalents
 are `fff_open_mapped_index` and `fff_layer_map`. Rust callers can pass
 `LayerSnapshot::map` to `import_base` or `import_layer`.
 
-The chunked paths and their index table are file-backed. Each finder owns its mutable
-file and directory metadata. Publish changes with `saveLayer`,
-`save_index`, or atomic rename. Writing to or truncating a mapped file can crash the process.
+New snapshots (V5) share directory chunks and store filenames contiguously. Mapping
+keeps this path data file-backed. FFF also reads V4 snapshots, converting their paths
+in memory. Save them again to use V5 mapping. Older builds cannot read V5.
+
+Snapshot mapping works independently of the grep content cache. On Unix, live searches
+can cache eligible files on demand up to the file and byte limits. Eager warming is disabled.
+
+Each finder owns its mutable file and directory metadata. Publish changes with
+`saveLayer`, `save_index`, or atomic rename. Writing to or truncating a mapped file can crash the process.
 An open finder keeps its original snapshot after replacement. Mapped indices require a
 little-endian host.
 
