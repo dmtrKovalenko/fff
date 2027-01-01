@@ -1,9 +1,8 @@
-use std::borrow::Cow;
-use std::ffi::OsStr;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 #[cfg(not(target_os = "windows"))]
 mod cache;
+pub(crate) mod file_io;
 use std::sync::atomic::{AtomicI32, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 #[cfg(not(target_os = "windows"))]
@@ -288,7 +287,7 @@ pub struct FileItem {
     pub(crate) path: crate::simd_path::ChunkedString,
     pub(crate) parent_dir_index: u32,
     flags: AtomicU8,
-    // Bit 0 marks a deferred stat, 2–3 select the layer, 4–7 identify the language.
+    // Bits 0–1 mark a deferred stat and a watcher edit, 2–3 select the layer, 4–7 the language.
     state: u8,
     #[cfg(not(target_os = "windows"))]
     content: cache::Handle,
@@ -378,6 +377,7 @@ impl FileItem {
 
     pub(crate) fn prepare_for_restore(&mut self, arena: ArenaPtr, scratch: &mut String) {
         // Content may differ between worktrees. Grep checks the current bytes on demand.
+        self.state &= !Self::EDITED;
         self.set_size_needs_stat(true);
         if self.is_binary() {
             let name = self.path.filename_str(arena, scratch);
@@ -446,83 +446,9 @@ impl FileItem {
         path.starts_with(prefix)
     }
 
-    /// Uses the caller's stack buffer when the complete path fits.
-    pub(crate) fn write_absolute_path<'a>(
-        &self,
-        arena: ArenaPtr,
-        base_path: &Path,
-        buf: &'a mut [u8; PATH_BUF_SIZE],
-    ) -> Cow<'a, Path> {
-        let base = base_path.as_os_str().as_encoded_bytes();
-        let sep = !base.is_empty() && !base.ends_with(&[std::path::MAIN_SEPARATOR as u8]);
-        let start = base.len() + usize::from(sep);
-        if start + self.relative_path_len() > buf.len() {
-            let relative = self.relative_path(arena);
-            #[cfg(windows)]
-            let relative = relative.replace('/', "\\");
-            return Cow::Owned(base_path.join(relative));
-        }
-        buf[..base.len()].copy_from_slice(base);
-        if sep {
-            buf[base.len()] = std::path::MAIN_SEPARATOR as u8;
-        }
-        let len = self.path.read_to_buf(arena, &mut buf[start..]).len();
-        let end = start + len;
-        crate::path_utils::nativize_slashes_in_place(&mut buf[start..end]);
-        // SAFETY: the native-encoded base and UTF-8 relative path are joined
-        // at an ASCII separator. The base can contain non-Unicode OS bytes.
-        Cow::Borrowed(Path::new(unsafe {
-            OsStr::from_encoded_bytes_unchecked(&buf[..end])
-        }))
-    }
-
-    /// Write the relative path into `buf` and NUL-terminate, returning
-    /// a `&CStr`. Fixed-size array so the buffer is stack-allocatable.
-    ///
-    /// Paired with a parent-directory fd this eliminates the per-file
-    /// absolute-path memcpy: `openat(dir_fd, cstr.as_ptr(), O_RDONLY)`
-    /// resolves the name relative to `dir_fd`. Unix-only.
-    #[cfg(unix)]
-    pub(crate) fn write_relative_cstr<'a>(
-        &self,
-        arena: ArenaPtr,
-        buf: &'a mut [u8; PATH_BUF_SIZE],
-    ) -> &'a std::ffi::CStr {
-        // Reserve the last byte for the NUL terminator.
-        let rel = self.path.read_to_buf(arena, &mut buf[..PATH_BUF_SIZE - 1]);
-        let n = rel.len();
-        buf[n] = 0;
-        // SAFETY: `buf[..=n]` ends with the NUL we just wrote and
-        // filesystem paths never contain interior NULs.
-        unsafe { std::ffi::CStr::from_bytes_with_nul_unchecked(&buf[..=n]) }
-    }
-
     #[inline]
     pub fn total_frecency_score(&self) -> i32 {
         self.access_frecency_score as i32 + self.modification_frecency_score as i32
-    }
-
-    #[allow(dead_code)]
-    #[inline]
-    pub(crate) fn is_likely_hot(&self) -> bool {
-        self.access_frecency_score > 0 || self.git_status.is_some()
-    }
-
-    // On an incomplete read, return the current size for the unfiltered search path.
-    pub(crate) fn read_for_index(
-        &self,
-        base_path: &Path,
-        arena: ArenaPtr,
-        base_dir: Option<&std::fs::File>,
-        buf: &mut [u8],
-    ) -> Result<(), u64> {
-        let mut file = self
-            .open_for_search(arena, base_path, base_dir)
-            .ok_or(self.size)?;
-        if file.read_exact(buf).is_ok() && matches!(file.read(&mut [0]), Ok(0)) {
-            return Ok(());
-        }
-        Err(file.metadata().map_or(self.size, |m| m.len()))
     }
 
     pub(crate) fn mark_definition_language(&mut self, filename: &str) {
@@ -580,38 +506,19 @@ impl FileItem {
         }
     }
 
-    /// Chunked classifier of the binary content of the file chunk by chunk
-    /// accepts path which to reuse the allocated buffer for absolute path read
     pub(crate) fn detect_binary_per_byte(&self, path: &Path, chunk: &mut [u8]) {
-        if self.is_binary() || self.size == 0 {
-            return;
+        if !self.is_binary() && self.size != 0 && file_io::is_binary(path, chunk) {
+            self.set_binary(true);
         }
+    }
 
-        let Ok(file) = std::fs::OpenOptions::new()
-            .write(false)
-            .read(true)
-            .open(path)
-        else {
-            tracing::error!(path = ?path.display(), "Failed to open indexed file");
-            return;
-        };
-        // only classify the first MAX_FFFILE_SIZE bytes, never read large files to EOF
-        let mut file = file.take(MAX_FFFILE_SIZE);
+    pub(crate) fn mark_edited(&mut self) {
+        self.state |= Self::EDITED;
+    }
 
-        loop {
-            match file.read(chunk) {
-                Ok(0) => break,
-                Err(e) => {
-                    tracing::error!(?e, "Failed to read file chunk");
-                    break;
-                }
-                Ok(n) => {
-                    if detect_binary_content(&chunk[..n]) {
-                        self.set_binary(true);
-                        break;
-                    }
-                }
-            }
+    pub(crate) fn mark_scanned_binary(&self) {
+        if self.state & Self::EDITED == 0 && !self.is_deleted() {
+            self.set_binary(true);
         }
     }
 
@@ -651,6 +558,7 @@ impl FileItem {
     }
 
     const NEEDS_STAT: u8 = 1;
+    const EDITED: u8 = 2;
 
     pub(crate) fn size_needs_stat(&self) -> bool {
         self.state & Self::NEEDS_STAT != 0
@@ -794,7 +702,8 @@ impl FileItem {
             return None;
         }
         if self.size_needs_stat() {
-            self.read_current_file(arena, base_path, base_dir, follow_symlinks, limit, buf)?;
+            self.path
+                .read_current_file(arena, base_path, base_dir, follow_symlinks, limit, buf)?;
             return (!detect_binary_content(buf)).then_some(buf.as_slice());
         }
 
@@ -809,7 +718,7 @@ impl FileItem {
             }
         }
 
-        let mut file = self.open_for_search(arena, base_path, base_dir)?;
+        let mut file = self.path.open_for_search(arena, base_path, base_dir)?;
 
         #[cfg(not(target_os = "windows"))]
         if self.size >= FRESH_MMAP_THRESHOLD {
@@ -825,184 +734,6 @@ impl FileItem {
 
         file.read_exact(buf).ok()?;
         Some(buf)
-    }
-
-    pub(crate) fn read_current_file(
-        &self,
-        arena: ArenaPtr,
-        base_path: &Path,
-        base_dir: Option<&std::fs::File>,
-        follow_symlinks: bool,
-        limit: u64,
-        buf: &mut Vec<u8>,
-    ) -> Option<()> {
-        let file = if follow_symlinks {
-            self.open_for_search(arena, base_path, base_dir)?
-        } else {
-            self.open_without_symlinks(arena, base_path, base_dir)?
-        };
-        let metadata = file.metadata().ok()?;
-        if !metadata.is_file() || metadata.len() > limit {
-            return None;
-        }
-        buf.clear();
-        file.take(limit.saturating_add(1)).read_to_end(buf).ok()?;
-        (buf.len() as u64 <= limit).then_some(())
-    }
-
-    fn open_for_search(
-        &self,
-        arena: ArenaPtr,
-        base_path: &Path,
-        #[cfg_attr(not(unix), allow(unused_variables))] base_dir: Option<&std::fs::File>,
-    ) -> Option<std::fs::File> {
-        let mut path_buf = [0u8; PATH_BUF_SIZE];
-        #[cfg(unix)]
-        if let Some(dir) = base_dir
-            && self.relative_path_len() < path_buf.len()
-        {
-            let path = self.write_relative_cstr(arena, &mut path_buf);
-            return open_file_at(dir, path, 0);
-        }
-        let mut options = std::fs::OpenOptions::new();
-        options.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.custom_flags(libc::O_NONBLOCK);
-        }
-        options
-            .open(self.write_absolute_path(arena, base_path, &mut path_buf))
-            .ok()
-    }
-
-    #[cfg(unix)]
-    fn open_without_symlinks(
-        &self,
-        arena: ArenaPtr,
-        base_path: &Path,
-        base_dir: Option<&std::fs::File>,
-    ) -> Option<std::fs::File> {
-        let mut buf = [0; PATH_BUF_SIZE];
-        let len = self.write_relative_cstr(arena, &mut buf).to_bytes().len();
-        let root;
-        let root = match base_dir {
-            Some(dir) => dir,
-            None => {
-                use std::os::unix::fs::OpenOptionsExt;
-                root = std::fs::OpenOptions::new()
-                    .read(true)
-                    .custom_flags(libc::O_DIRECTORY | DIRECTORY_SEARCH)
-                    .open(base_path)
-                    .ok()?;
-                &root
-            }
-        };
-        let mut parent = None;
-        let mut start = 0;
-        while let Some(next) = memchr::memchr(b'/', &buf[start..len]) {
-            let end = start + next;
-            buf[end] = 0;
-            let component = std::ffi::CStr::from_bytes_with_nul(&buf[start..=end]).ok()?;
-            parent = Some(open_file_at(
-                parent.as_ref().unwrap_or(root),
-                component,
-                libc::O_DIRECTORY | libc::O_NOFOLLOW | DIRECTORY_SEARCH,
-            )?);
-            start = end + 1;
-        }
-        let filename = std::ffi::CStr::from_bytes_with_nul(&buf[start..=len]).ok()?;
-        open_file_at(parent.as_ref().unwrap_or(root), filename, libc::O_NOFOLLOW)
-    }
-
-    #[cfg(windows)]
-    fn open_without_symlinks(
-        &self,
-        arena: ArenaPtr,
-        base_path: &Path,
-        _: Option<&std::fs::File>,
-    ) -> Option<std::fs::File> {
-        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-
-        const FILE_SHARE_READ: u32 = 1;
-        const FILE_READ_ATTRIBUTES: u32 = 0x80;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-
-        let mut buf = [0; PATH_BUF_SIZE];
-        let relative = self.path.read_to_buf(arena, &mut buf);
-        let mut components = relative.split('/').peekable();
-        let mut path = std::fs::canonicalize(base_path).ok()?;
-        let mut parents = smallvec::SmallVec::<[std::fs::File; 8]>::new();
-        while let Some(component) = components.next() {
-            if component.contains(':') || component.ends_with(['.', ' ']) {
-                return None;
-            }
-            path.push(component);
-            let mut options = std::fs::OpenOptions::new();
-            options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-            let is_parent = components.peek().is_some();
-            if is_parent {
-                // Hold each directory open without write or delete sharing during descent.
-                options
-                    .access_mode(FILE_READ_ATTRIBUTES)
-                    .share_mode(FILE_SHARE_READ)
-                    .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
-            } else {
-                options.read(true);
-            }
-            let file = options.open(&path).ok()?;
-            if file.metadata().ok()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-                return None;
-            }
-            if !is_parent {
-                return Some(file);
-            }
-            parents.push(file);
-        }
-        None
-    }
-}
-
-#[cfg(any(target_os = "linux", target_os = "android"))]
-const DIRECTORY_SEARCH: libc::c_int = libc::O_PATH;
-#[cfg(any(target_vendor = "apple", target_os = "freebsd", target_os = "netbsd"))]
-const DIRECTORY_SEARCH: libc::c_int = libc::O_SEARCH;
-#[cfg(all(
-    unix,
-    not(any(
-        target_vendor = "apple",
-        target_os = "linux",
-        target_os = "android",
-        target_os = "freebsd",
-        target_os = "netbsd"
-    ))
-))]
-const DIRECTORY_SEARCH: libc::c_int = 0;
-
-#[cfg(unix)]
-fn open_file_at(
-    dir: &std::fs::File,
-    path: &std::ffi::CStr,
-    flags: libc::c_int,
-) -> Option<std::fs::File> {
-    use std::os::fd::{AsRawFd, FromRawFd};
-    loop {
-        // The directory FD stays borrowed. A successful openat returns an owned FD.
-        let fd = unsafe {
-            libc::openat(
-                dir.as_raw_fd(),
-                path.as_ptr(),
-                libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NONBLOCK | flags,
-            )
-        };
-        if fd >= 0 {
-            return Some(unsafe { std::fs::File::from_raw_fd(fd) });
-        }
-        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
-            return None;
-        }
     }
 }
 
@@ -1263,6 +994,9 @@ impl Default for ContentCacheBudget {
 #[cfg(test)]
 mod content_cache_budget_tests {
     use super::*;
+    use std::borrow::Cow;
+    #[cfg(unix)]
+    use std::ffi::OsStr;
 
     #[test]
     fn file_item_fits_48_bytes() {
@@ -1298,19 +1032,21 @@ mod content_cache_budget_tests {
         file.set_path(paths.into_iter().next().unwrap());
         let mut buf = [0; PATH_BUF_SIZE];
         let arena = store.as_arena_ptr();
-        let short = file.write_absolute_path(arena, Path::new("a"), &mut buf);
+        let short = file
+            .path
+            .write_absolute_path(arena, Path::new("a"), &mut buf);
         assert!(matches!(short, Cow::Borrowed(_)));
         assert_eq!(short.as_ref(), Path::new("a").join(relative));
         for n in [PATH_BUF_SIZE - 2, PATH_BUF_SIZE + 1] {
             let base = PathBuf::from("x".repeat(n));
-            let absolute = file.write_absolute_path(arena, &base, &mut buf);
+            let absolute = file.path.write_absolute_path(arena, &base, &mut buf);
             assert_eq!(absolute.as_ref(), base.join(relative));
         }
         #[cfg(unix)]
         {
             use std::os::unix::ffi::OsStrExt;
             let base = Path::new(OsStr::from_bytes(b"dir/\xff"));
-            let absolute = file.write_absolute_path(arena, base, &mut buf);
+            let absolute = file.path.write_absolute_path(arena, base, &mut buf);
             assert_eq!(absolute.as_ref(), base.join(relative));
         }
     }

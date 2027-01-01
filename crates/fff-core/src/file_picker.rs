@@ -45,7 +45,7 @@ use crate::scm::{ScmStatusCache, StatusMap};
 use crate::score::{fuzzy_match_and_score_files, fuzzy_match_byte_offsets_for_page};
 use crate::shared::{SharedFilePicker, SharedFrecency};
 use crate::simd_path::ArenaPtr;
-use crate::stable_vec::StableVec;
+use crate::types::file_io::ScanFile;
 use crate::types::{
     ContentCacheBudget, DirItem, DirSearchResult, FileItem, MixedItemRef, MixedSearchResult,
     PaginationArgs, Score, ScoringContext, SearchResult,
@@ -97,7 +97,7 @@ pub struct FuzzySearchOptions<'a> {
     pub pagination: PaginationArgs,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct FileSync {
     pub(crate) git: Option<ScmWorkspace>,
     // Base path re-rooted into the main checkout when indexing a linked git worktree,
@@ -108,42 +108,35 @@ pub(crate) struct FileSync {
     ///   `files[..indexable_count]` - indexable
     ///   `files[indexable_count..base_count]` - original-unindexable
     ///   `files[base_count..]` - overflow
-    files: StableVec<FileItem>,
+    files: Vec<FileItem>,
     indexable_count: usize,
     base_count: usize,
     /// Number of active present files that exists in the file system
     pub(crate) live_count: usize,
-    /// Sorted directory table. `StableVec` so post-scan snapshots can keep
-    /// the allocation alive across a picker drop without copying, and so
-    /// concurrent readers observe a consistent view via the same shared
-    /// allocation. Dir frecency is updated through the per-entry atomic
-    /// (`DirItem::max_access_frecency`) without `&mut` aliasing.
-    /// Layout mirrors `files`: `dirs[..base_dirs_count]` is the sorted
-    /// scan-built region, `dirs[base_dirs_count..]` holds watcher-appended dirs.
-    dirs: StableVec<DirItem>,
+    // Sorted base directories followed by the overlay directories.
+    dirs: Vec<DirItem>,
     base_dirs_count: usize,
     /// Number of dirs with at least one live file (mirrors `live_count`).
     live_dirs_count: usize,
     /// Overlay layers stacked on the base arena. Each layer owns a contiguous
     /// range of `files`/`dirs` plus its own path arena.
     layers: LayerStack,
-    bigram_index: Option<Arc<BigramFilter>>,
-    bigram_overlay: Option<Arc<parking_lot::RwLock<BigramOverlay>>>,
-    /// Chunk-level deduped path store. Arc so post-scan snapshots can hold
-    /// the arena alive while iterating file paths.
+    bigram_index: Option<Box<BigramFilter>>,
+    bigram_overlay: Option<parking_lot::RwLock<BigramOverlay>>,
+    // Snapshots and workers may outlive this scan.
     chunked_paths: Option<Arc<crate::simd_path::ChunkedPathStore>>,
     // The watcher reuses these rules to filter filesystem events.
     pub(crate) ignore_rules: Option<Arc<crate::walk::WalkIgnoreRules>>,
 }
 
 impl FileSync {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
-            files: StableVec::from_vec_with_reserve(Vec::new(), MAX_OVERFLOW_FILES),
+            files: Vec::new(),
             indexable_count: 0,
             base_count: 0,
             live_count: 0,
-            dirs: StableVec::from_vec_with_reserve(Vec::new(), MAX_OVERFLOW_FILES),
+            dirs: Vec::new(),
             base_dirs_count: 0,
             live_dirs_count: 0,
             layers: LayerStack::new(0, 0),
@@ -196,16 +189,6 @@ impl FileSync {
             (store.chunks(), store.indices())
         };
         path.checked_str(chunks, indices, buf)
-    }
-
-    #[inline]
-    fn files(&self) -> &[FileItem] {
-        &self.files
-    }
-
-    #[inline]
-    fn overflow_files(&self) -> &[FileItem] {
-        &self.files[self.base_count..]
     }
 
     #[inline]
@@ -461,14 +444,11 @@ impl FileSync {
             })
     }
 
-    /// Finds or appends the DirItem for `dir_rel` in the session layer, returning its index.
-    /// `None` when the dir table's overflow capacity is exhausted.
-    fn find_or_add_dir(&mut self, dir_rel: &str) -> Option<u32> {
+    fn find_or_add_dir(&mut self, dir_rel: &str) -> u32 {
         if let Some(idx) = self.find_dir_index(dir_rel) {
-            return Some(idx as u32);
+            return idx as u32;
         }
 
-        self.ensure_capacity(0, 1);
         let chunked = self.layers.session_mut().add_dir_immediate(dir_rel);
 
         let last_seg = if dir_rel.is_empty() {
@@ -484,13 +464,11 @@ impl FileSync {
         self.push_overlay_dir(DirItem::new_in_layer(chunked, last_seg, SESSION_LAYER))
     }
 
-    fn push_overlay_dir(&mut self, dir: DirItem) -> Option<u32> {
+    fn push_overlay_dir(&mut self, dir: DirItem) -> u32 {
         let slot = self.dirs.len() as u32;
-        if !self.dirs.push(dir) {
-            return None;
-        }
+        self.dirs.push(dir);
         self.live_dirs_count += 1;
-        Some(slot)
+        slot
     }
 }
 
@@ -637,11 +615,15 @@ impl FileItem {
         mode: FFFMode,
     ) {
         let mut abs_buf = [0u8; crate::simd_path::PATH_BUF_SIZE];
-        let abs = self.write_absolute_path(arena, base_path, &mut abs_buf);
+        let abs = self
+            .path
+            .write_absolute_path(arena, base_path, &mut abs_buf);
         let access_score = match shared_base {
             Some(shared_base) => {
                 let mut shared_buf = [0u8; crate::simd_path::PATH_BUF_SIZE];
-                let shared = self.write_absolute_path(arena, shared_base, &mut shared_buf);
+                let shared = self
+                    .path
+                    .write_absolute_path(arena, shared_base, &mut shared_buf);
                 reader.access_score(&abs, Some(&shared), mode)
             }
             None => reader.access_score(&abs, None, mode),
@@ -719,7 +701,7 @@ pub struct FilePicker {
     /// consumer thread is spawned lazily once a git workdir is discovered.
     pub(crate) scm_backend: ScmBackend,
     pub(crate) scm_status_worker: Arc<dyn ScmStatusWorker>,
-    cache_budget: Arc<ContentCacheBudget>,
+    cache_budget: ContentCacheBudget,
     has_explicit_cache_budget: bool,
     scanned_files_count: Arc<AtomicUsize>,
     enable_mmap_cache: bool,
@@ -883,7 +865,7 @@ impl FilePicker {
     }
 
     pub fn bigram_overlay(&self) -> Option<&parking_lot::RwLock<BigramOverlay>> {
-        self.sync_data.bigram_overlay.as_deref()
+        self.sync_data.bigram_overlay.as_ref()
     }
 
     pub fn get_file_mut(&mut self, index: usize) -> Option<(ArenaPtr, &mut FileItem)> {
@@ -924,14 +906,14 @@ impl FilePicker {
     }
 
     pub fn set_cache_budget(&mut self, budget: ContentCacheBudget) {
-        self.cache_budget = Arc::new(budget);
+        self.cache_budget = budget;
     }
 
     /// Get all indexed files sorted by path.
     /// Note: Files are stored sorted by PATH for efficient insert/remove.
     /// For frecency-sorted results, use search() which sorts matched results.
     pub fn get_files(&self) -> &[FileItem] {
-        self.sync_data.files()
+        &self.sync_data.files
     }
 
     /// Count of live (non-tombstoned) files. O(1).
@@ -941,7 +923,7 @@ impl FilePicker {
     }
 
     pub fn get_overflow_files(&self) -> &[FileItem] {
-        self.sync_data.overflow_files()
+        &self.sync_data.files[self.sync_data.base_count..]
     }
 
     // Files the watcher appended since the last scan; imported entries grow
@@ -1030,13 +1012,13 @@ impl FilePicker {
 
         // fallback that should never be happening, but it is possible to get the file
         // path from the absolute path using components api as well:
-        let files = self.sync_data.files();
+        let files = &self.sync_data.files;
         let arena = self.arena_base_ptr();
         let mut current = self.base_path.clone();
         let mut path_buf = [0u8; PATH_BUF_SIZE];
 
         for file in files {
-            let abs = file.write_absolute_path(arena, base, &mut path_buf);
+            let abs = file.path.write_absolute_path(arena, base, &mut path_buf);
             let Some(parent) = abs.parent() else {
                 continue;
             };
@@ -1116,7 +1098,7 @@ impl FilePicker {
             background_watcher: None,
             scm_status_worker: scm_backend.create_worker(paused),
             base_path: path,
-            cache_budget: Arc::new(initial_budget),
+            cache_budget: initial_budget,
             has_explicit_cache_budget: has_explicit_budget,
             signals: crate::scan::ScanSignals::default(),
             mode: options.mode,
@@ -1191,7 +1173,6 @@ impl FilePicker {
             picker.mode,
         );
 
-        let warmup = picker.enable_mmap_cache;
         let content_indexing = picker.enable_content_indexing;
         let watch = picker.watch;
         let mode = picker.mode;
@@ -1228,7 +1209,6 @@ impl FilePicker {
             scanned_files_counter,
             trace_span,
             ScanConfig {
-                warmup,
                 content_indexing,
                 watch,
                 auto_cache_budget: true,
@@ -1284,10 +1264,10 @@ impl FilePicker {
             &self.ignore_options,
         )?;
 
-        let file_count = sync.files().len();
+        let file_count = sync.files.len();
         self.commit_new_sync(sync);
         if !self.has_explicit_cache_budget {
-            self.cache_budget = Arc::new(ContentCacheBudget::new_for_repo(file_count));
+            self.cache_budget = ContentCacheBudget::new_for_repo(file_count);
         }
 
         if let Some(handle) = git_handle
@@ -1705,9 +1685,9 @@ impl FilePicker {
     pub(crate) fn set_bigram_index(&mut self, index: BigramFilter) {
         self.ensure_bigram_overlay();
         if !index.incomplete.is_empty()
-            && let Some(overlay) = &self.sync_data.bigram_overlay
+            && let Some(overlay) = &mut self.sync_data.bigram_overlay
         {
-            let overlay = overlay.read();
+            let overlay = overlay.get_mut();
             for &(idx, size) in &index.incomplete {
                 if let Some(file) = self.sync_data.files.get_mut(idx)
                     && !file.is_deleted()
@@ -1717,14 +1697,12 @@ impl FilePicker {
                 }
             }
         }
-        self.sync_data.bigram_index = Some(Arc::new(index));
+        self.sync_data.bigram_index = Some(Box::new(index));
     }
 
     fn ensure_bigram_overlay(&mut self) {
         self.sync_data.bigram_overlay.get_or_insert_with(|| {
-            Arc::new(parking_lot::RwLock::new(BigramOverlay::new(
-                self.sync_data.indexable_count,
-            )))
+            parking_lot::RwLock::new(BigramOverlay::new(self.sync_data.indexable_count))
         });
     }
 
@@ -1736,45 +1714,21 @@ impl FilePicker {
         Arc::clone(&self.scanned_files_count)
     }
 
-    /// Capture raw pointers to the picker's internal arrays for off-lock use.
-    ///
-    /// Sets `post_scan_indexing_active` and returns a snapshot that clears it
-    /// on drop. This is the ONLY approved way to escape the lock for
-    /// long-running parallel work (git status, warmup, bigram).
-    ///
-    /// Returns `None` if `post_scan_indexing_active` is already set — this
-    /// means another post-scan is in flight and we must not create a second
-    /// set of dangling pointers.
-    ///
-    /// # Safety
-    /// 1. `walk_filesystem` reserved `MAX_OVERFLOW_FILES` capacity on the
-    ///    files Vec at creation — watcher pushes cannot reallocate it.
-    /// 2. `post_scan_indexing_active` is set — prevents `commit_new_sync`
-    ///    from replacing the Vec (ScanJob::new checks this flag).
-    /// 3. Only `[..base_count]` is accessed — base files use the immutable
-    ///    base arena. Overflow files use a different arena.
-    pub(crate) unsafe fn post_scan_snapshot(&self) -> Option<PostScanUnsafeSnapshot> {
-        if self
-            .signals
-            .post_scan_indexing_active
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            tracing::error!(
-                "Can not acquire post scan unsafe snapshot, someone already acquired it"
-            );
-            return None;
-        }
-
-        Some(PostScanUnsafeSnapshot {
-            files: self.sync_data.files.clone(),
-            arena: self.sync_data.chunked_paths.as_ref().map(Arc::clone),
-            base_count: self.sync_data.base_count,
+    pub(crate) fn post_scan_snapshot(&self) -> Option<PostScanSnapshot> {
+        let arena = self.sync_data.chunked_paths.clone()?;
+        let flag = &self.signals.post_scan_indexing_active;
+        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()?;
+        Some(PostScanSnapshot {
+            arena,
             indexable_count: self.sync_data.indexable_count,
             base_path: self.base_path.clone(),
-            post_scan_flag: Arc::clone(&self.signals.post_scan_indexing_active),
-            _budget: Arc::clone(&self.cache_budget),
+            post_scan_flag: Arc::clone(flag),
         })
+    }
+
+    pub(crate) fn scan_files(&self) -> Vec<ScanFile> {
+        ScanFile::capture(self.files_in_layer(0))
     }
 
     pub(crate) fn unchanged_text_files(&self, previous: &FileSync) -> Vec<u64> {
@@ -1921,7 +1875,7 @@ impl FilePicker {
     pub fn get_file_by_path(&self, path: impl AsRef<Path>) -> Option<&FileItem> {
         self.sync_data
             .find_file_index(path.as_ref(), &self.base_path)
-            .and_then(|index| self.sync_data.files().get(index))
+            .and_then(|index| self.sync_data.files.get(index))
     }
 
     pub fn get_mut_file_by_path(
@@ -1966,6 +1920,7 @@ impl FilePicker {
             .map(|d| d.as_secs());
 
         file.update_metadata(&self.cache_budget, modified_time, Some(size));
+        file.mark_edited();
 
         let restored = file.size_needs_stat();
         if restored {
@@ -1978,7 +1933,7 @@ impl FilePicker {
         }
 
         if pos < sync.indexable_count
-            && let Some(overlay) = &sync.bigram_overlay
+            && let Some(overlay) = &mut sync.bigram_overlay
         {
             // Restored paths keep needs_stat for checked reads. After an edit, bypass
             // the old bigrams until a full scan rebuilds the content index.
@@ -1987,10 +1942,10 @@ impl FilePicker {
             } else {
                 read_overlay_bigrams(path, size)
             };
-            overlay.write().set_modified(pos, keys);
+            overlay.get_mut().set_modified(pos, keys);
         }
 
-        self.sync_data.files().get(pos)
+        self.sync_data.files.get(pos)
     }
 
     /// Adds a new file to picker, if the file can not be added returns `None`
@@ -2001,23 +1956,10 @@ impl FilePicker {
         self.add_new_file_inner(path)
     }
 
-    fn reserve_session_slot(&mut self) -> Option<()> {
-        if self.watcher_additions() >= MAX_OVERFLOW_FILES
-            || self.sync_data.files.len() == self.sync_data.files.capacity()
-        {
-            if !self.is_restoring_base() {
-                return None;
-            }
-            if self.sync_data.ensure_capacity(1, 0) {
-                self.cache_budget.reset();
-            }
-        }
-
-        Some(())
-    }
-
     fn add_new_file_inner(&mut self, path: &Path) -> Option<&FileItem> {
-        self.reserve_session_slot()?;
+        if self.watcher_additions() >= MAX_OVERFLOW_FILES && !self.is_restoring_base() {
+            return None;
+        }
         // On Windows `pathdiff::diff_paths` is byte-wise, so a short-name
         // input never shares a prefix with the canonicalized base_path and
         // the resulting relative path becomes absolute. Canonicalize first.
@@ -2056,7 +1998,7 @@ impl FilePicker {
         rel_path: &str,
     ) -> Option<&FileItem> {
         let dir_rel = &rel_path[..file_item.path.filename_offset as usize];
-        let parent_dir = self.sync_data.find_or_add_dir(dir_rel)?;
+        let parent_dir = self.sync_data.find_or_add_dir(dir_rel);
 
         let chunked = self
             .sync_data
@@ -2068,9 +2010,7 @@ impl FilePicker {
         file_item.set_layer(SESSION_LAYER);
         file_item.parent_dir_index = parent_dir;
 
-        if !self.sync_data.files.push(file_item) {
-            return None;
-        }
+        self.sync_data.files.push(file_item);
 
         self.sync_data.live_count += 1;
         // Dir may have been tombstoned by an earlier removal; a new file
@@ -2091,9 +2031,9 @@ impl FilePicker {
 
         // Only base-region files participate in the bigram overlay
         if index < self.sync_data.base_count
-            && let Some(ref overlay) = self.sync_data.bigram_overlay
+            && let Some(overlay) = &mut self.sync_data.bigram_overlay
         {
-            overlay.write().delete_file(index);
+            overlay.get_mut().delete_file(index);
         }
 
         self.sync_data.live_count -= 1;
@@ -2188,7 +2128,11 @@ impl FilePicker {
             |file, arena| {
                 file.invalidate_mmap(cache_budget);
                 if let Some(callback) = callback.as_mut() {
-                    callback(&file.write_absolute_path(arena, &base_path, &mut path_buf));
+                    callback(
+                        &file
+                            .path
+                            .write_absolute_path(arena, &base_path, &mut path_buf),
+                    );
                 }
             },
         );
@@ -2295,39 +2239,18 @@ impl Drop for FilePicker {
     }
 }
 
-/// Snapshot of FilePicker state for off-lock post-scan work.
-///
-/// Each data field is an Arc-shared clone of the picker's backing
-/// allocation, so dropping the `FilePicker` (e.g. via
-/// `SharedFilePicker::write().take()`) cannot free memory this
-/// snapshot is still reading — UAF is impossible by construction.
-///
-/// Implements `Drop` to clear `post_scan_indexing_active`. Since only
-/// one snapshot can exist at a time (enforced by the flag check in
-/// `post_scan_snapshot`) and it is always created/dropped within
-/// `ScanJob::run`, `scan_job_running == false` implies no live snapshot.
-pub(crate) struct PostScanUnsafeSnapshot {
-    pub files: StableVec<FileItem>,
-    pub arena: Option<Arc<crate::simd_path::ChunkedPathStore>>,
-    // TODO figure this out
-    pub _budget: Arc<crate::types::ContentCacheBudget>,
-    pub base_count: usize,
+pub(crate) struct PostScanSnapshot {
+    pub arena: Arc<crate::simd_path::ChunkedPathStore>,
     pub indexable_count: usize,
     pub base_path: PathBuf,
     post_scan_flag: Arc<AtomicBool>,
 }
 
-impl Drop for PostScanUnsafeSnapshot {
+impl Drop for PostScanSnapshot {
     fn drop(&mut self) {
         self.post_scan_flag.store(false, Ordering::Release);
     }
 }
-
-// SAFETY: every data field is Arc-shared and outlives the snapshot
-// via its own refcount. The mutable cast in `apply_git_status_and_frecency`
-// is consumed on the scan thread under the single-writer discipline.
-unsafe impl Send for PostScanUnsafeSnapshot {}
-unsafe impl Sync for PostScanUnsafeSnapshot {}
 
 /// A point-in-time snapshot of the file-scanning progress.
 ///
@@ -2420,7 +2343,7 @@ impl FileSync {
         walked_dirs.dedup();
 
         let mut builder = crate::simd_path::ChunkedPathStoreBuilder::new(pairs.len());
-        let dirs = populates_dirs_files_chunked_storage(&mut pairs, &walked_dirs, &mut builder);
+        let mut dirs = build_path_store(&mut pairs, &walked_dirs, &mut builder);
         drop(walked_dirs);
 
         let mut files: Vec<FileItem> = pairs.into_iter().map(|(file, _)| file).collect();
@@ -2486,12 +2409,14 @@ impl FileSync {
         let base_count = files.len();
         let base_dirs_count = dirs.len();
 
+        files.reserve_exact(MAX_OVERFLOW_FILES);
+        dirs.reserve_exact(MAX_OVERFLOW_FILES);
         Ok(FileSync {
-            files: StableVec::from_vec_with_reserve(files, MAX_OVERFLOW_FILES),
+            files,
             indexable_count,
             base_count,
             live_count: base_count,
-            dirs: StableVec::from_vec_with_reserve(dirs, MAX_OVERFLOW_FILES),
+            dirs,
             base_dirs_count,
             live_dirs_count: base_dirs_count,
             layers: LayerStack::new(base_count, base_dirs_count),
@@ -2505,40 +2430,8 @@ impl FileSync {
     }
 }
 
-/// Pre-populate mmap caches for cold tail files so the first grep search
-/// doesn't pay the mmap creation + page fault cost.
-#[allow(dead_code)]
-#[tracing::instrument(skip(files), name = "warmup_mmaps", level = Level::DEBUG)]
-pub(crate) fn warmup_mmaps(
-    files: &[FileItem],
-    budget: &ContentCacheBudget,
-    base_path: &Path,
-    arena: ArenaPtr,
-) {
-    // for most of the use cases mmaps limit would be significantly smaller than arepo
-    for file in files.iter() {
-        if file.is_likely_hot()
-            || file.is_binary()
-            || file.size == 0
-            || file.size > budget.max_file_size
-        {
-            continue;
-        }
-
-        let _ = file.get_cached_content(arena, base_path, budget);
-
-        if budget.is_exhausted() {
-            break;
-        }
-    }
-}
-
-/// This does both thing (yes sorry all the OOP morons)
-/// in one go: populates files chunked storage and builds the dir table from
-/// `walked_dirs` (every dir the walker visited: sorted, '/'-terminated,
-/// deduped), merging file parents in a single lockstep sweep so dirs with no
-/// files (empty subtrees, pure ancestors) are indexed and searchable too.
-fn populates_dirs_files_chunked_storage<'a>(
+// Merge walked directories and parent paths in a single sorted pass.
+fn build_path_store<'a>(
     pairs: &'a mut [(FileItem, String)],
     walked_dirs: &[String],
     chunk_storage: &mut crate::simd_path::ChunkedPathStoreBuilder,
@@ -2862,7 +2755,7 @@ mod tests {
                 assert_eq!(picker.grep(&query, &opts).files_with_matches, 1);
             }
             let index = crate::index::build_bigram_index(
-                picker.get_files(),
+                &mut picker.scan_files(),
                 picker.base_path(),
                 picker.arena_base_ptr(),
                 crate::parallelism::indexing_pool(),
@@ -2919,7 +2812,7 @@ mod tests {
         std::fs::write(&resized, "x").unwrap();
         std::fs::remove_file(&missing).unwrap();
         let index = crate::index::build_bigram_index(
-            picker.get_files(),
+            &mut picker.scan_files(),
             picker.base_path(),
             picker.arena_base_ptr(),
             crate::parallelism::indexing_pool(),
@@ -3164,7 +3057,7 @@ mod tests {
             .collect();
 
         let mut builder = crate::simd_path::ChunkedPathStoreBuilder::new(pairs.len());
-        let dirs = populates_dirs_files_chunked_storage(&mut pairs, &walked, &mut builder);
+        let dirs = build_path_store(&mut pairs, &walked, &mut builder);
         let store = builder.finish();
         let arena = store.as_arena_ptr();
 

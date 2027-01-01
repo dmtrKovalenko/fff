@@ -1,13 +1,14 @@
-use crate::constants::MAX_INDEXABLE_FILE_SIZE;
 use ahash::AHashMap;
 use rayon::iter::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator};
-use rayon::slice::ParallelSlice;
+use rayon::slice::ParallelSliceMut;
 use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+#[cfg(test)]
+use crate::FileItem;
 use crate::index::ColumnSlab;
-use crate::{FileItem, constants};
+use crate::{constants, types::file_io::ScanFile};
 
 /// Maximum number of distinct bigrams tracked in the inverted index.
 /// 95 printable ASCII chars (32..=126) after lowercasing → ~70 distinct → 4900 possible.
@@ -1180,7 +1181,7 @@ thread_local! {
 
 #[tracing::instrument(skip_all, name = "Building Bigram Index", level = tracing::Level::DEBUG)]
 pub(crate) fn build_bigram_index(
-    files: &[FileItem],
+    files: &mut [ScanFile],
     base_path: &std::path::Path,
     arena: crate::simd_path::ArenaPtr,
     pool: &rayon::ThreadPool,
@@ -1198,7 +1199,7 @@ pub(crate) fn build_bigram_index(
     // Use thread-local buffers because the watcher can invalidate cached mappings.
     pool.install(|| {
         files
-            .par_chunks(BIGRAM_CHUNK_FILES)
+            .par_chunks_mut(BIGRAM_CHUNK_FILES)
             .enumerate()
             .for_each(|(chunk_idx, chunk)| {
                 let base_idx = chunk_idx * BIGRAM_CHUNK_FILES;
@@ -1216,33 +1217,20 @@ pub(crate) fn build_bigram_index(
                         skip_words: chunk_words,
                     };
                     let mut populated = 0;
-                    for (offset, file) in chunk.iter().enumerate() {
-                        if file.is_binary() || file.size == 0 {
+                    for (offset, file) in chunk.iter_mut().enumerate() {
+                        if file.size == 0 {
                             continue;
                         }
 
                         READ_BUF.with(|read_cell| {
                             let mut buf = read_cell.borrow_mut();
-                            let result = if file.size_needs_stat() {
-                                file.read_current_file(
-                                    arena,
-                                    base_path,
-                                    base_dir.as_ref(),
-                                    follow_symlinks,
-                                    MAX_INDEXABLE_FILE_SIZE as u64,
-                                    &mut buf,
-                                )
-                                .map(|()| buf.as_slice())
-                                .ok_or(file.size)
-                            } else {
-                                let want = (file.size as usize).min(MAX_INDEXABLE_FILE_SIZE);
-                                if buf.len() < want {
-                                    buf.resize(want, 0);
-                                }
-                                let bytes = &mut buf[..want];
-                                file.read_for_index(base_path, arena, base_dir.as_ref(), bytes)
-                                    .map(|()| &*bytes)
-                            };
+                            let result = file.read_for_index(
+                                base_path,
+                                arena,
+                                base_dir.as_ref(),
+                                follow_symlinks,
+                                &mut buf,
+                            );
                             let bytes = match result {
                                 Ok(bytes) => bytes,
                                 Err(size) => {
@@ -1250,9 +1238,8 @@ pub(crate) fn build_bigram_index(
                                     return;
                                 }
                             };
-                            let binary = crate::types::detect_binary_content(bytes);
-                            file.set_binary(binary);
-                            if !binary
+                            file.detected_binary = crate::types::detect_binary_content(bytes);
+                            if !file.detected_binary
                                 && builder.add_file_content_to(&skip_builder, offset, bytes, bases)
                             {
                                 populated += 1;
@@ -1286,7 +1273,7 @@ pub(crate) fn build_bigram_index(
 
 #[tracing::instrument(skip_all, name = "Sniffing Large Files Binary", level = tracing::Level::DEBUG)]
 pub(crate) fn sniff_binary_for_non_indexable(
-    files: &[FileItem],
+    files: &mut [ScanFile],
     file_offset: usize,
     known_text: &[u64],
     base_path: &std::path::Path,
@@ -1299,7 +1286,7 @@ pub(crate) fn sniff_binary_for_non_indexable(
     let mut chunk = vec![0u8; crate::types::BINARY_CLASSIFICATION_CHUNK_SIZE];
     use std::sync::atomic::Ordering;
 
-    for (i, file) in files.iter().enumerate() {
+    for (i, file) in files.iter_mut().enumerate() {
         // check every 256 files to avoid useless work
         if (i & 0xFF) == 0 && cancelled.load(Ordering::Acquire) {
             return;
@@ -1307,7 +1294,7 @@ pub(crate) fn sniff_binary_for_non_indexable(
 
         let file_index = file_offset + i;
         // check only the files that we are able to grep
-        if file.size_needs_stat()
+        if file.needs_stat
             || file.size == 0
             || file.size > constants::MAX_FFFILE_SIZE
             || known_text
@@ -1317,8 +1304,10 @@ pub(crate) fn sniff_binary_for_non_indexable(
             continue;
         }
 
-        let abs = file.write_absolute_path(arena, base_path, &mut path_buf);
-        file.detect_binary_per_byte(&abs, &mut chunk);
+        let abs = file
+            .path
+            .write_absolute_path(arena, base_path, &mut path_buf);
+        file.detected_binary = crate::types::file_io::is_binary(&abs, &mut chunk);
     }
 }
 
@@ -1826,7 +1815,7 @@ mod tests {
         }
 
         let index = build_bigram_index(
-            &files,
+            &mut ScanFile::capture(&files),
             base,
             store.as_arena_ptr(),
             &crate::parallelism::BACKGROUND_THREAD_POOL,

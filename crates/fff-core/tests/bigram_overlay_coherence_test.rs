@@ -683,8 +683,7 @@ fn bigram_overlay_coherence_overflow_file_edit_and_delete() {
         }
     }
 
-    // Verify 5 overflow remain live (tombstones still occupy slots by design —
-    // StableVec never shifts, so get_overflow_files().len() stays at 10).
+    // Five overflow files remain live and five tombstones keep their slots.
     {
         let guard = shared_picker.read().unwrap();
         let picker = guard.as_ref().unwrap();

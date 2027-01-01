@@ -112,6 +112,7 @@ dunce = { workspace = true }
 # signal-hook only compiles on unix; we wrap the SIGSEGV handler behind cfg(unix)
 [target.'cfg(unix)'.dependencies]
 signal-hook-registry = { workspace = true }
+rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
 git2 = { workspace = true }
