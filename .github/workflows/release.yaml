@@ -257,9 +257,24 @@ jobs:
           version: 0.17.1
 
       - name: Install cargo-c
+        if: runner.os != 'Windows'
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-c
+
+      - name: Install cargo-c for Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          # Both Windows targets use an x64 host. Source builds can exceed the Windows command length limit.
+          $archive = "$env:RUNNER_TEMP\cargo-c.zip"
+          $tools = "$env:RUNNER_TEMP\cargo-c"
+          Invoke-WebRequest https://github.com/lu-zero/cargo-c/releases/download/v0.10.29/cargo-c-windows-msvc.zip -OutFile $archive -MaximumRetryCount 3
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne 'ea765301dd30f9160244aaa58320a24d34e83e0fa8aa19136d24d224450fd6f2') {
+            throw 'Invalid cargo-c archive checksum'
+          }
+          Expand-Archive $archive -DestinationPath $tools
+          $tools >> $env:GITHUB_PATH
 
       - name: Build for Linux
         if: contains(matrix.os, 'ubuntu') && !contains(matrix.target, 'android')
