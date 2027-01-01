@@ -2815,11 +2815,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("file");
         let mut overlay = BigramOverlay::new(1);
-        let needle = crate::index::extract_bigrams(b"needle");
         let mut item = FileItem::new_raw(0, 3, 0, None, false);
         overlay.modify_file(0, b"old");
         overlay.set_modified(0, read_overlay_bigrams(&path, &item));
-        assert_eq!(overlay.query_modified(&needle), [0]);
+        assert!(overlay.query_modified(b"needle").eq([0]));
 
         std::fs::write(&path, b"new").unwrap();
         for size in [2, 4, crate::constants::MAX_INDEXABLE_FILE_SIZE as u64 + 1] {
@@ -2828,11 +2827,8 @@ mod tests {
         }
         item.size = 3;
         overlay.set_modified(0, read_overlay_bigrams(&path, &item));
-        assert!(overlay.query_modified(&needle).is_empty());
-        assert_eq!(
-            overlay.query_modified(&crate::index::extract_bigrams(b"new")),
-            [0]
-        );
+        assert!(overlay.query_modified(b"needle").next().is_none());
+        assert!(overlay.query_modified(b"new").eq([0]));
 
         std::fs::write(&path, b"a\0b").unwrap();
         assert!(read_overlay_bigrams(&path, &item).is_none());

@@ -1,8 +1,5 @@
-use super::{BigramFilter, BigramOverlay, extract_bigrams};
-use super::{fuzzy_to_bigram_query, regex_to_bigram_query};
-
-/// Number of evenly-spaced probe bigrams used by the fuzzy candidate query.
-const FUZZY_PROBE_COUNT: usize = 7;
+use super::{BigramFilter, BigramOverlay};
+use super::{fuzzy_bitset, regex_to_bigram_query};
 
 #[inline]
 fn set_bit(candidates: &mut [u64], file_idx: usize) {
@@ -56,8 +53,7 @@ pub(crate) fn literal_candidates(
     if let Some(overlay) = overlay {
         clear_tombstones(&mut candidates, overlay);
         for pattern in patterns {
-            let pattern_bigrams = extract_bigrams(pattern.as_bytes());
-            for file_idx in overlay.query_modified(&pattern_bigrams) {
+            for file_idx in overlay.query_modified(pattern.as_bytes()) {
                 set_bit(&mut candidates, file_idx);
             }
         }
@@ -73,15 +69,11 @@ pub(crate) fn literal_candidates(
 pub(crate) fn regex_candidates(
     index: Option<&BigramFilter>,
     overlay: Option<&BigramOverlay>,
-    pattern: &str,
+    hir: &regex_syntax::hir::Hir,
 ) -> Option<Vec<u64>> {
     let index = ready_index(index)?;
 
-    let bq = regex_to_bigram_query(pattern);
-    if bq.is_any() {
-        return None;
-    }
-    let candidates = bq.evaluate(index)?;
+    let candidates = regex_to_bigram_query(hir).evaluate(index)?;
     Some(add_all_modified(candidates, overlay))
 }
 
@@ -95,11 +87,7 @@ pub(crate) fn fuzzy_candidates(
 ) -> Option<Vec<u64>> {
     let index = ready_index(index)?;
 
-    let bq = fuzzy_to_bigram_query(pattern, FUZZY_PROBE_COUNT);
-    if bq.is_any() {
-        return None;
-    }
-    let candidates = bq.evaluate(index)?;
+    let candidates = fuzzy_bitset(index, pattern)?;
     Some(add_all_modified(candidates, overlay))
 }
 
