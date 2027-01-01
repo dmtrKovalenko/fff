@@ -89,6 +89,7 @@ gitoxide = { package = "gix", version = "0.81", default-features = false, option
 bitflags = "2"
 globset = { workspace = true, optional = true }
 fff-grep = { workspace = true }
+bstr = { version = "1.12", default-features = false, features = ["std"] }
 aho-corasick = "1"
 memchr = "2"
 heed = { workspace = true }

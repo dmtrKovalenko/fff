@@ -1,4 +1,5 @@
 use super::types::{GrepMatch, GrepSearchOptions};
+use bstr::ByteSlice;
 use fff_grep::{Searcher, SinkMatch};
 use smallvec::SmallVec;
 
@@ -18,12 +19,11 @@ pub(super) fn prepare_line<'a>(searcher: &Searcher, mat: &SinkMatch<'a>) -> (&'a
 }
 
 #[inline]
-pub(super) fn strip_line_terminators(bytes: &[u8]) -> &[u8] {
-    let mut len = bytes.len();
-    while len > 0 && matches!(bytes[len - 1], b'\n' | b'\r') {
-        len -= 1;
+pub(super) fn strip_line_terminators(mut bytes: &[u8]) -> &[u8] {
+    while let [rest @ .., b'\n' | b'\r'] = bytes {
+        bytes = rest;
     }
-    &bytes[..len]
+    bytes
 }
 
 pub(super) struct SinkState<'a> {
@@ -86,24 +86,20 @@ impl<'a> SinkState<'a> {
         mat: &SinkMatch<'_>,
         extra_after: Option<&[u8]>,
     ) -> (Vec<String>, Vec<String>) {
-        if self.options.before_context == 0 && self.after_context == 0 && extra_after.is_none() {
+        let before_count = self.options.before_context;
+        if before_count == 0 && self.after_context == 0 && extra_after.is_none() {
             return Default::default();
         }
         let buffer = mat.buffer();
         let range = mat.bytes_range_in_buffer();
         // Most requests need only one or two lines. Bound the reservation even for unlimited context.
         let context = |lines: usize, bytes: usize| Vec::with_capacity(lines.min(bytes).min(8));
-        let mut before = context(self.options.before_context, range.start);
-        let mut after = context(self.after_context, buffer.len() - range.end);
-
-        let mut start = range.start;
-        for _ in 0..self.options.before_context {
-            if start == 0 {
-                break;
-            }
-            let end = start - 1;
-            start = memchr::memrchr(b'\n', &buffer[..end]).map_or(0, |pos| pos + 1);
-            before.push(context_line(&buffer[start..end]));
+        let previous = &buffer[..range.start];
+        let following = &buffer[range.end..];
+        let mut before = context(before_count, previous.len());
+        let mut after = context(self.after_context, following.len());
+        for line in previous.lines_with_terminator().rev().take(before_count) {
+            before.push(context_line(line));
         }
         before.reverse();
 
@@ -114,43 +110,27 @@ impl<'a> SinkState<'a> {
                     .map(|line| display_text(strip_line_terminators(line))),
             );
         }
-        let mut start = range.end;
-        for _ in 0..self.after_context {
-            if start >= buffer.len() {
-                break;
-            }
-            let end =
-                memchr::memchr(b'\n', &buffer[start..]).map_or(buffer.len(), |pos| start + pos);
-            after.push(context_line(&buffer[start..end]));
-            start = end + 1;
+        for line in following.lines_with_terminator().take(self.after_context) {
+            after.push(context_line(line));
         }
         (before, after)
     }
 }
 
 fn context_line(line: &[u8]) -> String {
+    let line = line.strip_suffix(b"\n").unwrap_or(line);
     let line = line.strip_suffix(b"\r").unwrap_or(line);
     display_text(truncate_display_bytes(line))
 }
 
-/// Truncate a byte slice for display, respecting UTF-8 char boundaries.
 #[inline]
 pub(super) fn truncate_display_bytes(bytes: &[u8]) -> &[u8] {
-    if bytes.len() <= MAX_LINE_DISPLAY_LEN {
-        bytes
-    } else {
-        let mut end = MAX_LINE_DISPLAY_LEN;
-        while end > 0 && !is_utf8_char_boundary(bytes[end]) {
-            end -= 1;
-        }
-        &bytes[..end]
-    }
-}
-
-// copied from the rust u8 private method
-#[inline]
-const fn is_utf8_char_boundary(b: u8) -> bool {
-    (b as i8) >= -0x40
+    let Some(prefix) = bytes.get(..=MAX_LINE_DISPLAY_LEN) else {
+        return bytes;
+    };
+    // UTF-8 continuation bytes start with the bits 10.
+    let end = prefix.iter().rposition(|b| b & 0xc0 != 0x80).unwrap_or(0);
+    &bytes[..end]
 }
 
 #[inline]
@@ -158,5 +138,41 @@ pub(super) fn display_text(line: &[u8]) -> String {
     match str::from_utf8(line) {
         Ok(text) => text.to_owned(),
         Err(_) => String::from_utf8_lossy(line).into_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display_never_splits_a_code_point_at_the_byte_limit() {
+        for ch in ['x', '¿', '€', '🦀'] {
+            for available in 0..=ch.len_utf8() {
+                let prefix = "a".repeat(MAX_LINE_DISPLAY_LEN - available);
+                let line = format!("{prefix}{ch}");
+                let expected = if available < ch.len_utf8() {
+                    &prefix
+                } else {
+                    &line
+                };
+                assert_eq!(truncate_display_bytes(line.as_bytes()), expected.as_bytes());
+                assert_eq!(context_line(format!("{line}\r").as_bytes()), *expected);
+            }
+        }
+        let invalid = [0x80; MAX_LINE_DISPLAY_LEN + 1];
+        let exact = &invalid[..MAX_LINE_DISPLAY_LEN];
+        assert_eq!(truncate_display_bytes(exact), exact);
+        assert!(truncate_display_bytes(&invalid).is_empty());
+        assert_eq!(context_line(b"a\xff\r"), "a\u{fffd}");
+    }
+
+    #[test]
+    fn strip_terminators_preserves_interior_line_breaks() {
+        assert_eq!(context_line(b"end\r\r\n"), "end\r");
+        assert_eq!(context_line(b"end\r"), "end");
+        assert!(strip_line_terminators(b"").is_empty());
+        assert!(strip_line_terminators(b"\r\n\n").is_empty());
+        assert_eq!(strip_line_terminators(b"a\rb\nc\r\n"), b"a\rb\nc");
     }
 }

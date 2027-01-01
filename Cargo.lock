@@ -840,6 +840,7 @@ dependencies = [
  "aho-corasick",
  "bitflags 2.11.0",
  "blake3",
+ "bstr",
  "criterion",
  "dirs",
  "dunce",

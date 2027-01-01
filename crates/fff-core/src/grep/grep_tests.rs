@@ -941,6 +941,20 @@ fn large_tail_files_keep_rank_and_allow_resuming_after_cancellation() {
 }
 
 #[test]
+fn regex_highlights_stop_before_the_end_of_the_displayed_line() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("hit.txt"), b"hit more").unwrap();
+    let options = GrepSearchOptions {
+        mode: GrepMode::Regex,
+        ..Default::default()
+    };
+    let picker = unindexed_picker(&root);
+    let result = picker.grep(&parse_grep_query("hit|$"), &options);
+    assert_eq!(result.matches.len(), 1);
+    assert_eq!(result.matches[0].match_byte_offsets.as_slice(), [(0, 3)]);
+}
+
+#[test]
 fn highlights_and_context_keep_byte_positions_across_modes() {
     let root = tempfile::tempdir().unwrap();
     let prefix = "before\r\n\r\n";
