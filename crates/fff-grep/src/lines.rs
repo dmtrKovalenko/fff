@@ -31,35 +31,18 @@ impl LineStep {
         }
     }
 
-    /// Like next, but returns a `Match` instead of a tuple.
+    /// Return the next nonempty line including its terminator, if present.
     #[inline(always)]
     pub fn next_match(&mut self, bytes: &[u8]) -> Option<Match> {
-        self.next_impl(bytes).map(|(s, e)| Match::new(s, e))
-    }
-
-    #[inline(always)]
-    fn next_impl(&mut self, mut bytes: &[u8]) -> Option<(usize, usize)> {
-        bytes = &bytes[..self.end];
-        match bytes[self.pos..].find_byte(self.line_term) {
-            None => {
-                if self.pos < bytes.len() {
-                    let m = (self.pos, bytes.len());
-                    assert!(m.0 <= m.1);
-
-                    self.pos = m.1;
-                    Some(m)
-                } else {
-                    None
-                }
-            }
-            Some(line_end) => {
-                let m = (self.pos, self.pos + line_end + 1);
-                assert!(m.0 <= m.1);
-
-                self.pos = m.1;
-                Some(m)
-            }
+        let start = self.pos;
+        let rest = &bytes[start..self.end];
+        if rest.is_empty() {
+            return None;
         }
+        self.pos = rest
+            .find_byte(self.line_term)
+            .map_or(self.end, |i| start + i + 1);
+        Some(Match::new(start, self.pos))
     }
 }
 
@@ -71,12 +54,7 @@ pub fn count(bytes: &[u8], line_term: u8) -> u64 {
 /// Given a line that possibly ends with a terminator, return that line without the terminator.
 #[inline(always)]
 pub fn without_terminator(bytes: &[u8], line_term: LineTerminator) -> &[u8] {
-    let line_term = line_term.as_bytes();
-    let start = bytes.len().saturating_sub(line_term.len());
-    if bytes.get(start..) == Some(line_term) {
-        return &bytes[..bytes.len() - line_term.len()];
-    }
-    bytes
+    bytes.strip_suffix(line_term.as_bytes()).unwrap_or(bytes)
 }
 
 /// Return the start and end offsets of the lines containing the given range
@@ -119,6 +97,7 @@ and exhibited clearly, with a label attached.\
         let mut results = vec![];
         let mut it = LineStep::new(b'\n', 0, text.len());
         while let Some(m) = it.next_match(text.as_bytes()) {
+            assert!(!m.is_empty() && results.len() < text.len());
             results.push(&text[m]);
         }
         results
@@ -128,6 +107,7 @@ and exhibited clearly, with a label attached.\
         let mut results = vec![];
         let mut it = LineStep::new(b'\n', 0, text.len());
         while let Some(m) = it.next_match(text.as_bytes()) {
+            assert!(!m.is_empty() && results.len() < text.len());
             results.push(m.start()..m.end());
         }
         results
@@ -228,5 +208,23 @@ and exhibited clearly, with a label attached.\
     fn line_iter_empty() {
         let mut it = LineStep::new(b'\n', 0, 0);
         assert_eq!(it.next_match(b"abc"), None);
+    }
+
+    #[test]
+    fn bounded_records_and_terminators() {
+        let text = b".ab\0\0cd\0.";
+        let mut step = LineStep::new(0, 1, 7);
+        for range in [m(1, 4), m(4, 5), m(5, 7)] {
+            assert_eq!(step.next_match(text), Some(range));
+        }
+        assert_eq!(step.next_match(text), None);
+        let nul = LineTerminator::byte(0);
+        assert_eq!(without_terminator(b"", nul), b"");
+        assert_eq!(without_terminator(b"abc", nul), b"abc");
+        assert_eq!(without_terminator(b"abc\0\0", nul), b"abc\0");
+        assert_eq!(
+            without_terminator(b"a\r\n", LineTerminator::default()),
+            b"a\r"
+        );
     }
 }
