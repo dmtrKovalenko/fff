@@ -25,32 +25,31 @@ mod imp {
 
 #[cfg(windows)]
 mod imp {
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT};
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::{INVALID_HANDLE_VALUE, WAIT_TIMEOUT};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32, Process32First, Process32Next, TH32CS_SNAPPROCESS,
     };
     use windows_sys::Win32::System::Threading::{
-        GetCurrentProcessId, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+        OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
     };
 
     pub struct ParentWatcher {
-        handle: HANDLE,
+        handle: OwnedHandle,
         ppid: u32,
     }
-
-    // HANDLE is a raw pointer; it is only ever used via WaitForSingleObject
-    // which is thread-safe, so moving/sharing the watcher across threads is fine.
-    unsafe impl Send for ParentWatcher {}
-    unsafe impl Sync for ParentWatcher {}
 
     impl ParentWatcher {
         pub fn new() -> Option<Self> {
             let ppid = parent_pid_of_current()?;
-            let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, ppid) };
-            if handle.is_null() {
-                return None;
-            }
-            // Holding the handle pins the PID, preventing reuse for the process lifetime
+            // SAFETY: a non-null OpenProcess result transfers one owned handle.
+            let handle = unsafe {
+                let raw = OpenProcess(PROCESS_SYNCHRONIZE, 0, ppid);
+                if raw.is_null() {
+                    return None;
+                }
+                OwnedHandle::from_raw_handle(raw)
+            };
             Some(Self { handle, ppid })
         }
 
@@ -59,40 +58,33 @@ mod imp {
         }
 
         pub fn parent_alive(&self) -> bool {
-            unsafe { WaitForSingleObject(self.handle, 0) == WAIT_TIMEOUT }
-        }
-    }
-
-    impl Drop for ParentWatcher {
-        fn drop(&mut self) {
-            unsafe { CloseHandle(self.handle) };
+            // SAFETY: the process handle stays open for the duration of the wait.
+            unsafe { WaitForSingleObject(self.handle.as_raw_handle(), 0) == WAIT_TIMEOUT }
         }
     }
 
     fn parent_pid_of_current() -> Option<u32> {
+        let current = std::process::id();
+        let mut entry = PROCESSENTRY32 {
+            dwSize: size_of::<PROCESSENTRY32>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: we own the successful snapshot and pass a writable, correctly sized entry.
         unsafe {
-            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-            if snapshot == INVALID_HANDLE_VALUE {
+            let raw = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if raw == INVALID_HANDLE_VALUE {
                 return None;
             }
-            let mut entry: PROCESSENTRY32 = std::mem::zeroed();
-            entry.dwSize = std::mem::size_of::<PROCESSENTRY32>() as u32;
-            let current = GetCurrentProcessId();
-            let mut found = None;
-            if Process32First(snapshot, &mut entry) != 0 {
-                loop {
-                    if entry.th32ProcessID == current {
-                        found = Some(entry.th32ParentProcessID);
-                        break;
-                    }
-                    if Process32Next(snapshot, &mut entry) == 0 {
-                        break;
-                    }
+            let snapshot = OwnedHandle::from_raw_handle(raw);
+            let mut found = Process32First(snapshot.as_raw_handle(), &mut entry);
+            while found != 0 {
+                if entry.th32ProcessID == current {
+                    return Some(entry.th32ParentProcessID);
                 }
+                found = Process32Next(snapshot.as_raw_handle(), &mut entry);
             }
-            CloseHandle(snapshot);
-            found
         }
+        None
     }
 }
 
