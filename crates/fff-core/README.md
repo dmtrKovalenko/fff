@@ -5,6 +5,9 @@ fff is a file search toolkit. It is faster than ripgrep and fzf and designed for
 > [!Important performance information]  
 > For the most optimized fff build use `zlob` feature. It requires zig v0.17.1 or newer to be installed on the machine.
 
+With the default `libgit2` feature, include `-DSHA1DC_FORCE_ALIGNED_ACCESS` in `CFLAGS` when building on x86 or x86-64. This enables portable reads for Git buffers that can start at an unaligned address.
+The FFF workspace sets this flag when `CFLAGS` is unset. Cargo ignores a dependency's workspace configuration when you build from another project.
+
 ## Features
 
 - Fuzzy file name search 

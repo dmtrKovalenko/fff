@@ -14,3 +14,7 @@ rustflags = ["-C", "target-feature=-crt-static"]
 # For CI cross-compilation the linker is set via CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER env var.
 [target.aarch64-linux-android]
 rustflags = ["-C", "link-args=-rdynamic"]
+
+[env]
+# Use libgit2's portable reads even on x86, where UBSan catches misaligned loads.
+CFLAGS = "-DSHA1DC_FORCE_ALIGNED_ACCESS"
