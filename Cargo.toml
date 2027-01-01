@@ -21,7 +21,6 @@ fff-query-parser = { version = "0.12.1", path = "crates/fff-query-parser", defau
 # Shared dependencies
 ahash = "0.8"
 blake3 = "1.8.2"
-chrono = { version = "0.4", features = ["serde"] }
 ctrlc = "3.4.2"
 dirs = "5.0"
 dunce = "1.0"

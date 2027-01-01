@@ -97,7 +97,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
 
         if current_count != last_count {
-            let timestamp = chrono::Local::now().format("%H:%M:%S%.3f");
+            let timestamp = jiff::Zoned::now().strftime("%H:%M:%S%.3f");
 
             if current_count > last_count {
                 let added = current_count - last_count;
@@ -126,7 +126,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         if iteration % 20 == 0 {
-            let timestamp = chrono::Local::now().format("%H:%M:%S");
+            let timestamp = jiff::Zoned::now().strftime("%H:%M:%S");
             println!(
                 "💓 [{}] Heartbeat - {} files cached, watcher active",
                 timestamp, current_count
@@ -151,7 +151,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         if iteration % 40 == 0 {
-            let timestamp = chrono::Local::now().format("%H:%M:%S");
+            let timestamp = jiff::Zoned::now().strftime("%H:%M:%S");
             let guard = shared_picker.read().unwrap();
             let picker_ref = guard.as_ref().unwrap();
             let parser = QueryParser::default();

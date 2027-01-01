@@ -22,11 +22,11 @@ zlob = ["fff/zlob", "fff-query-parser/zlob"]
 fff = { package = "fff-search", path = "../fff-core", default-features = false , version = "0.12.1", features = ["libgit2", "definitions", "mimalloc-collect"] }
 fff-query-parser = { path = "../fff-query-parser", default-features = false , version = "0.12.1" }
 mimalloc = { workspace = true }
-rmcp = { version = "1.7.0", features = ["server", "transport-io"] }
+rmcp = { version = "3.17", default-features = false, features = ["macros", "server", "transport-io"] }
 schemars = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["io-std", "macros", "rt-multi-thread", "signal", "time"] }
 tracing = { workspace = true }
 git2 = { workspace = true }
 regex = { workspace = true }
