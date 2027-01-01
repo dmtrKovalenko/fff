@@ -911,11 +911,16 @@ pub(crate) fn sniff_binary_for_non_indexable(
     files: &mut [ScanFile],
     base_path: &std::path::Path,
     arena: crate::simd_path::ArenaView,
+    follow_symlinks: bool,
     cancelled: &std::sync::atomic::AtomicBool,
 ) {
     // Non-indexable files are few in a typical repo, so a serial pass with a
     // single reused chunk buffer beats spinning up the thread pool.
     let mut path_buf = [0u8; crate::simd_path::PATH_BUF_SIZE];
+    #[cfg(unix)]
+    let base_dir = std::fs::File::open(base_path).ok();
+    #[cfg(not(unix))]
+    let base_dir = None;
     let mut chunk = vec![0u8; crate::types::BINARY_CLASSIFICATION_CHUNK_SIZE];
     use std::sync::atomic::Ordering;
 
@@ -929,10 +934,15 @@ pub(crate) fn sniff_binary_for_non_indexable(
             continue;
         }
 
-        let abs = file
-            .path
-            .write_absolute_path(arena, base_path, &mut path_buf);
-        file.detected_binary = crate::types::file_io::is_binary(&abs, &mut chunk, Some(file));
+        if let Some(handle) = file.path.open_for_search(
+            arena,
+            base_path,
+            base_dir.as_ref(),
+            follow_symlinks,
+            &mut path_buf,
+        ) {
+            file.detected_binary = crate::types::file_io::is_binary(handle, &mut chunk, Some(file));
+        }
     }
 }
 

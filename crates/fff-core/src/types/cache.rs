@@ -203,6 +203,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reused_slot_keys_continue_to_fit_in_a_handle() {
+        let mut handle = Handle::empty();
+        for byte in 0..=u8::MAX {
+            assert!(handle.install(None, || Box::new([byte])));
+            assert_eq!(&handle.get().unwrap()[..], &[byte]);
+            assert_eq!(handle.clear(), Some(1));
+        }
+    }
+
+    #[test]
     fn absent_bytes_belong_only_to_the_current_snapshot() {
         let mut handle = Handle::empty();
         assert!(handle.install(None, || b"Abc".as_slice().into()));

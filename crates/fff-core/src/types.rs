@@ -541,7 +541,11 @@ impl FileItem {
     }
 
     pub(crate) fn detect_binary_per_byte(&self, path: &Path, chunk: &mut [u8]) {
-        if !self.is_binary() && self.size != 0 && file_io::is_binary(path, chunk, None) {
+        if !self.is_binary()
+            && self.size != 0
+            && let Ok(file) = file_io::open_read_only(path)
+            && file_io::is_binary(file, chunk, None)
+        {
             self.set_binary(true);
         }
     }
@@ -735,6 +739,8 @@ pub(crate) struct FileReader<'a> {
     #[cfg(unix)]
     window: Vec<u8>,
     path: [u8; PATH_BUF_SIZE],
+    #[cfg(target_os = "linux")]
+    parent: Option<(Box<[u8]>, std::fs::File)>,
     #[cfg(not(windows))]
     required_byte: u8,
 }
@@ -777,6 +783,8 @@ impl<'a> SearchFiles<'a> {
             #[cfg(unix)]
             window: Vec::new(),
             path: [0; PATH_BUF_SIZE],
+            #[cfg(target_os = "linux")]
+            parent: None,
             #[cfg(not(windows))]
             required_byte,
         }
@@ -814,31 +822,53 @@ impl<'a> SearchFiles<'a> {
         )?;
         (!detect_binary_content(bytes)).then_some(bytes)
     }
+}
 
+impl FileReader<'_> {
     #[cfg(not(windows))]
-    fn is_current(
-        &self,
-        item: &FileItem,
-        arena: ArenaView,
-        stamp: &cache::Stamp,
-        buf: &mut [u8; PATH_BUF_SIZE],
-    ) -> bool {
+    fn is_current(&mut self, item: &FileItem, arena: ArenaView, stamp: &cache::Stamp) -> bool {
+        let files = self.files;
         #[cfg(target_os = "linux")]
-        if let Some(dir) = &self.base_dir
-            && let Some(path) = item.path.write_relative_cstr(arena, buf)
+        if let Some(dir) = &files.base_dir
+            && let Some(path) = item.path.write_relative_cstr(arena, &mut self.path)
         {
-            return rustix::fs::statat(dir, path, rustix::fs::AtFlags::empty()).is_ok_and(|stat| {
-                stat.st_size as u64 == item.size && cache::Stamp::from_stat(&stat) == *stamp
-            });
+            use rustix::io::Errno;
+            let stat = if files.follow_symlinks {
+                rustix::fs::statat(dir, path, rustix::fs::AtFlags::empty())
+            } else {
+                file_io::stat_without_symlinks(dir, path, &mut self.parent)
+            };
+            match stat {
+                Ok(stat) => {
+                    return stat.st_size as u64 == item.size
+                        && cache::Stamp::from_stat(&stat) == *stamp;
+                }
+                Err(Errno::NOSYS | Errno::INVAL | Errno::PERM) => {}
+                Err(_) => return false,
+            }
         }
-        let path = item.path.write_absolute_path(arena, self.base_path, buf);
+        if !files.follow_symlinks {
+            return item
+                .path
+                .open_for_search(
+                    arena,
+                    files.base_path,
+                    files.base_dir.as_ref(),
+                    false,
+                    &mut self.path,
+                )
+                .and_then(|file| cache::Stamp::for_file(&file, item.size))
+                .as_ref()
+                == Some(stamp);
+        }
+        let path = item
+            .path
+            .write_absolute_path(arena, files.base_path, &mut self.path);
         std::fs::metadata(path).is_ok_and(|meta| {
             meta.len() == item.size && cache::Stamp::new(&meta).as_ref() == Some(stamp)
         })
     }
-}
 
-impl FileReader<'_> {
     #[inline]
     pub(crate) fn search(
         &mut self,
@@ -851,10 +881,9 @@ impl FileReader<'_> {
             return None;
         }
         let files = self.files;
-        let buf = &mut self.bytes;
         let dir = files.base_dir.as_ref();
         if item.size_needs_stat() {
-            return files.read_current(item, arena, buf).map(search);
+            return files.read_current(item, arena, &mut self.bytes).map(search);
         }
         if item.size == 0 || item.size > files.limit {
             return None;
@@ -865,11 +894,11 @@ impl FileReader<'_> {
         if let Some(cached) = item.content.get() {
             // A watcher cannot invalidate edits made before it started.
             let current = match &cached.stamp {
-                Some(stamp) => files.is_current(item, arena, stamp, &mut self.path),
+                Some(stamp) => self.is_current(item, arena, stamp),
                 None => files.watched,
             };
             if !current {
-                return files.read_current(item, arena, buf).map(search);
+                return files.read_current(item, arena, &mut self.bytes).map(search);
             }
             match &cached.bytes {
                 #[cfg(unix)]
@@ -906,9 +935,13 @@ impl FileReader<'_> {
             }
         }
 
-        let file = item
-            .path
-            .open_for_search(arena, files.base_path, dir, &mut self.path)?;
+        let file = item.path.open_for_search(
+            arena,
+            files.base_path,
+            dir,
+            files.follow_symlinks,
+            &mut self.path,
+        )?;
         // Keep small files for regex and context edits within their share of the cache.
         #[cfg(unix)]
         if literal.is_some_and(|filter| item.size <= files.cache_limit.min(filter.whole_file_limit))
@@ -1271,6 +1304,29 @@ mod content_cache_budget_tests {
         assert_eq!(held.len(), 8192);
     }
 
+    #[cfg(not(windows))]
+    #[test]
+    fn metadata_edits_release_the_old_size_and_keep_the_latest_timestamp() {
+        let budget = ContentCacheBudget::default();
+        let mut item = FileItem::new_raw(0, 3, 8, None, false);
+        item.cache_bytes(&budget, None, || Box::new(*b"old"));
+        let held = item.content.get().unwrap();
+        item.update_metadata(&budget, Some(11), Some(7));
+        assert_eq!((item.modified, item.size), (11, 7));
+        assert_eq!(&held[..], b"old");
+        assert!(item.content.get().is_none());
+        assert_eq!(budget.cached_count.load(Ordering::Relaxed), 0);
+        assert_eq!(budget.cached_bytes.load(Ordering::Relaxed), 0);
+
+        item.cache_bytes(&budget, None, || Box::new(*b"updated"));
+        item.update_metadata(&budget, Some(9), None);
+        assert_eq!((item.modified, item.size), (11, 7));
+        assert!(item.content.get().is_none());
+        item.update_metadata(&budget, None, Some(0));
+        assert_eq!((item.modified, item.size), (11, 0));
+        assert_eq!(budget.cached_bytes.load(Ordering::Relaxed), 0);
+    }
+
     #[test]
     fn absolute_paths_preserve_the_complete_os_path_across_the_stack_limit() {
         let relative = "é.rs";
@@ -1340,9 +1396,11 @@ mod content_cache_budget_tests {
         let budget = ContentCacheBudget::new_for_repo(21_000);
         let small = 32 * 1024;
         let large = 256 * 1024;
+        let share = budget.max_bytes / 16;
+        assert!(budget.try_reserve(share - large));
         assert!(budget.can_cache(large, small));
-        assert!(budget.try_reserve(budget.max_bytes / 16));
-        assert!(!budget.can_cache(large, small));
+        assert!(!budget.can_cache(large + 1, small));
+        assert!(budget.try_reserve(large));
         assert!(budget.can_cache(small, small));
         assert!(budget.can_cache(large, large));
     }
@@ -1364,6 +1422,7 @@ mod content_cache_budget_tests {
         let reader = SearchFiles::new(root.path(), &budget, 4, MAX_FFFILE_SIZE, false, true);
         assert_eq!(reader.read(&first, arena).unwrap(), large);
         assert_eq!(reader.read(&second, arena).unwrap(), b"tiny");
+        assert!(second.content.get().unwrap().stamp.is_none());
         assert_eq!(budget.cached_bytes.load(Ordering::Relaxed), 4);
         assert!(
             first
@@ -1421,6 +1480,66 @@ mod content_cache_budget_tests {
 
     #[cfg(not(target_os = "windows"))]
     #[test]
+    fn full_and_empty_reservations_return_both_credits() {
+        let budget = ContentCacheBudget::unlimited();
+        assert!(!ContentCacheBudget::zero().try_reserve(0));
+        assert!(budget.try_reserve(u64::MAX));
+        assert!(budget.is_exhausted());
+        assert!(!budget.try_reserve(1));
+        assert!(budget.try_reserve(0));
+        assert_eq!(budget.cached_count.load(Ordering::Relaxed), 2);
+        budget.release(0);
+        budget.release(u64::MAX);
+        assert!(!budget.is_exhausted());
+        assert_eq!(budget.cached_count.load(Ordering::Relaxed), 0);
+        assert_eq!(budget.cached_bytes.load(Ordering::Relaxed), 0);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn interleaved_reservations_and_refunds_drain_the_budget() {
+        let budget = ContentCacheBudget::from_overrides(3, 19, 0).unwrap();
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for size in [0, 1, 4, 5, 7, 11, 19, 20] {
+                let budget = &budget;
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    for _ in 0..256 {
+                        if budget.try_reserve(size) {
+                            assert!((1..=3).contains(&budget.cached_count.load(Ordering::Relaxed)));
+                            assert!(
+                                (size..=19).contains(&budget.cached_bytes.load(Ordering::Relaxed))
+                            );
+                            budget.release(size);
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(budget.cached_count.load(Ordering::Relaxed), 0);
+        assert_eq!(budget.cached_bytes.load(Ordering::Relaxed), 0);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn reservations_at_the_byte_limit_cannot_wrap() {
+        let budget = ContentCacheBudget::unlimited();
+        assert!(budget.try_reserve(u64::MAX - 1));
+        assert!(!budget.is_exhausted());
+        assert!(!budget.try_reserve(2));
+        assert!(budget.try_reserve(1));
+        assert!(budget.is_exhausted());
+        assert!(!budget.try_reserve(1));
+        budget.release(1);
+        budget.release(u64::MAX - 1);
+        assert_eq!(budget.cached_count.load(Ordering::Relaxed), 0);
+        assert_eq!(budget.cached_bytes.load(Ordering::Relaxed), 0);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
     fn parallel_reservations_respect_both_cache_limits() {
         for (files, bytes) in [(2, 64), (16, 9)] {
             let budget = ContentCacheBudget::from_overrides(files, bytes, 0).unwrap();
@@ -1435,8 +1554,70 @@ mod content_cache_budget_tests {
             });
             assert_eq!(budget.cached_count.load(Ordering::Relaxed), 2);
             assert_eq!(budget.cached_bytes.load(Ordering::Relaxed), 8);
+            assert!(!budget.can_cache(4, 4));
             budget.release(4);
+            assert!(budget.can_cache(4, 4));
             assert!(budget.try_reserve(4));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cached_paths_check_identity_size_and_symlinks_with_or_without_a_base_dir() {
+        let root = tempfile::tempdir().unwrap();
+        let file = std::fs::File::create(root.path().join("data")).unwrap();
+        file.set_len(7).unwrap();
+        std::os::unix::fs::symlink("data", root.path().join("link")).unwrap();
+        let stamp = Stamp::for_file(&file, 7).unwrap();
+        let other = tempfile::tempfile().unwrap();
+        other.set_len(7).unwrap();
+        let different = Stamp::for_file(&other, 7).unwrap();
+        let budget = ContentCacheBudget::default();
+
+        for (path, symlink) in [("data", false), ("link", true)] {
+            let mut item = FileItem::new_raw(0, 7, 0, None, false);
+            let (store, paths) = crate::simd_path::build_chunked_path_store_from_strings(
+                &[path.to_string()],
+                std::slice::from_ref(&item),
+            );
+            let arena = store.as_arena_ptr();
+            item.set_path(paths.into_iter().next().unwrap());
+            for follow in [true, false] {
+                let mut files = SearchFiles::new(root.path(), &budget, 1, 100, follow, false);
+                for use_dir in [true, false] {
+                    if !use_dir {
+                        files.base_dir = None;
+                    }
+                    let mut reader = files.reader(0);
+                    assert_eq!(reader.is_current(&item, arena, &stamp), follow || !symlink);
+                    assert!(!reader.is_current(&item, arena, &different));
+                    item.size = 8;
+                    assert!(!reader.is_current(&item, arena, &stamp));
+                    item.size = 7;
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn caching_a_large_read_releases_the_worker_buffer() {
+        let root = tempfile::tempdir().unwrap();
+        let budget = ContentCacheBudget::default();
+        let files = SearchFiles::new(root.path(), &budget, 1, MAX_FFFILE_SIZE, false, true);
+        let mut reader = files.reader(0);
+        let mut store = crate::simd_path::ChunkedPathStoreBuilder::new(1);
+        let path = store.add_file_immediate("file", 0);
+        for size in [FRESH_MMAP_THRESHOLD - 1, FRESH_MMAP_THRESHOLD] {
+            std::fs::write(root.path().join("file"), vec![b'x'; size as usize]).unwrap();
+            let mut file = FileItem::new_raw(0, size, 0, None, false);
+            file.set_path(path.clone());
+            reader
+                .search(&file, store.as_arena_ptr(), None, |_| Vec::new())
+                .unwrap();
+            assert_eq!(budget.cached_bytes.load(Ordering::Relaxed), size);
+            assert_eq!(reader.bytes.capacity() == 0, size == FRESH_MMAP_THRESHOLD);
+            file.invalidate_mmap(&budget);
         }
     }
 
@@ -1467,6 +1648,33 @@ mod content_cache_budget_tests {
                 assert_eq!(budget.cached_count.load(Ordering::Relaxed), 0);
             }
         }
+    }
+
+    #[test]
+    fn cache_caps_change_only_above_repo_size_thresholds() {
+        for (files, mib) in [(10_000, 512), (10_001, 256), (50_000, 256), (50_001, 128)] {
+            let budget = ContentCacheBudget::new_for_repo(files);
+            assert_eq!(budget.max_bytes, mib << 20);
+        }
+    }
+
+    #[test]
+    fn cache_overrides_inherit_each_omitted_cap() {
+        let defaults = ContentCacheBudget::default();
+        assert!(ContentCacheBudget::from_overrides(0, 0, 0).is_none());
+        let caps = |count, bytes, size| {
+            let b = ContentCacheBudget::from_overrides(count, bytes, size).unwrap();
+            (b.max_files, b.max_bytes, b.max_file_size)
+        };
+        let (n, b, s) = (
+            defaults.max_files,
+            defaults.max_bytes,
+            defaults.max_file_size,
+        );
+        assert_eq!(caps(7, 0, 0), (7, b, s));
+        assert_eq!(caps(0, 99, 0), (n, 99, s));
+        assert_eq!(caps(0, 0, 4), (n, b, 4));
+        assert_eq!(caps(7, 99, 4), (7, 99, 4));
     }
 
     #[test]

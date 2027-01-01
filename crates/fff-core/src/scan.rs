@@ -384,7 +384,13 @@ impl ScanJob {
             crate::file_picker::hint_allocator_collect(pool);
         }
 
-        sniff_binary_for_non_indexable(rest, &snapshot.base_path, arena, &signals.cancelled);
+        sniff_binary_for_non_indexable(
+            rest,
+            &snapshot.base_path,
+            arena,
+            config.follow_symlinks,
+            &signals.cancelled,
+        );
         let updates = pending_updates(rest);
         if !updates.is_empty()
             && let Ok(guard) = shared_picker.read()
@@ -712,6 +718,7 @@ mod tests {
             &mut snapshot.files,
             root.path(),
             snapshot.arena.as_arena_ptr(),
+            false,
             &AtomicBool::new(false),
         );
         let binaries = pending_updates(&snapshot.files);

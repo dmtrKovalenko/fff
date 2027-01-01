@@ -152,6 +152,21 @@ mod tests {
     }
 
     #[test]
+    fn spare_slots_do_not_bypass_the_size_filters() {
+        let files = [0, 1, 2, 7, 8].map(|size| FileItem::new_raw(0, size, 0, None, false));
+        let mut scan = ScanFile::capture(&files);
+        scan[2].needs_stat = true;
+        let budget = ContentCacheBudget::from_overrides(5, 512, 7).unwrap();
+        Warmup::new(&budget, true).select(&mut scan, &mut []);
+        let selected: Vec<_> = scan
+            .iter()
+            .filter(|f| f.has_update())
+            .map(|f| f.size)
+            .collect();
+        assert_eq!(selected, [1, 7]);
+    }
+
+    #[test]
     fn indexing_keeps_original_bytes_and_defers_to_concurrent_edits_and_reads() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("code");
@@ -160,7 +175,7 @@ mod tests {
         let mut store = ChunkedPathStoreBuilder::new(1);
         let mut item = FileItem::new_raw(0, 5, 0, None, false);
         item.set_path(store.add_file_immediate("code", 0));
-        let mut files = [item.clone(), item.clone(), item];
+        let mut files = vec![item; 6];
         let mut scan = ScanFile::capture(&files);
         Warmup::new(&budget, true).select(&mut scan, &mut []);
         let arena = store.as_arena_ptr();
@@ -174,12 +189,19 @@ mod tests {
         }
         files[1].mark_edited();
         files[2].cache_bytes(&budget, None, || Box::new(*b"newer"));
+        files[3].set_deleted(true);
+        files[4].set_binary(true);
+        let Some(Staged::File(Some((_, bytes)))) = scan[5].staged.as_deref_mut() else {
+            panic!("missing staged file");
+        };
+        *bytes = Box::new(*b"part");
         for (scan, file) in scan.iter_mut().zip(&files) {
             scan.install(file, &budget);
         }
         assert_eq!(&files[0].content.get().unwrap()[..], b"MiXeD");
         assert!(files[1].content.get().is_none());
         assert_eq!(&files[2].content.get().unwrap()[..], b"newer");
+        assert!(files[3..].iter().all(|f| f.content.get().is_none()));
         assert_eq!(budget.cached_count.load(Ordering::Relaxed), 2);
         assert_eq!(budget.cached_bytes.load(Ordering::Relaxed), 10);
 
@@ -189,6 +211,36 @@ mod tests {
         std::fs::rename(replacement, path).unwrap();
         let reader = SearchFiles::new(root.path(), &budget, 1, 5, false, true);
         assert_eq!(reader.read(&files[0], arena).unwrap(), b"other");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn block_summaries_recheck_file_size_and_budget_at_install() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("text");
+        let size = 32 * 1024;
+        std::fs::write(&path, vec![b'a'; size as usize]).unwrap();
+        let mut files = vec![FileItem::new_raw(0, size, 0, None, false); 3];
+        let mut scan = ScanFile::capture(&files);
+        let budget = ContentCacheBudget::from_overrides(3, 3 * 1024 * 16, size).unwrap();
+        Warmup::new(&budget, true).select(&mut [], &mut scan);
+        for file in &mut scan {
+            assert!(!super::super::is_binary(
+                std::fs::File::open(&path).unwrap(),
+                &mut [0; 4096],
+                Some(file)
+            ));
+        }
+
+        files[1].size -= 1;
+        let smaller = ContentCacheBudget::from_overrides(3, 64 * 1024, size - 1).unwrap();
+        scan[0].install(&files[0], &budget);
+        scan[1].install(&files[1], &budget);
+        scan[2].install(&files[2], &smaller);
+        assert!(files[0].content.get().is_some());
+        assert!(files[1..].iter().all(|f| f.content.get().is_none()));
+        assert_eq!(budget.cached_bytes.load(Ordering::Relaxed), 1024);
+        assert_eq!(smaller.cached_bytes.load(Ordering::Relaxed), 0);
     }
 
     #[cfg(unix)]
@@ -209,15 +261,33 @@ mod tests {
         let mut content = vec![b'a'; size as usize];
         std::fs::write(&path, &content).unwrap();
         let mut chunk = vec![0; 16383];
-        assert!(!is_binary(&path, &mut chunk, Some(&mut scan[0])));
+        assert!(!is_binary(
+            std::fs::File::open(&path).unwrap(),
+            &mut chunk,
+            Some(&mut scan[0])
+        ));
         scan[0].install(&file, &budget);
         assert!(file.content.get().is_none());
 
         Warmup::new(&budget, true).select(&mut [], &mut scan);
+        // An odd final byte is fine. A subsequent binary read must clear this stamp.
+        assert!(!is_binary(
+            std::fs::File::open(&path).unwrap(),
+            &mut [0; 8192],
+            Some(&mut scan[0])
+        ));
+        assert!(matches!(
+            scan[0].staged.as_deref(),
+            Some(Staged::Blocks { stamp: Some(_), .. })
+        ));
         content[size as usize - 1] = 0;
         std::fs::write(&path, &content).unwrap();
         chunk.push(0);
-        assert!(is_binary(&path, &mut chunk, Some(&mut scan[0])));
+        assert!(is_binary(
+            std::fs::File::open(&path).unwrap(),
+            &mut chunk,
+            Some(&mut scan[0])
+        ));
         scan[0].install(&file, &budget);
         assert!(file.content.get().is_none());
         assert_eq!(budget.cached_count.load(Ordering::Relaxed), 0);
