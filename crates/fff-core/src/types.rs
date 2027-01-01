@@ -474,12 +474,6 @@ impl FileItem {
         self.path.equals(arena, other)
     }
 
-    pub(crate) fn relative_path_starts_with(&self, arena: ArenaView, prefix: &str) -> bool {
-        let mut buf = [0u8; PATH_BUF_SIZE];
-        let path = self.path.read_to_buf(arena, &mut buf);
-        path.starts_with(prefix)
-    }
-
     #[inline]
     pub fn total_frecency_score(&self) -> i32 {
         self.access_frecency_score as i32 + self.modification_frecency_score as i32

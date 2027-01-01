@@ -323,51 +323,32 @@ impl FileSync {
         }
     }
 
-    // TODO remove this function and make a better way to remove all files
-    // from the directory without looping over the whole sync data list
-    // Tombstones every matching arena file.
-    fn tombstone_files_with_arena<F, T>(&mut self, mut predicate: F, mut on_tombstone: T) -> usize
-    where
-        F: FnMut(&FileItem, ArenaView) -> bool,
-        T: FnMut(&mut FileItem, ArenaView),
-    {
+    fn tombstone_dirs(&mut self, prefixes: &[String]) -> bool {
         let arenas = self.layers.arenas(self.chunked_paths.as_deref());
-
-        let mut tombstoned = 0usize;
-        for file in self.files.iter_mut() {
-            if file.is_deleted() {
-                continue;
-            }
-            let arena = arenas.get(file.layer_id());
-            if predicate(file, arena) {
-                on_tombstone(file, arena);
-                file.set_deleted(true);
-                tombstoned += 1;
+        let (base, overlays) = self.dirs.split_at_mut(self.base_dirs_count);
+        let mut buf = [0; PATH_BUF_SIZE];
+        let mut removed = 0;
+        // Each prefix occupies a contiguous range in the sorted base directory table.
+        for prefix in prefixes {
+            let start = base.partition_point(|dir| {
+                dir.read_relative_path(arenas.get(dir.layer_id()), &mut buf) < prefix.as_str()
+            });
+            for dir in &mut base[start..] {
+                let path = dir.read_relative_path(arenas.get(dir.layer_id()), &mut buf);
+                if !path.starts_with(prefix) {
+                    break;
+                }
+                removed += usize::from(dir.set_deleted(true));
             }
         }
-        self.live_count -= tombstoned;
-        tombstoned
-    }
-
-    /// Marks every dir matching `predicate` as deleted. Mirrors how dir-level
-    /// FS events (remove/move-out) invalidate whole subtrees.
-    fn tombstone_dirs_with_arena<F>(&mut self, mut predicate: F)
-    where
-        F: FnMut(&DirItem, ArenaView) -> bool,
-    {
-        let arenas = self.layers.arenas(self.chunked_paths.as_deref());
-
-        let mut removed = 0usize;
-        for dir in self.dirs.iter_mut() {
-            if dir.is_deleted() {
-                continue;
-            }
-            let arena = arenas.get(dir.layer_id());
-            if predicate(dir, arena) && dir.set_deleted(true) {
-                removed += 1;
+        for dir in overlays {
+            let path = dir.read_relative_path(arenas.get(dir.layer_id()), &mut buf);
+            if prefixes.iter().any(|prefix| path.starts_with(prefix)) {
+                removed += usize::from(dir.set_deleted(true));
             }
         }
         self.live_dirs_count -= removed;
+        removed != 0
     }
 
     /// Restores a dir to the live state (file appeared under it again).
@@ -1934,36 +1915,30 @@ impl FilePicker {
         dir_prefixes: &[String],
         mut callback: Option<&mut dyn FnMut(&Path)>,
     ) -> usize {
-        let base_path = self.base_path.clone();
-        let cache_budget = &self.cache_budget;
-        let mut path_buf = [0u8; crate::simd_path::PATH_BUF_SIZE];
-        let tombstoned = self.sync_data.tombstone_files_with_arena(
-            |file, arena| {
-                dir_prefixes
-                    .iter()
-                    .any(|prefix| file.relative_path_starts_with(arena, prefix))
-            },
-            |file, arena| {
-                file.invalidate_mmap(cache_budget);
-                if let Some(callback) = callback.as_mut() {
-                    callback(
-                        &file
-                            .path
-                            .write_absolute_path(arena, &base_path, &mut path_buf),
-                    );
-                }
-            },
-        );
-
-        // The whole subtree is gone: tombstone the dirs too so directory
-        // search stops surfacing them.
-        let mut dir_buf = [0u8; crate::simd_path::PATH_BUF_SIZE];
-        self.sync_data.tombstone_dirs_with_arena(|dir, arena| {
-            let rel = dir.read_relative_path(arena, &mut dir_buf);
-            dir_prefixes.iter().any(|prefix| rel.starts_with(prefix))
-        });
-
-        tombstoned
+        if !self.sync_data.tombstone_dirs(dir_prefixes) {
+            return 0;
+        }
+        // A live file always revives its parent. Each deleted parent now identifies a removed file.
+        let before = self.sync_data.live_count;
+        let mut buf = [0; PATH_BUF_SIZE];
+        for index in 0..self.sync_data.files.len() {
+            let file = &self.sync_data.files[index];
+            if file.is_deleted()
+                || !self.sync_data.dirs[file.parent_dir_index as usize].is_deleted()
+            {
+                continue;
+            }
+            if let Some(callback) = callback.as_mut() {
+                let arena = self.sync_data.layer_arenas().get(file.layer_id());
+                callback(
+                    &file
+                        .path
+                        .write_absolute_path(arena, &self.base_path, &mut buf),
+                );
+            }
+            self.tombstone_file(index);
+        }
+        before - self.sync_data.live_count
     }
 
     /// Use this to prevent any substantial background threads from acquiring the locks
@@ -3105,22 +3080,39 @@ mod tests {
         .unwrap();
         picker.collect_files().unwrap();
 
+        let added = removed_dir.join("session/c.txt");
+        let sibling = base.join("removed-later/d.txt");
+        for path in [&added, &sibling] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"new").unwrap();
+            picker.handle_create_or_modify(path).unwrap();
+        }
+        let directories = picker.sync_data.live_dirs_count;
+
         let mut removed = Vec::new();
         assert_eq!(
             picker.remove_all_files_in_dirs_with_callback(
-                std::iter::once(removed_dir.as_path()),
+                [second.parent().unwrap(), &removed_dir, &removed_dir],
                 |path| {
                     removed.push(path.to_path_buf());
                 }
             ),
-            2
+            3
         );
         removed.sort_unstable();
-        assert_eq!(removed, vec![first, second]);
-        assert!(picker.get_file_by_path(&kept).is_some());
+        assert_eq!(removed, [first, second, added.clone()]);
+        assert_eq!(picker.remove_all_files_in_dir(&removed_dir), 0);
+        assert_eq!(picker.live_file_count(), 2);
+        assert_eq!(picker.sync_data.live_dirs_count, directories - 3);
+        assert!(!picker.get_file_by_path(&sibling).unwrap().is_deleted());
+
+        picker.handle_create_or_modify(&added).unwrap();
+        assert_eq!(picker.sync_data.live_dirs_count, directories - 2);
+        assert_eq!(picker.remove_all_files_in_dir(&removed_dir), 1);
+        assert_eq!(picker.sync_data.live_dirs_count, directories - 3);
 
         let outside = base.parent().unwrap().join("outside");
         assert_eq!(picker.remove_all_files_in_dir(&outside), 0);
-        assert!(picker.get_file_by_path(&kept).is_some());
+        assert!(!picker.get_file_by_path(&kept).unwrap().is_deleted());
     }
 }

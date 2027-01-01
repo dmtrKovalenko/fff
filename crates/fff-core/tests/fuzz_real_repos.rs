@@ -153,28 +153,29 @@ fn collect_text_files(base: &Path) -> Vec<PathBuf> {
     files
 }
 
-fn inject_marker(path: &Path, marker: &str, seed: u32) -> Option<()> {
-    let content = fs::read_to_string(path).ok()?;
-    let lines: Vec<&str> = content.lines().collect();
+fn edit_target(files: &[PathBuf], seed: u32) -> Option<(&Path, String)> {
+    let start = (seed as usize).checked_rem(files.len())?;
+    // An unfamiliar extension can still be binary. Continue from the seeded position.
+    files[start..]
+        .iter()
+        .chain(&files[..start])
+        .filter(|path| !path.is_symlink())
+        .find_map(|path| {
+            let text = String::from_utf8(fs::read(path).unwrap()).ok()?;
+            (!text.contains('\0')).then_some((path.as_path(), text))
+        })
+}
+
+fn inject_marker(path: &Path, content: &str, marker: &str, seed: u32) {
+    let replacement = format!("// {marker}");
+    let mut lines: Vec<_> = content.lines().collect();
     if lines.is_empty() {
-        fs::write(path, format!("// {marker}\n")).ok()?;
-        return Some(());
+        lines.push(replacement.as_str());
+    } else {
+        let idx = seed as usize % lines.len();
+        lines[idx] = &replacement;
     }
-
-    // Pick a stable line position based on seed and file length
-    let line_idx = seed as usize % lines.len();
-
-    let mut result = String::with_capacity(content.len() + marker.len() + 10);
-    for (i, line) in lines.iter().enumerate() {
-        if i == line_idx {
-            result.push_str(&format!("// {marker}"));
-        } else {
-            result.push_str(line);
-        }
-        result.push('\n');
-    }
-    fs::write(path, &result).ok()?;
-    Some(())
+    fs::write(path, lines.join("\n") + "\n").unwrap();
 }
 
 fn grep_opts(mode: GrepMode) -> GrepSearchOptions {
@@ -250,6 +251,20 @@ struct TrackedFile {
     marker: String,
     is_created: bool,
     last_write_sec: u64,
+}
+
+impl TrackedFile {
+    fn edit(&mut self, path: &Path, mut content: String, marker: String) -> String {
+        if self.last_write_sec >= epoch_secs() {
+            std::thread::sleep(Duration::from_millis(1100));
+        }
+        let old = format!("// {}\n", self.marker);
+        let start = content.find(&old).expect("missing marker before edit");
+        content.replace_range(start..start + old.len(), &format!("// {marker}\n"));
+        fs::write(path, content).unwrap();
+        self.last_write_sec = epoch_secs();
+        std::mem::replace(&mut self.marker, marker)
+    }
 }
 
 fn run_scenario(ops: &[Op]) {
@@ -340,76 +355,29 @@ fn run_scenario(ops: &[Op]) {
                     continue;
                 }
                 let idx = *seed as usize % tracked.len();
-                if tracked[idx].last_write_sec >= epoch_secs() {
-                    std::thread::sleep(Duration::from_millis(1100));
-                }
-                let new_marker = format!("FFF_FUZZ_EDIT_{seed:08x}");
-                let path = workdir.join(&tracked[idx].relative);
-                // Replace the line containing our old marker with the new one
-                let old_marker_line = format!("// {}", tracked[idx].marker);
-                let content = fs::read_to_string(&path).unwrap_or_default();
-                let new_content = content
-                    .lines()
-                    .map(|l| {
-                        if l == old_marker_line {
-                            format!("// {new_marker}")
-                        } else {
-                            l.to_string()
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n")
-                    + "\n";
-                fs::write(&path, new_content).unwrap();
-
-                dead_markers.push(tracked[idx].marker.clone());
-                tracked[idx].marker = new_marker;
-                tracked[idx].last_write_sec = epoch_secs();
+                let file = &mut tracked[idx];
+                let marker = format!("FFF_FUZZ_EDIT_{seed:08x}");
+                let path = workdir.join(&file.relative);
+                let content = fs::read_to_string(&path).unwrap();
+                dead_markers.push(file.edit(&path, content, marker));
                 ops_since_verify += 1;
             }
             Op::EditRandom { seed } => {
                 let files = text_files.get_or_insert_with(|| collect_text_files(&workdir));
-                if files.is_empty() {
+                let Some((target, content)) = edit_target(files, *seed) else {
                     continue;
-                }
-                let target = &files[*seed as usize % files.len()];
+                };
                 let relative = target
                     .strip_prefix(&workdir)
                     .unwrap()
                     .to_string_lossy()
                     .to_string();
 
-                if let Some(t) = tracked.iter().find(|t| t.relative == relative)
-                    && t.last_write_sec >= epoch_secs()
-                {
-                    std::thread::sleep(Duration::from_millis(1100));
-                }
-
                 let marker = format!("FFF_FUZZ_RAND_{seed:08x}");
-
-                // If already tracked, replace old marker line
-                if let Some(pos) = tracked.iter().position(|t| t.relative == relative) {
-                    let old_marker_line = format!("// {}", tracked[pos].marker);
-                    let content = fs::read_to_string(target).unwrap_or_default();
-                    let new_content = content
-                        .lines()
-                        .map(|l| {
-                            if l == old_marker_line {
-                                format!("// {marker}")
-                            } else {
-                                l.to_string()
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                        + "\n";
-                    fs::write(target, new_content).unwrap();
-                    dead_markers.push(tracked[pos].marker.clone());
-                    tracked[pos].marker = marker;
-                    tracked[pos].last_write_sec = epoch_secs();
+                if let Some(file) = tracked.iter_mut().find(|t| t.relative == relative) {
+                    dead_markers.push(file.edit(target, content, marker));
                 } else {
-                    // First edit: inject marker at a deterministic line
-                    let _ = inject_marker(target, &marker, *seed);
+                    inject_marker(target, &content, &marker, *seed);
                     tracked.push(TrackedFile {
                         relative,
                         marker,
@@ -677,4 +645,18 @@ proptest! {
     fn fuzz_real_repos_proptest(ops in ops_strategy()) {
         run_scenario(&ops);
     }
+}
+
+#[test]
+fn random_edits_wrap_past_binary_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let files = ["text", "binary", "nul"].map(|name| tmp.path().join(name));
+    fs::write(&files[0], "line\n").unwrap();
+    fs::write(&files[1], [0xff]).unwrap();
+    fs::write(&files[2], b"no\0text").unwrap();
+    assert!(edit_target(&files[1..], 0).is_none());
+    let (path, text) = edit_target(&files, 1).unwrap();
+    assert_eq!(path, files[0]);
+    inject_marker(path, &text, "written", 1);
+    assert_eq!(fs::read_to_string(path).unwrap(), "// written\n");
 }

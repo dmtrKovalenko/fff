@@ -352,7 +352,9 @@ pub(crate) fn handle_debounced_events(
     let mut need_full_git_rescan = false;
     let mut batch_overflow_attempted = false;
     let mut paths_to_remove = Vec::new();
-    let mut dirs_to_remove: Vec<PathBuf> = Vec::new();
+    let mut dirs_to_remove: Vec<&Path> = Vec::new();
+    let mut checked_dirs = ahash::AHashSet::new();
+    let mut links = ahash::AHashSet::new();
     let mut paths_to_add_or_modify = Vec::new();
     let mut new_dirs_to_watch = Vec::new();
     let mut affected_paths_count = 0usize;
@@ -419,6 +421,13 @@ pub(crate) fn handle_debounced_events(
         }
 
         for path in &debounced_event.event.paths {
+            if !options.follow_symlinks
+                && !matches!(debounced_event.event.kind, EventKind::Remove(_))
+                && let Some(link) = linked_parent(path, base_path, &mut checked_dirs)
+            {
+                links.insert(link);
+                continue;
+            }
             let ignore_file_changed = match path.file_name().and_then(|f| f.to_str()) {
                 Some(".ignore") => !ignore_options.disable_ignore_files,
                 Some(".gitignore") => !ignore_options.disable_git,
@@ -460,74 +469,39 @@ pub(crate) fn handle_debounced_events(
                 continue;
             }
 
-            // Use a combination of event kind and filesystem state to decide
-            // whether a path is an addition/modification or a removal.
-            //
-            // We cannot rely on `path.exists()` alone because:
-            //   - A freshly created file might not be visible yet (race).
-            //   - macOS FSEvents uses Modify(Name(Any)) for both rename-in
-            //     and rename-out, so we must stat the path to disambiguate.
-            //
-            // We cannot rely on event kind alone because:
-            //   - Remove events are not always emitted (macOS often sends
-            //     Modify(Name(Any)) instead of Remove).
-            let is_removal = matches!(debounced_event.event.kind, EventKind::Remove(_));
-
-            // Directory-level remove: both fsevents and inotify delivers a single
-            // `Remove(Folder)` event for a whole directory tree (e.g.
-            // after `git reset --hard` wipes a dir full of staged-but-
-            // uncommitted files).
-            let is_folder_removal = matches!(
-                debounced_event.event.kind,
-                EventKind::Remove(notify::event::RemoveKind::Folder)
-            );
-
-            // `exists` and `is_dir` follow links. Scans skip symlinks unless
-            // follow_symlinks is set, so a link must not be indexed or walked.
-            // A link that replaced an indexed file drops that stale entry.
-            if !options.follow_symlinks
-                && !is_removal
-                && std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
-            {
-                if let Ok(guard) = shared_picker.read()
-                    && let Some(picker) = guard.as_ref()
-                    && picker
-                        .get_file_by_path(path)
-                        .is_some_and(|file| !file.is_deleted())
-                {
-                    paths_to_remove.push((path.as_path(), false));
+            // Removal events can arrive after a replacement. Rename events can mean either end.
+            let kind = match debounced_event.event.kind {
+                EventKind::Remove(notify::event::RemoveKind::Folder) => {
+                    dirs_to_remove.push(path);
+                    continue;
                 }
-                continue;
-            }
-
-            let is_removed = is_folder_removal || is_removal || !path.exists();
-
-            let (is_dir, is_ignored) = if is_removed {
-                (false, true)
-            } else {
-                let is_dir = path.is_dir();
-                (is_dir, filter.is_ignored(path, is_dir))
+                EventKind::Remove(_) => None,
+                _ if options.follow_symlinks => std::fs::metadata(path).ok(),
+                _ => std::fs::symlink_metadata(path).ok(),
             };
 
-            if is_folder_removal {
-                dirs_to_remove.push(path.to_path_buf());
-            } else if is_removed {
-                // best effort but doesn't require a stat and generally correct
-                let maybe_directory = !matches!(
-                    debounced_event.event.kind,
-                    EventKind::Remove(notify::event::RemoveKind::File)
-                );
-
-                paths_to_remove.push((path.as_path(), maybe_directory));
-            } else if is_dir {
-                // A throttled rescan marker names a subtree to rescan, not a new directory:
-                // walking it would bypass the throttle. The next admitted rescan catches up.
-                if !is_ignored && !debounced_event.event.need_rescan() {
-                    new_dirs_to_watch.push(path.to_path_buf());
+            match kind {
+                Some(meta) if meta.is_symlink() => {
+                    links.insert(path.as_path());
                 }
-            } else if !is_ignored {
-                // For additions/modifications, still filter gitignored files.
-                paths_to_add_or_modify.push(path.as_path());
+                Some(meta) => {
+                    if filter.is_ignored(path, meta.is_dir()) {
+                        continue;
+                    }
+                    if !meta.is_dir() {
+                        paths_to_add_or_modify.push(path.as_path());
+                    } else if !debounced_event.event.need_rescan() {
+                        // Walking a throttled rescan marker would bypass the throttle.
+                        new_dirs_to_watch.push(path.to_path_buf());
+                    }
+                }
+                None => {
+                    let may_be_dir = !matches!(
+                        debounced_event.event.kind,
+                        EventKind::Remove(notify::event::RemoveKind::File)
+                    );
+                    paths_to_remove.push((path.as_path(), may_be_dir));
+                }
             }
         }
 
@@ -542,6 +516,23 @@ pub(crate) fn handle_debounced_events(
 
             if try_trigger_full_rescan(RescanReason::EventBatchOverflow) {
                 return Vec::new();
+            }
+        }
+    }
+
+    // A link can replace a file or a subtree. Several child events may report the same link.
+    if !links.is_empty()
+        && let Ok(guard) = shared_picker.read()
+        && let Some(picker) = guard.as_ref()
+    {
+        for link in links {
+            if picker
+                .get_file_by_path(link)
+                .is_some_and(|file| !file.is_deleted())
+            {
+                paths_to_remove.push((link, false));
+            } else {
+                dirs_to_remove.push(link);
             }
         }
     }
@@ -617,7 +608,7 @@ pub(crate) fn handle_debounced_events(
             } else if *may_be_dir {
                 // Not an indexed file: likely a dir renamed out of the tree
                 // (no Remove(Folder) is emitted), expand it per indexed file.
-                dirs_to_remove.push(path.to_path_buf());
+                dirs_to_remove.push(path);
             }
         }
 
@@ -625,7 +616,7 @@ pub(crate) fn handle_debounced_events(
         dirs_to_remove.sort_unstable();
         dirs_to_remove.dedup();
         if !dirs_to_remove.is_empty() {
-            let dirs = dirs_to_remove.iter().map(PathBuf::as_path);
+            let dirs = dirs_to_remove.iter().copied();
             if need_events_propagation {
                 picker.remove_all_files_in_dirs_with_callback(dirs, |path| {
                     removed_from_dirs.push(path.to_path_buf());
@@ -1032,6 +1023,29 @@ impl<'a> IgnoreFilter<'a> {
     }
 }
 
+fn linked_parent<'a>(
+    path: &'a Path,
+    base: &Path,
+    checked: &mut ahash::AHashSet<&'a Path>,
+) -> Option<&'a Path> {
+    let parent = path.parent()?;
+    if parent == base || checked.contains(parent) || !parent.starts_with(base) {
+        return None;
+    }
+    // Check from the root down. A delayed child event can outlive a directory replacement.
+    let pending: smallvec::SmallVec<[_; 8]> = parent
+        .ancestors()
+        .take_while(|&dir| dir != base && !checked.contains(dir))
+        .collect();
+    for dir in pending.into_iter().rev() {
+        if dir.is_symlink() {
+            return Some(dir);
+        }
+        checked.insert(dir);
+    }
+    None
+}
+
 fn is_dotgit_change_affecting_status(changed: &Path, workspace: &Option<ScmWorkspace>) -> bool {
     workspace.as_ref().is_some_and(|workspace| {
         workspace
@@ -1175,6 +1189,57 @@ mod tests {
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
+    #[cfg(unix)]
+    #[test]
+    fn link_checks_stop_at_the_root_and_ignore_events_outside_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let alias = tmp.path().join("alias");
+        let real = tmp.path().join("real");
+        std::fs::create_dir_all(real.join("root/src")).unwrap();
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let base = alias.join("root");
+        let mut checked = ahash::AHashSet::new();
+        let inside = base.join("src/lib.rs");
+        let outside = alias.join("other.rs");
+        assert_eq!(linked_parent(&inside, &base, &mut checked), None);
+        assert_eq!(linked_parent(&outside, &base, &mut checked), None);
+        assert_eq!(checked.len(), 1);
+        assert!(checked.contains(base.join("src").as_path()));
+    }
+
+    #[test]
+    fn fallback_ignore_checks_only_the_relative_path_when_git_is_enabled() {
+        let base = Path::new("node_modules/project");
+        let mut filter = IgnoreFilter::new(base, None, None, false);
+        let dependency = base.join("node_modules/lib");
+        assert!(filter.is_ignored(&dependency, true));
+        assert!(!filter.is_ignored(&base.join("src"), true));
+        let mut disabled = IgnoreFilter::new(base, None, None, true);
+        assert!(!disabled.is_ignored(&dependency, true));
+    }
+
+    #[test]
+    fn explicit_moves_need_distinct_endpoints_inside_the_watched_tree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path();
+        let picker = FilePicker::new(FilePickerOptions {
+            base_path: base.to_string_lossy().into_owned(),
+            watch: false,
+            ..Default::default()
+        })
+        .unwrap();
+        let outside = base.parent().unwrap().join("outside");
+        let moves = [
+            (base.join("a"), base.join("b")),
+            (base.join("same"), base.join("same")),
+            (outside.clone(), base.join("in")),
+            (base.join("out"), outside),
+        ];
+        let result = detect_renames(&picker, base, &[], &[], &moves);
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[&base.join("b")], base.join("a"));
+    }
+
     #[test]
     fn overflow_admission_is_bounded_without_rejecting_existing_files() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1207,6 +1272,8 @@ mod tests {
     fn new_directory_overflow_rescans_every_file() {
         let tmp = tempfile::tempdir().unwrap();
         let base = crate::path_utils::canonicalize(tmp.path()).unwrap();
+        let git =
+            cfg!(any(feature = "libgit2", feature = "gitoxide")).then(|| git_workspace(&base));
         let shared_picker = SharedFilePicker::default();
         let mut picker = FilePicker::new(FilePickerOptions {
             base_path: base.to_string_lossy().into_owned(),
@@ -1240,7 +1307,7 @@ mod tests {
         std::fs::write(nested.join("child.txt"), "text").unwrap();
         let root = WatchedRoot {
             base_path: base.clone(),
-            git: None,
+            git,
             options: WatcherOptions::default(),
             frecency: SharedFrecency::noop(),
             scm_worker: crate::scm::ScmBackend::configured().create_worker(Arc::default()),
@@ -1257,6 +1324,7 @@ mod tests {
                 true
             },
         );
+        assert_eq!(root.scm_worker.pending_paths(), 0);
         {
             let guard = shared_picker.read().unwrap();
             assert!(guard.as_ref().unwrap().get_overflow_files().len() <= MAX_OVERFLOW_FILES);
@@ -1340,6 +1408,7 @@ mod tests {
             ),
         ];
 
+        let worker = crate::scm::ScmBackend::configured().create_worker(Arc::default());
         handle_debounced_events(
             &WatcherOptions::default(),
             events,
@@ -1347,8 +1416,9 @@ mod tests {
             &None,
             &shared_picker,
             &shared_frecency,
-            &crate::scm::ScmBackend::configured().create_worker(Arc::default()),
+            &worker,
         );
+        assert_eq!(worker.pending_paths(), 0);
 
         let received = receiver.recv_timeout(Duration::from_secs(1)).unwrap();
         assert_eq!(received.len(), 1);
@@ -1462,17 +1532,21 @@ mod tests {
         );
     }
 
+    fn git_workspace(base: &Path) -> ScmWorkspace {
+        let status = std::process::Command::new("git")
+            .args(["init", "--quiet"])
+            .current_dir(base)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        crate::scm::ScmBackend::configured().discover(base).unwrap()
+    }
+
     #[cfg(any(feature = "libgit2", feature = "gitoxide"))]
     #[test]
     fn dotgit_status_filter_matches_worktree_state_changes() {
         let tmp = tempfile::tempdir().unwrap();
-        let status = std::process::Command::new("git")
-            .args(["init", "--quiet"])
-            .current_dir(tmp.path())
-            .status()
-            .unwrap();
-        assert!(status.success());
-        let workspace = ScmWorkspace::discover(tmp.path()).unwrap();
+        let workspace = git_workspace(tmp.path());
         let git_dir = workspace.metadata.clone();
         let repo = Some(workspace);
 

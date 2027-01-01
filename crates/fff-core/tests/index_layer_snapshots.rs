@@ -140,6 +140,37 @@ fn snapshot(paths: &[impl AsRef<str>]) -> LayerSnapshot {
 }
 
 #[test]
+fn subtree_removal_uses_parent_directories_across_layers_and_recreations() {
+    let tmp = TempDir::new().unwrap();
+    let base = tmp.path();
+    let mut files = unscanned(base);
+    files
+        .import_base(snapshot(&["root.txt", "a/base.txt", "aa/kept.txt"]), None)
+        .unwrap();
+    files
+        .import_layer(snapshot(&["a/shared.txt", "a/deep/new.txt", "z/kept.txt"]))
+        .unwrap();
+    let path = base.join("a/local/session.txt");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, "session").unwrap();
+    files.handle_create_or_modify(&path).unwrap();
+    assert_eq!(files.live_file_count(), 7);
+
+    let dir = base.join("a");
+    assert_eq!(files.remove_all_files_in_dir(&dir), 4);
+    assert_eq!(files.remove_all_files_in_dir(&dir), 0);
+    assert_eq!(
+        live_paths(&files),
+        ["aa/kept.txt", "root.txt", "z/kept.txt"]
+    );
+    files.handle_create_or_modify(&path).unwrap();
+    assert_eq!(files.remove_all_files_in_dir(&dir), 1);
+    assert_eq!(files.remove_all_files_in_dir(base), 3);
+    assert_eq!(files.live_file_count(), 0);
+    assert!(live_paths(&files).is_empty());
+}
+
+#[test]
 fn imported_partitions_survive_skipped_paths_and_remapped_parents() {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path();

@@ -468,6 +468,17 @@ mod tests {
     use super::*;
     use crate::file_picker::{FilePicker, FilePickerOptions};
 
+    #[test]
+    fn guard_marks_only_its_scan_as_active_until_drop() {
+        let signals = ScanSignals::default();
+        let other = ScanSignals::default();
+        let guard = ScanningGuard::new(&signals);
+        assert!(signals.scanning.load(Ordering::Acquire));
+        assert!(!other.scanning.load(Ordering::Acquire));
+        drop(guard);
+        assert!(!signals.scanning.load(Ordering::Acquire));
+    }
+
     fn collected(root: &std::path::Path) -> FilePicker {
         let mut picker = FilePicker::new(FilePickerOptions {
             base_path: root.to_string_lossy().into_owned(),

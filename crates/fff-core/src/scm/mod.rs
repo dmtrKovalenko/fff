@@ -17,6 +17,8 @@ pub(crate) trait ScmStatusWorker: Send + Sync {
     fn request_full_rescan(&self);
     fn drop_pending(&self);
     fn is_idle(&self) -> bool;
+    #[cfg(test)]
+    fn pending_paths(&self) -> usize;
     fn signal_shutdown(&self);
 }
 
@@ -30,11 +32,6 @@ pub(crate) struct ScmWorkspace {
 }
 
 impl ScmWorkspace {
-    #[cfg(test)]
-    pub(crate) fn discover(path: &Path) -> Option<Self> {
-        ScmBackend::configured().discover(path)
-    }
-
     pub(crate) fn open(&self) -> Result<ScmRepository> {
         self.backend.open(&self.workdir)
     }

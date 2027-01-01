@@ -147,6 +147,11 @@ impl ScmStatusWorker for GitStatusWorker {
         guard.shutdown || (!guard.has_work() && !guard.running)
     }
 
+    #[cfg(test)]
+    fn pending_paths(&self) -> usize {
+        self.state.lock().paths.len()
+    }
+
     fn signal_shutdown(&self) {
         let mut guard = self.state.lock();
         guard.shutdown = true;
