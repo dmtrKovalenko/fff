@@ -1,15 +1,13 @@
-use super::grep::{GrepContext, perform_grep};
+use super::grep::{FileSearch, GrepContext, perform_grep};
 use super::prefilter::prefilter_files;
-use super::sink::{SinkState, debug_assert_newline_terminator, strip_line_terminators};
+use super::sink::{SinkState, prepare_line};
 use super::types::{GrepResult, GrepSearchOptions};
 use crate::index::{bigram_boundary, literal_candidates};
-use crate::types::FileItem;
 use aho_corasick::AhoCorasick;
 use fff_grep::{
     Searcher, SearcherBuilder, Sink, SinkMatch,
     matcher::{Match, Matcher, NoError},
 };
-use smallvec::SmallVec;
 
 /// A `grep_matcher::Matcher` backed by Aho-Corasick for multi-pattern search.
 ///
@@ -47,49 +45,13 @@ impl Sink for AhoCorasickSink<'_> {
     type Error = std::io::Error;
 
     fn matched(&mut self, searcher: &Searcher, mat: &SinkMatch<'_>) -> Result<bool, Self::Error> {
-        debug_assert_newline_terminator(searcher);
-        let line_bytes = mat.bytes();
-        let (display_bytes, display_len, line_number, byte_offset) =
-            SinkState::prepare_line(line_bytes, mat);
-
-        let line_content = String::from_utf8_lossy(display_bytes);
-        let mut match_byte_offsets: SmallVec<[(u32, u32); 4]> = SmallVec::new();
-        let mut col = 0usize;
-        let mut first = true;
-
-        for m in self.ac.find_iter(display_bytes as &[u8]) {
-            let abs_start = m.start() as u32;
-            let abs_end = (m.end() as u32).min(display_len);
-            if first {
-                col = abs_start as usize;
-                first = false;
-            }
-            match_byte_offsets.push((abs_start, abs_end));
-        }
-
-        let Some(is_definition) = self.state.definition_mode.classify_match(
-            self.state.file,
-            strip_line_terminators(line_bytes),
-            &match_byte_offsets,
-            false,
-        ) else {
-            return Ok(true);
-        };
-        let (context_before, context_after) = self.state.extract_context(mat);
-        Ok(self.state.push_match(
-            line_number,
-            col,
-            byte_offset,
-            line_content.into_owned(),
-            match_byte_offsets,
-            is_definition,
-            context_before,
-            context_after,
-        ))
-    }
-
-    fn finish(&mut self, _: &Searcher, _: &fff_grep::SinkFinish) -> Result<(), Self::Error> {
-        Ok(())
+        let (line, display) = prepare_line(searcher, mat);
+        let offsets = self
+            .ac
+            .find_iter(display)
+            .map(|m| (m.start() as u32, m.end() as u32))
+            .collect();
+        Ok(self.state.push_match(mat, line, display, offsets, None))
     }
 }
 
@@ -131,12 +93,7 @@ pub(crate) fn multi_grep_search<'a>(
         .build(patterns)
         .expect("Aho-Corasick build should not fail for literal patterns");
 
-    let searcher = {
-        let mut b = SearcherBuilder::new();
-        b.line_number(true);
-        b
-    }
-    .build();
+    let searcher = SearcherBuilder::new().line_number(true).build();
 
     let ac_matcher = AhoCorasickMatcher { ac: &ac };
     perform_grep(
@@ -144,18 +101,9 @@ pub(crate) fn multi_grep_search<'a>(
         options,
         ctx,
         filtered_file_count,
-        None,
-        |file: &FileItem, file_bytes: &[u8], max_matches: usize| {
-            let state = SinkState {
-                file,
-                definition_mode: options.classify_definitions,
-                file_index: 0,
-                matches: Vec::with_capacity(4),
-                max_matches,
-                before_context: options.before_context,
-                after_context: options.after_context,
-            };
-
+        FileSearch::Multi,
+        |file, file_bytes| {
+            let state = SinkState::new(file, options, options.after_context);
             let mut sink = AhoCorasickSink { state, ac: &ac };
 
             if let Err(e) = searcher.search_slice(&ac_matcher, file_bytes, &mut sink) {

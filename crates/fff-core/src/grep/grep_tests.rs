@@ -7,6 +7,53 @@ use std::io::Write;
 use std::sync::atomic::AtomicBool;
 
 #[test]
+fn highlights_and_context_keep_byte_positions_across_modes() {
+    let root = tempfile::tempdir().unwrap();
+    let prefix = "before\r\n\r\n";
+    let line = "λ aAaAa 🦀";
+    let source = format!("{prefix}{line}\r\nnext\r\nlast");
+    std::fs::write(root.path().join("match.txt"), source).unwrap();
+    let mut picker = FilePicker::new(FilePickerOptions {
+        base_path: root.path().to_string_lossy().into_owned(),
+        enable_content_indexing: false,
+        watch: false,
+        ..Default::default()
+    })
+    .unwrap();
+    picker.collect_files().unwrap();
+
+    for mode in [Some(GrepMode::PlainText), Some(GrepMode::Regex), None] {
+        let options = GrepSearchOptions {
+            mode: mode.unwrap_or(GrepMode::PlainText),
+            before_context: 4,
+            after_context: 4,
+            casing: Some(Casing::Insensitive),
+            ..Default::default()
+        };
+        let query = parse_grep_query("AaA");
+        let result = if mode.is_some() {
+            picker.grep(&query, &options)
+        } else {
+            picker.multi_grep(&["AaA", "Missing"], &[], &options)
+        };
+        assert_eq!(result.matches.len(), 1, "{mode:?}");
+        let hit = &result.matches[0];
+        assert_eq!(hit.line_number, 3);
+        assert_eq!(hit.line_content, line);
+        assert_eq!(hit.byte_offset, prefix.len() as u64);
+        assert_eq!(hit.col, 3);
+        assert_eq!(hit.context_before, ["before", ""]);
+        assert_eq!(hit.context_after, ["next", "last"]);
+        let expected: &[(u32, u32)] = if mode == Some(GrepMode::PlainText) {
+            &[(3, 6), (4, 7), (5, 8)]
+        } else {
+            &[(3, 6)]
+        };
+        assert_eq!(hit.match_byte_offsets.as_slice(), expected, "{mode:?}");
+    }
+}
+
+#[test]
 fn invalid_regex_error_survives_empty_literal_prefilter() {
     let root = tempfile::tempdir().unwrap();
     for index in 0..128 {
@@ -240,7 +287,8 @@ fn pagination_keeps_unreturned_files_before_abort() {
                 (idx, &file, vec![matched])
             })
             .collect();
-        let result = GrepResult::collect(results, 5, &options, 15, 15, Some(3));
+        let mut result = GrepResult::empty(15, 15);
+        assert!(result.append_batch(results, &options, 5, 3));
         assert_eq!(result.matches.len(), page_limit.min(3));
         assert_eq!(result.next_file_offset, next_offset);
     }

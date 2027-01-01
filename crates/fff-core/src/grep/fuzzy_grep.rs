@@ -1,12 +1,8 @@
-use super::grep::GrepContext;
-use crate::match_offsets::char_indices_to_byte_offsets;
-use crate::types::{FileItem, SearchBuffer};
-use fff_grep::lines::LineStep;
-use rayon::prelude::*;
-use std::sync::atomic::{AtomicUsize, Ordering};
-
+use super::grep::{FileSearch, GrepContext, perform_grep};
 use super::sink::{strip_line_terminators, truncate_display_bytes};
 use super::types::{GrepMatch, GrepResult, GrepSearchOptions};
+use crate::match_offsets::char_indices_to_byte_offsets;
+use fff_grep::lines::LineStep;
 
 pub(super) fn fuzzy_grep_search<'a>(
     grep_text: &str,
@@ -16,321 +12,164 @@ pub(super) fn fuzzy_grep_search<'a>(
     filtered_file_count: usize,
     case_insensitive: bool,
 ) -> GrepResult<'a> {
-    let total_files = ctx.picker.live_file_count();
-    let reader = ctx.reader(files_to_search.len(), options.max_file_size);
-    // max_typos controls how many *needle* characters can be unmatched.
-    // A transposition (e.g. "shcema" -> "schema") costs ~1 typo with
-    // default gap penalties. We scale max_typos by needle length:
-    //   1-2 chars -> 0 typos (exact subsequence only)
-    //   3-5 chars -> 1 typo
-    //   6+  chars -> 2 typos
-    // Cap at 2: higher values (3+) let the SIMD prefilter pass lines
-    // missing key characters entirely (e.g. query "flvencodeX" matching
-    // lines without 'l' or 'v'). Quality comes from the post-match filters.
-    let max_typos = (grep_text.len() / 3).min(2);
-    let scoring = neo_frizbee::Scoring {
-        // Use default gap penalties. Higher values (e.g. 20) cause
-        // smith-waterman to prefer *dropping needle chars* over paying
-        // gap costs, which inflates the typo count and breaks
-        // transposition matching ("shcema" -> "schema" becomes 3 typos instead of 1)
-        exact_match_bonus: 100,
-        // gap_open_penalty: 4,
-        // gap_extend_penalty: 2,
-        prefix_bonus: 0,
-        capitalization_bonus: if case_insensitive { 0 } else { 4 },
-        ..neo_frizbee::Scoring::default()
-    };
-
-    let matcher = neo_frizbee::Matcher::new(
+    let len = grep_text.len();
+    let max_typos = (len / 3).min(2);
+    let mut matcher = neo_frizbee::Matcher::new(
         grep_text,
         &neo_frizbee::Config {
-            // Use the real max_typos so frizbee's SIMD prefilter actually rejects non-matching lines (~2 SIMD instructions per line vs full SW scoring).
             max_typos: Some(max_typos as u16),
             sort: neo_frizbee::SortStrategy::Unsorted,
-            scoring,
+            scoring: neo_frizbee::Scoring {
+                exact_match_bonus: 100,
+                prefix_bonus: 0,
+                capitalization_bonus: if case_insensitive { 0 } else { 4 },
+                ..Default::default()
+            },
             ..Default::default()
         },
     );
 
-    // Minimum score threshold: 50% of a perfect contiguous match.
-    // With default scoring (match_score=12, matching_case_bonus=4 = 16/char),
-    // a transposition costs ~5 from a gap, keeping the score well above 50%
-    let perfect_score = (grep_text.len() as u16) * 16;
-    let min_score = (perfect_score * 50) / 100;
-
-    // Target identifiers are often longer than the query due to delimiters
-    // (e.g. query "flvencodepicture" -> "ff_flv_encode_picture_header" from ffmpeg)
-    // Allow 3x needle length to accommodate underscore/dot-separated names
-    let max_match_span = grep_text.len() * 3;
-    let needle_len = grep_text.len();
-
-    // Each delimiter (_, .) in the target creates a gap. A typical C/Rust
-    // identifier like "ff_flv_encode_picture_header" has 4-5 underscores.
-    // Scale generously so delimiter gaps don't reject valid matches.
-    let max_gaps = (needle_len / 3).max(2);
-
-    // If a file doesn't contain enough distinct needle characters just skip it
-    let needle_bytes = grep_text.as_bytes();
-    let mut unique_needle_chars: Vec<u8> = Vec::new();
-    for &b in needle_bytes {
-        let lo = b.to_ascii_lowercase();
-        let hi = b.to_ascii_uppercase();
-        if !unique_needle_chars.contains(&lo) {
-            unique_needle_chars.push(lo);
-        }
-        if lo != hi && !unique_needle_chars.contains(&hi) {
-            unique_needle_chars.push(hi);
+    let min_score = len.saturating_mul(8);
+    let min_matched = len.saturating_sub(max_typos).max(1);
+    let max_gaps = (len / 3).max(2);
+    let limit = match options.max_matches_per_file {
+        0 => usize::MAX,
+        n => n,
+    };
+    let mut seen = [false; 256];
+    let mut variants = Vec::new();
+    let mut unique = 0usize;
+    for byte in grep_text.bytes() {
+        let lower = byte.to_ascii_lowercase();
+        if !seen[lower as usize] {
+            seen[lower as usize] = true;
+            unique += 1;
+            variants.push(lower);
+            if lower.is_ascii_lowercase() {
+                variants.push(lower.to_ascii_uppercase());
+            }
         }
     }
+    let required = unique.saturating_sub(max_typos);
+    let variants = variants.as_slice();
 
-    // How many distinct needle chars must appear in the file.
-    // With max_typos allowed, we need at least (unique_count - max_typos)
-    let unique_count = {
-        let mut seen = [false; 256];
-        for &b in needle_bytes {
-            seen[b.to_ascii_lowercase() as usize] = true;
-        }
-        seen.iter().filter(|&&v| v).count()
-    };
-    let min_chars_required = unique_count.saturating_sub(max_typos);
-
-    let time_budget = if options.time_budget_ms > 0 {
-        Some(std::time::Duration::from_millis(options.time_budget_ms))
-    } else {
-        None
-    };
-    let search_start = std::time::Instant::now();
-    // Lowest index an abort skipped, i.e. the resume point; usize::MAX means no abort.
-    let first_skipped = AtomicUsize::new(usize::MAX);
-    let max_matches_per_file = options.max_matches_per_file;
-
-    // for fuzzy match we need a bit smarter chunking as the amount of work we have to perform is
-    // exponentially larger than the original grep (and the nature of work is heavier), so in short we have to
-    // understand if the approximate index prefilter got us a lot of candidates or not
-    //
-    // if we have a few candidates -> likely we have a lot of matches, so verify the check faster
-    // if we have a lot of candidates -> rely on a larger chunk pipelining more parallel lines at once
-    let page_limit = options.page_limit;
-    let base_chunk = rayon::current_num_threads() * 4;
-    let prefilter_strong = total_files > 0 && files_to_search.len() * 2 < total_files;
-    let max_chunk = if prefilter_strong {
-        base_chunk
-    } else {
-        (base_chunk * 256).max(8 * 1024)
-    };
-
-    let growth = if prefilter_strong { 1 } else { 2 };
-    let mut chunk_size = base_chunk;
-    let mut chunk_start = 0;
-    let mut running_matches = 0usize;
-    let mut per_file_results: Vec<(usize, &'a FileItem, Vec<GrepMatch>)> = Vec::new();
-
-    while chunk_start < files_to_search.len() {
-        let chunk_end = (chunk_start + chunk_size).min(files_to_search.len());
-        let chunk = files_to_search.batch(chunk_start..chunk_end);
-        let chunk_offset = chunk_start;
-        chunk_start = chunk_end;
-        chunk_size = (chunk_size * growth).min(max_chunk);
-
-        let chunk_results: Vec<(usize, &'a FileItem, Vec<GrepMatch>)> = chunk
-            .par_iter()
-            .enumerate()
-            .map_init(
-                || (matcher.clone(), SearchBuffer::default()),
-                |(matcher, scratch), (local_idx, file)| {
-                    // File 0 is never skipped so a page always consumes at least one
-                    // file (cursor 0 means "done").
-                    let idx = chunk_offset + local_idx;
-                    if idx > 0
-                        && (ctx.abort_signal.load(Ordering::Relaxed)
-                            || time_budget.is_some_and(|b| search_start.elapsed() > b))
-                    {
-                        first_skipped.fetch_min(idx, Ordering::Relaxed);
-                        return None;
-                    }
-
-                    let file_arena = ctx.arenas.get(file.layer_id());
-
-                    let file_bytes = reader.read(file, file_arena, scratch)?;
-
-                    if min_chars_required > 0 {
-                        let mut chars_found = 0usize;
-                        for &ch in &unique_needle_chars {
-                            if memchr::memchr(ch, file_bytes).is_some() {
-                                chars_found += 1;
-                                if chars_found >= min_chars_required {
-                                    break;
-                                }
-                            }
-                        }
-                        if chars_found < min_chars_required {
-                            return None;
-                        }
-                    }
-
-                    // A malformed line should not exclude valid lines in the same file.
-                    let text = std::str::from_utf8(file_bytes).ok();
-
-                    let mut stepper = LineStep::new(b'\n', 0, file_bytes.len());
-                    let estimated_lines = (file_bytes.len() / 40).max(64);
-                    let mut file_lines: Vec<&str> = Vec::with_capacity(estimated_lines);
-                    let mut line_meta: Vec<(u64, u64)> = Vec::with_capacity(estimated_lines);
-
-                    let mut line_number: u64 = 1;
-                    while let Some(line_match) = stepper.next_match(file_bytes) {
-                        let start = line_match.start();
-                        let trimmed = strip_line_terminators(&file_bytes[line_match]);
-                        if !trimmed.is_empty() {
-                            let line = match text {
-                                Some(text) => Some(&text[start..start + trimmed.len()]),
-                                None => std::str::from_utf8(trimmed).ok(),
-                            };
-                            if let Some(line) = line {
-                                file_lines.push(line);
-                                line_meta.push((line_number, start as u64));
-                            }
-                        }
-                        line_number += 1;
-                    }
-
-                    if file_lines.is_empty() {
-                        return None;
-                    }
-
-                    // Single-pass: score + indices in one Smith-Waterman run per line (not parallel)
-                    let matches_with_indices = matcher.match_list_indices(&file_lines);
-                    let mut file_matches: Vec<GrepMatch> = Vec::new();
-
-                    for mut match_indices in matches_with_indices {
-                        if match_indices.score < min_score {
-                            continue;
-                        }
-
-                        let idx = match_indices.index as usize;
-                        let raw_line = file_lines[idx];
-
-                        let truncated = truncate_display_bytes(raw_line.as_bytes());
-                        let display_line = if truncated.len() < raw_line.len() {
-                            // SAFETY: truncate_display_bytes preserves UTF-8 char boundaries
-                            &raw_line[..truncated.len()]
-                        } else {
-                            raw_line
-                        };
-
-                        // If the line was truncated, re-compute indices on the shorter string.
-                        if display_line.len() < raw_line.len() {
-                            let Some(re_indices) = matcher
-                                .match_list_indices(&[display_line])
-                                .into_iter()
-                                .next()
-                            else {
-                                continue;
-                            };
-                            match_indices = re_indices;
-                        }
-
-                        match_indices.indices.sort_unstable();
-
-                        // Minimum matched chars: at least (needle_len - max_typos)
-                        // characters must appear. This is consistent with the typo
-                        // budget: each typo can drop one needle char from the alignment.
-                        let min_matched = needle_len.saturating_sub(max_typos).max(1);
-                        if match_indices.indices.len() < min_matched {
-                            continue;
-                        }
-
-                        let indices = &match_indices.indices;
-
-                        if let (Some(&first), Some(&last)) = (indices.first(), indices.last()) {
-                            // reject widely scattered matches
-                            let span = (last - first + 1) as usize;
-                            if span > max_match_span {
-                                continue;
-                            }
-
-                            // Density check: matched chars / span must be dense enough.
-                            // Relaxed for perfect subsequence matches (all needle chars
-                            // present), slightly relaxed for typo matches to handle
-                            // delimiter-heavy targets
-                            // (e.g. "ff_flv_encode_picture_header" has span inflated by underscores w/ density ~68%)
-                            let density = (indices.len() * 100) / span;
-                            let min_density = if indices.len() >= needle_len {
-                                45 // Perfect subsequence relaxed (delimiters inflate span)
-                            } else {
-                                65 // Has typos filter out a long string
-                            };
-                            if density < min_density {
-                                continue;
-                            }
-
-                            // Gap count check: count discontinuities in the indices
-                            let gap_count = indices.windows(2).filter(|w| w[1] != w[0] + 1).count();
-                            if gap_count > max_gaps {
-                                continue;
-                            }
-                        }
-
-                        let (ln, bo) = line_meta[idx];
-                        let match_byte_offsets =
-                            char_indices_to_byte_offsets(display_line, &match_indices.indices);
-                        let Some(is_definition) = options.classify_definitions.classify_match(
-                            file,
-                            raw_line.as_bytes(),
-                            &match_byte_offsets,
-                            true,
-                        ) else {
-                            continue;
-                        };
-                        let col = match_byte_offsets
-                            .first()
-                            .map(|r| r.0 as usize)
-                            .unwrap_or(0);
-
-                        file_matches.push(GrepMatch {
-                            file_index: 0,
-                            line_number: ln,
-                            col,
-                            byte_offset: bo,
-                            is_definition,
-                            line_content: display_line.to_string(),
-                            match_byte_offsets,
-                            fuzzy_score: Some(match_indices.score),
-                            context_before: Vec::new(),
-                            context_after: Vec::new(),
-                        });
-
-                        if max_matches_per_file != 0 && file_matches.len() >= max_matches_per_file {
-                            break;
-                        }
-                    }
-
-                    if file_matches.is_empty() {
-                        return None;
-                    }
-
-                    Some((idx, *file, file_matches))
-                },
-            )
-            .flatten_iter()
-            .collect();
-
-        for result in chunk_results {
-            running_matches += result.2.len();
-            per_file_results.push(result);
-        }
-
-        if running_matches >= page_limit || first_skipped.load(Ordering::Relaxed) != usize::MAX {
-            break;
-        }
-    }
-
-    let abort_resume = Some(first_skipped.load(Ordering::Relaxed)).filter(|&i| i != usize::MAX);
-    GrepResult::collect(
-        per_file_results,
-        files_to_search.len(),
+    perform_grep(
+        files_to_search,
         options,
-        total_files,
+        ctx,
         filtered_file_count,
-        abort_resume,
+        FileSearch::Fuzzy,
+        move |file, bytes| {
+            if required > 0
+                && variants
+                    .iter()
+                    .filter(|&&byte| memchr::memchr(byte, bytes).is_some())
+                    .take(required)
+                    .count()
+                    < required
+            {
+                return Vec::new();
+            }
+
+            let lines = file_lines(bytes);
+            let hits = matcher.match_list_indices(&lines);
+            // Limit the initial allocation because later filters can discard most hits.
+            let mut matches = Vec::with_capacity(hits.len().min(limit).min(128));
+            for mut matched in hits {
+                if usize::from(matched.score) < min_score {
+                    continue;
+                }
+                let line = &lines[matched.index as usize];
+                let trimmed = truncate_display_bytes(line.text.as_bytes());
+                let display = &line.text[..trimmed.len()];
+                if display.len() < line.text.len() {
+                    let Some(short) = matcher.match_one_indices(display, matched.index) else {
+                        continue;
+                    };
+                    matched = short;
+                }
+
+                let indices = &mut matched.indices;
+                if indices.len() < min_matched {
+                    continue;
+                }
+                indices.sort_unstable();
+                // Delimiter-heavy identifiers need more room when every query character matched.
+                let span = (indices[indices.len() - 1] - indices[0]) as usize + 1;
+                let min_density = if indices.len() >= len { 45 } else { 65 };
+                if span > len * 3
+                    || indices.len() * 100 / span < min_density
+                    || indices.windows(2).filter(|w| w[1] != w[0] + 1).count() > max_gaps
+                {
+                    continue;
+                }
+                let match_byte_offsets = char_indices_to_byte_offsets(display, indices);
+                let Some(is_definition) = options.classify_definitions.classify_match(
+                    file,
+                    line.text.as_bytes(),
+                    &match_byte_offsets,
+                    true,
+                ) else {
+                    continue;
+                };
+                matches.push(GrepMatch {
+                    file_index: 0,
+                    line_number: line.number,
+                    col: match_byte_offsets.first().map_or(0, |r| r.0 as usize),
+                    byte_offset: line.offset,
+                    is_definition,
+                    line_content: display.to_owned(),
+                    match_byte_offsets,
+                    fuzzy_score: Some(matched.score),
+                    context_before: Vec::new(),
+                    context_after: Vec::new(),
+                });
+                if matches.len() == limit {
+                    break;
+                }
+            }
+            matches
+        },
     )
+}
+
+struct Line<'a> {
+    text: &'a str,
+    number: u64,
+    offset: u64,
+}
+
+impl AsRef<str> for Line<'_> {
+    fn as_ref(&self) -> &str {
+        self.text
+    }
+}
+
+fn file_lines(bytes: &[u8]) -> Vec<Line<'_>> {
+    let mut lines = Vec::with_capacity((bytes.len() / 40).max(64));
+    // Validate once for normal text. A malformed line should not hide other lines.
+    let text = std::str::from_utf8(bytes).ok();
+    let mut stepper = LineStep::new(b'\n', 0, bytes.len());
+    let mut number = 0;
+    while let Some(range) = stepper.next_match(bytes) {
+        number += 1;
+        let start = range.start();
+        let trimmed = strip_line_terminators(&bytes[range]);
+        if trimmed.is_empty() {
+            continue;
+        }
+        let line = match text {
+            Some(text) => &text[start..start + trimmed.len()],
+            None => match std::str::from_utf8(trimmed) {
+                Ok(line) => line,
+                Err(_) => continue,
+            },
+        };
+        lines.push(Line {
+            text: line,
+            offset: start as u64,
+            number,
+        });
+    }
+    lines
 }

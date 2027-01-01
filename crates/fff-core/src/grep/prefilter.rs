@@ -6,7 +6,7 @@ use fff_query_parser::Constraint;
 use std::cmp::Ordering;
 use std::ops::Range;
 
-const FIRST_RANKED: usize = 8192;
+const FIRST_RANKED: usize = 512;
 
 pub(super) struct RankedFiles<'a> {
     files: Vec<&'a FileItem>,
@@ -25,11 +25,30 @@ fn rank_with_ties(a: &&FileItem, b: &&FileItem) -> Ordering {
     rank(a, b).then_with(|| std::ptr::from_ref(*a).cmp(&std::ptr::from_ref(*b)))
 }
 
+// Checkouts often give consecutive files the same score and modification time.
+fn rank_runs(files: &mut Vec<&FileItem>) -> bool {
+    const MAX_RUNS: usize = 64;
+    let mut runs: Vec<_> = files
+        .chunk_by(|a, b| rank(a, b).is_eq())
+        .take(MAX_RUNS + 1)
+        .collect();
+    if runs.len() > MAX_RUNS {
+        return false;
+    }
+    if !runs.is_sorted_by(|a, b| rank(&a[0], &b[0]).is_le()) {
+        runs.sort_by(|a, b| rank(&a[0], &b[0]));
+        *files = runs.concat();
+    }
+    true
+}
+
 impl<'a> RankedFiles<'a> {
     fn new(mut files: Vec<&'a FileItem>, options: &GrepSearchOptions) -> Self {
         let offset = options.file_offset.min(files.len());
         let prefix = offset.saturating_add(FIRST_RANKED);
-        let ranked = if offset == files.len() {
+        let ranked = if offset == files.len()
+            || (files.len() >= FIRST_RANKED * 8 && rank_runs(&mut files))
+        {
             files.len()
         } else if prefix <= files.len() / 8 && options.page_limit <= FIRST_RANKED {
             files.select_nth_unstable_by(prefix, rank_with_ties);
@@ -199,6 +218,27 @@ mod tests {
     use crate::simd_path::ArenaPtr;
 
     #[test]
+    fn equal_rank_runs_keep_the_input_order_across_pages() {
+        for count in [1, 2, 17, 63, 64, 65, 131] {
+            let files: Vec<_> = (0..count * 201)
+                .map(|i| {
+                    let run = i / 201;
+                    let mut file = FileItem::new_raw(0, 1, (run % 5) as u64, None, false);
+                    file.access_frecency_score = (run % 3) as i16;
+                    file
+                })
+                .collect();
+            let candidates: Vec<_> = files.iter().collect();
+            let mut groups = candidates.clone();
+            assert_eq!(rank_runs(&mut groups), count <= 64);
+            if count > 64 {
+                assert!(groups.iter().zip(&files).all(|(a, b)| std::ptr::eq(*a, b)));
+            }
+            check_pages(candidates);
+        }
+    }
+
+    #[test]
     fn partial_ranking_matches_stable_sort_across_batch_boundaries() {
         let files: Vec<_> = (0..100_000)
             .map(|i| {
@@ -207,11 +247,20 @@ mod tests {
                 file
             })
             .collect();
-        let candidates: Vec<_> = files.iter().filter(|file| file.modified != 8).collect();
+        check_pages(files.iter().filter(|file| file.modified != 8).collect());
+        let mut all = RankedFiles::new(files.iter().collect(), &GrepSearchOptions::default());
+        assert!(
+            all.batch(0..all.len())
+                .is_sorted_by(|a, b| rank_with_ties(a, b).is_le())
+        );
+    }
+
+    fn check_pages(candidates: Vec<&FileItem>) {
         let mut expected = candidates.clone();
         expected.sort_by(rank);
         for (offset, limit) in [
             (0, 50),
+            (113, 23),
             (971, 50),
             (50_000, 50),
             (0, 10_000),
@@ -238,6 +287,38 @@ mod tests {
                 );
                 start = end;
             }
+        }
+    }
+
+    #[test]
+    fn glob_masks_use_absolute_indices_across_words_and_overlay_files() {
+        let mut paths = crate::simd_path::ChunkedPathStoreBuilder::new(72);
+        let files: Vec<_> = (0..72)
+            .map(|i| {
+                let mut file = FileItem::new_raw(0, 1, 100 - i, None, false);
+                let name = if i % 3 == 1 { "a.rs" } else { "b.md" };
+                file.path = paths.add_file_immediate(name, 0);
+                file
+            })
+            .collect();
+        let arenas = crate::index::layers::LayerArenas::uniform(paths.as_arena_ptr());
+        for (mask, even_only) in [([u64::MAX; 2], false), ([0x5555_5555_5555_5555, 1], true)] {
+            let (mut selected, count) = prefilter_files(
+                &files,
+                &[Constraint::Glob("*.rs")],
+                Some(&mask),
+                65,
+                &GrepSearchOptions::default(),
+                arenas,
+            );
+            let expected = (0..72).filter(|i| i % 3 == 1 && (*i >= 65 || !even_only || i % 2 == 0));
+            assert!(
+                selected
+                    .batch(0..count)
+                    .iter()
+                    .map(|f| 100 - f.modified)
+                    .eq(expected)
+            );
         }
     }
 
