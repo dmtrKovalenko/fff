@@ -932,7 +932,7 @@ pub(crate) fn sniff_binary_for_non_indexable(
         let abs = file
             .path
             .write_absolute_path(arena, base_path, &mut path_buf);
-        file.detected_binary = crate::types::file_io::is_binary(&abs, &mut chunk);
+        file.detected_binary = crate::types::file_io::is_binary(&abs, &mut chunk, Some(file));
     }
 }
 

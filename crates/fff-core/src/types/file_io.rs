@@ -49,6 +49,14 @@ impl ScanFile {
             .collect()
     }
 
+    pub fn has_update(&self) -> bool {
+        #[cfg(not(windows))]
+        if self.staged.is_some() {
+            return true;
+        }
+        self.detected_binary
+    }
+
     pub fn needs_binary_check(&self) -> bool {
         !self.needs_stat && (1..=MAX_FFFILE_SIZE).contains(&self.size)
     }
@@ -81,18 +89,32 @@ impl ScanFile {
             .ok_or(self.size)?;
         let expected = self.size.min(MAX_INDEXABLE_FILE_SIZE as u64);
         #[cfg(not(windows))]
-        if let Some(staged) = &mut self.staged {
-            staged.stamp = super::cache::Stamp::for_file(&file, expected);
-        }
+        let before = self
+            .staged
+            .as_ref()
+            .and_then(|_| super::cache::Stamp::for_file(&file, expected));
         if read_bounded(&file, expected, expected, buf)
             .is_none_or(|bytes| bytes.len() as u64 != expected)
         {
             return Err(file.metadata().map_or(self.size, |m| m.len()));
         }
         #[cfg(not(windows))]
-        if let Some(staged) = &mut self.staged {
-            staged.bytes = std::mem::take(buf).into_boxed_slice();
-            return Ok(&staged.bytes);
+        if let Some(staged) = self.staged.as_deref_mut()
+            && let Some(stamp) = before
+            && super::cache::Stamp::for_file(&file, expected) == before
+        {
+            match staged {
+                warmup::Staged::File(contents) => {
+                    let (_, bytes) =
+                        contents.insert((stamp, std::mem::take(buf).into_boxed_slice()));
+                    return Ok(bytes);
+                }
+                #[cfg(unix)]
+                warmup::Staged::Blocks { bits, stamp: saved } => {
+                    crate::grep::CachedLines::record_blocks(bits, buf, 0);
+                    *saved = Some(stamp);
+                }
+            }
         }
         Ok(buf)
     }
@@ -316,23 +338,60 @@ pub(crate) fn open_read_only(path: &Path) -> std::io::Result<std::fs::File> {
     options.open(path)
 }
 
-pub(crate) fn is_binary(path: &Path, chunk: &mut [u8]) -> bool {
+pub(crate) fn is_binary(
+    path: &Path,
+    chunk: &mut [u8],
+    #[cfg_attr(not(unix), allow(unused_variables))] scan: Option<&mut ScanFile>,
+) -> bool {
     let Ok(file) = open_read_only(path) else {
         tracing::error!(path = ?path.display(), "Failed to open indexed file");
         return false;
     };
-    let mut file = file.take(MAX_FFFILE_SIZE);
+    #[cfg(unix)]
+    let mut blocks = scan.and_then(|s| {
+        let warmup::Staged::Blocks { bits, stamp } = s.staged.as_deref_mut()? else {
+            return None;
+        };
+        *stamp = None;
+        let before = super::cache::Stamp::for_file(&file, s.size)?;
+        Some((bits, stamp, before, s.size))
+    });
+    #[cfg(unix)]
+    let mut last = 0;
+    let mut stream = file.take(MAX_FFFILE_SIZE);
     loop {
-        match file.read(chunk) {
-            Ok(0) => return false,
-            Ok(n) if super::detect_binary_content(&chunk[..n]) => return true,
-            Ok(_) => {}
+        let n = match stream.read(chunk) {
+            Ok(n) => n,
             Err(e) => {
                 tracing::error!(?e, "Failed to read file chunk");
                 return false;
             }
+        };
+        if n == 0 {
+            break;
+        }
+        if super::detect_binary_content(&chunk[..n]) {
+            return true;
+        }
+        #[cfg(unix)]
+        if let Some((bits, _, _, size)) = &mut blocks {
+            let end = MAX_FFFILE_SIZE - stream.limit();
+            // A short read split a pair. Only the binary check can continue.
+            if !end.is_multiple_of(2) && end < *size {
+                blocks = None;
+            } else {
+                last = crate::grep::CachedLines::record_blocks(bits, &chunk[..n], last);
+            }
         }
     }
+    #[cfg(unix)]
+    if let Some((_, stamp, before, size)) = blocks
+        && MAX_FFFILE_SIZE - stream.limit() == size
+        && super::cache::Stamp::for_file(stream.get_ref(), size) == Some(before)
+    {
+        *stamp = Some(before);
+    }
+    false
 }
 
 pub(crate) fn read_bounded<'a>(
@@ -368,7 +427,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("pipe");
         nix::unistd::mkfifo(&path, nix::sys::stat::Mode::S_IRWXU).unwrap();
-        assert!(!is_binary(&path, &mut [0; 16]));
+        assert!(!is_binary(&path, &mut [0; 16], None));
     }
 
     #[test]

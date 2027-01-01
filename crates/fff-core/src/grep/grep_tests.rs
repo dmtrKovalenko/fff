@@ -166,6 +166,49 @@ fn smart_case_reuses_candidates_and_checks_the_original_spelling() {
 
 #[cfg(unix)]
 #[test]
+fn oversized_matching_lines_can_reuse_the_full_read() {
+    use crate::types::{ContentCacheBudget, Stamp};
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("large.txt");
+    let text = format!("{}needle_here", "x".repeat(300 * 1024));
+    std::fs::write(&path, &text).unwrap();
+    std::fs::write(root.path().join("small.txt"), "small").unwrap();
+    let size = text.len() as u64;
+    let stamp = Stamp::for_file(&std::fs::File::open(path).unwrap(), size).unwrap();
+    let mut bits = vec![0; 16 * 1024];
+    CachedLines::record_blocks(&mut bits, text.as_bytes(), 0);
+    let query = parse_grep_query("needle_here");
+
+    for (summary, cap, retained) in [
+        (false, 256 * 1024, (1, 5)),
+        (false, 512 * 1024, (2, size + 5)),
+        (true, 256 * 1024, (2, bits.len() as u64 + 5)),
+        (true, 512 * 1024, (2, size + 5)),
+    ] {
+        let mut picker = unindexed_picker(&root);
+        picker.set_cache_budget(ContentCacheBudget::from_overrides(2, cap, 0).unwrap());
+        if summary {
+            let file = picker
+                .get_files()
+                .iter()
+                .find(|item| item.size == size)
+                .unwrap();
+            let blocks = CachedLines::Blocks(bits.clone().into());
+            file.cache_lines(picker.cache_budget(), stamp, blocks);
+            assert_eq!(cached(&picker), (1, bits.len() as u64));
+        }
+
+        for _ in 0..2 {
+            let result = picker.grep(&query, &GrepSearchOptions::default());
+            assert_eq!(result.matches.len(), 1);
+            assert_eq!(cached(&picker), retained);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn a_changed_query_can_use_spare_cache_space_after_a_miss() {
     let root = tempfile::tempdir().unwrap();
     for (i, kib) in [2, 2, 2, 2, 2, 12, 24, 40].into_iter().enumerate() {

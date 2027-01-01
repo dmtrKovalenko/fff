@@ -5,6 +5,7 @@ use std::sync::{Arc, OnceLock};
 pub(crate) enum CachedLines {
     FirstLine(Box<[u8]>),
     SingleLine(Box<[u8]>),
+    Blocks(Box<[u8]>),
     Matching {
         saved: Arc<LineMatches>,
         absent: OnceLock<Box<[u8]>>,
@@ -27,9 +28,41 @@ pub(crate) struct Lines {
 }
 
 impl CachedLines {
+    // Fold ASCII case. Collisions only send extra files to the exact matcher.
+    fn block_position(word: u64, len: usize) -> (usize, u8) {
+        let hash = (word | 0x2020_2020_2020).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        // A power-of-two table needs up to 17 bits for the byte and three for the bit.
+        ((hash >> 44) as usize & (len - 1), 1 << (hash >> 61))
+    }
+
+    // Keep the last six bytes. Carry the word across reads so boundary matches survive.
+    pub(crate) fn record_blocks(bits: &mut [u8], bytes: &[u8], mut word: u64) -> u64 {
+        for &pair in bytes.as_chunks::<2>().0 {
+            word = (word >> 16) | (u64::from(u16::from_le_bytes(pair)) << 32);
+            let (index, mask) = Self::block_position(word, bits.len());
+            bits[index] |= mask;
+        }
+        word
+    }
+
+    fn possible(bits: &[u8], needle: &[u8]) -> bool {
+        // A match must have every sampled block at one of the two possible alignments.
+        needle.len() < 7
+            || (0..=1).any(|start| {
+                needle[start..]
+                    .array_windows::<6>()
+                    .step_by(2)
+                    .all(|&[a, b, c, d, e, f]| {
+                        let word = u64::from_le_bytes([a, b, c, d, e, f, 0, 0]);
+                        let (index, mask) = Self::block_position(word, bits.len());
+                        bits[index] & mask != 0
+                    })
+            })
+    }
+
     pub(crate) fn bytes(&self) -> &[u8] {
         match self {
-            Self::FirstLine(bytes) | Self::SingleLine(bytes) => bytes,
+            Self::FirstLine(bytes) | Self::SingleLine(bytes) | Self::Blocks(bytes) => bytes,
             Self::Matching { saved, .. } => &saved.lines.bytes,
         }
     }
@@ -65,6 +98,7 @@ impl CachedLines {
     ) -> Option<Vec<GrepMatch>> {
         let finder = filter.finder;
         match self {
+            Self::Blocks(bits) => (!Self::possible(bits, finder.needle())).then(Vec::new),
             Self::SingleLine(bytes) => {
                 use super::super::sink::{
                     MAX_LINE_DISPLAY_LEN, display_text, truncate_display_bytes,
@@ -227,5 +261,44 @@ impl Lines {
                 .get((hit.line_number.checked_sub(1)?) as usize)?;
         }
         Some(matches)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CachedLines;
+
+    #[test]
+    fn rolling_blocks_match_lean_vector_across_reads() {
+        let data = b"AbCdE\xffGHIjK?*";
+        for split in (0..data.len()).step_by(2) {
+            let mut bits = [0; 8];
+            let carry = CachedLines::record_blocks(&mut bits, &data[..split], 0);
+            let last = CachedLines::record_blocks(&mut bits, &data[split..], carry);
+            assert_eq!(last, 0x3f4b_6a49_4847);
+            assert_eq!(bits, [0, 0, 64, 0, 0, 3, 10, 0]);
+        }
+        assert!(CachedLines::possible(&[0; 8], b"123456"));
+        assert!(!CachedLines::possible(&[0; 8], b"1234567"));
+    }
+
+    #[test]
+    fn block_filter_keeps_every_alignment_case_and_chunk_boundary() {
+        let data = b"AbCde_3445.\xff\x82OmEGa\nBroWn_foX...GiannI";
+        for len in [128, 1024, 128 * 1024] {
+            let mut bits = vec![0; len];
+            let mut last = 0;
+            for chunk in data.chunks(8) {
+                last = CachedLines::record_blocks(&mut bits, chunk, last);
+            }
+            for size in 1..=data.len() {
+                for needle in data.windows(size) {
+                    assert!(CachedLines::possible(&bits, needle));
+                    assert!(CachedLines::possible(&bits, &needle.to_ascii_lowercase()));
+                    assert!(CachedLines::possible(&bits, &needle.to_ascii_uppercase()));
+                }
+            }
+            assert!(!CachedLines::possible(&bits, b"missing_identifier"));
+        }
     }
 }
