@@ -2658,19 +2658,16 @@ fn common_dir_prefix_len(a: &str, b: &str) -> usize {
     last_sep
 }
 
-/// Keep mimalloc off 2 MiB huge pages: with THP the arena is resident at
-/// 2 MiB granularity and idle index memory inflates RSS by ~2x. Env overrides win.
-/// Must run before the first allocation (see `fff_nvim`'s init-array hook).
+/// Default to small pages to limit idle index memory. Call at load time before allocation.
 #[cfg(feature = "mimalloc-collect")]
 pub extern "C" fn tune_mimalloc() {
-    // SAFETY: getenv/mi_option_set touch static tables only; no allocation happens here.
-    unsafe {
-        let user_set = !libc::getenv(c"MIMALLOC_ALLOW_LARGE_OS_PAGES".as_ptr()).is_null()
-            || !libc::getenv(c"MIMALLOC_LARGE_OS_PAGES".as_ptr()).is_null();
-        if !user_set {
-            libmimalloc_sys::mi_option_set(libmimalloc_sys::mi_option_large_os_pages, 0);
+    static TUNE: std::sync::Once = std::sync::Once::new();
+    TUNE.call_once(|| {
+        // SAFETY: called at load time before the first allocation. Mimalloc handles user overrides.
+        unsafe {
+            libmimalloc_sys::mi_option_set_default(libmimalloc_sys::mi_option_large_os_pages, 0);
         }
-    }
+    });
 }
 
 /// Ask the global allocator to return freed pages to the OS.
@@ -2681,11 +2678,10 @@ pub(crate) fn hint_allocator_collect(pool: &rayon::ThreadPool) {
     let _ = pool;
     #[cfg(feature = "mimalloc-collect")]
     {
-        // Collect the indexing pool workers, where the bigram builder allocated.
-        pool.broadcast(|_| unsafe { libmimalloc_sys::mi_collect(true) });
-
-        // Main thread too.
-        unsafe { libmimalloc_sys::mi_collect(true) };
+        // SAFETY: mi_collect collects the current thread's heap.
+        let collect = || unsafe { libmimalloc_sys::mi_collect(true) };
+        pool.broadcast(|_| collect());
+        collect();
     }
 }
 
