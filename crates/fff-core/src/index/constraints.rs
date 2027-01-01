@@ -4,23 +4,25 @@ use fff_query_parser::{Constraint, GitStatusFilter};
 use smallvec::SmallVec;
 
 use crate::git::is_modified_status;
-use crate::index::layers::{LayerArenas, LayerId};
-use crate::simd_path::ArenaPtr;
+use crate::index::layers::{LayerId, LayerViews};
+use crate::simd_path::ArenaView;
 use crate::simd_string_utils::memmem::find_case_insensitive_short;
 
 const PAR_THRESHOLD: usize = 10_000;
 
 pub(crate) trait Constrainable {
-    fn write_file_name(&self, arena: ArenaPtr, out: &mut String);
+    fn write_file_name(&self, arena: ArenaView, out: &mut String);
     fn git_status(&self) -> Option<crate::git::Status>;
-    fn append_relative_path(&self, arena: ArenaPtr, out: &mut String);
-    fn write_relative_path(&self, arena: ArenaPtr, out: &mut String) {
-        out.clear();
-        self.append_relative_path(arena, out);
+    fn append_relative_path(&self, arena: ArenaView, out: &mut Vec<u8>);
+    fn write_relative_path(&self, arena: ArenaView, out: &mut String) {
+        let mut bytes = std::mem::take(out).into_bytes();
+        bytes.clear();
+        self.append_relative_path(arena, &mut bytes);
+        *out = String::from_utf8(bytes).expect("UTF-8 path");
     }
     fn layer_id(&self) -> LayerId;
 
-    fn has_extension(&self, arena: ArenaPtr, extension: &str, scratch: &mut String) -> bool {
+    fn has_extension(&self, arena: ArenaView, extension: &str, scratch: &mut String) -> bool {
         self.write_file_name(arena, scratch);
         file_has_extension(scratch, extension)
     }
@@ -143,7 +145,7 @@ pub fn path_contains_segment(path: &str, segment: &str) -> bool {
 pub(crate) fn apply_constraints<'a, T: Constrainable + Sync>(
     items: &'a [T],
     constraints: &[Constraint<'_>],
-    arenas: LayerArenas,
+    arenas: LayerViews,
 ) -> Option<Vec<&'a T>> {
     if constraints.is_empty() {
         return None;
@@ -193,25 +195,17 @@ pub(crate) struct ConstraintPlan<'q, 'c> {
     glob: GlobStrategy,
 }
 
+#[derive(Default)]
 pub(crate) struct ConstraintsBuffers {
     fname: String,
     path: String,
-}
-
-impl ConstraintsBuffers {
-    pub(crate) fn new() -> Self {
-        Self {
-            fname: String::with_capacity(64),
-            path: String::with_capacity(64),
-        }
-    }
 }
 
 impl<'q, 'c> ConstraintPlan<'q, 'c> {
     pub(crate) fn build<T: Constrainable>(
         constraints: &'c [Constraint<'q>],
         items: &[T],
-        arenas: LayerArenas,
+        arenas: LayerViews,
     ) -> Self {
         Self::build_with_prefilter(constraints, items, arenas, false)
     }
@@ -219,7 +213,7 @@ impl<'q, 'c> ConstraintPlan<'q, 'c> {
     pub(crate) fn build_with_prefilter<T: Constrainable>(
         constraints: &'c [Constraint<'q>],
         items: &[T],
-        arenas: LayerArenas,
+        arenas: LayerViews,
         prefiltered: bool,
     ) -> Self {
         let mut extensions = SmallVec::new();
@@ -241,19 +235,20 @@ impl<'q, 'c> ConstraintPlan<'q, 'c> {
         }
     }
 
-    fn run<'a, T: Constrainable + Sync>(&self, items: &'a [T], arenas: LayerArenas) -> Vec<&'a T> {
+    fn run<'a, T: Constrainable + Sync>(&self, items: &'a [T], arenas: LayerViews) -> Vec<&'a T> {
         if items.len() >= PAR_THRESHOLD {
             use rayon::prelude::*;
             items
                 .par_iter()
+                .with_min_len(512)
                 .enumerate()
-                .map_init(ConstraintsBuffers::new, |scratch, (i, item)| {
+                .map_init(ConstraintsBuffers::default, |scratch, (i, item)| {
                     self.matches(item, i, arenas, scratch).then_some(item)
                 })
-                .flatten()
+                .flatten_iter()
                 .collect()
         } else {
-            let mut scratch = ConstraintsBuffers::new();
+            let mut scratch = ConstraintsBuffers::default();
             items
                 .iter()
                 .enumerate()
@@ -267,7 +262,7 @@ impl<'q, 'c> ConstraintPlan<'q, 'c> {
         &self,
         item: &T,
         index: usize,
-        arenas: LayerArenas,
+        arenas: LayerViews,
         scratch: &mut ConstraintsBuffers,
     ) -> bool {
         let arena = arenas.get(item.layer_id());
@@ -295,7 +290,7 @@ impl<'q, 'c> ConstraintPlan<'q, 'c> {
     fn passes_extensions<T: Constrainable>(
         &self,
         item: &T,
-        arena: ArenaPtr,
+        arena: ArenaView,
         scratch: &mut ConstraintsBuffers,
     ) -> bool {
         if self.extensions.is_empty() {
@@ -316,7 +311,7 @@ fn evaluate<T: Constrainable>(
     glob: &GlobStrategy,
     glob_idx: &mut usize,
     negate: bool,
-    arena: ArenaPtr,
+    arena: ArenaView,
     scratch: &mut ConstraintsBuffers,
 ) -> bool {
     let raw = match constraint {
@@ -431,7 +426,7 @@ fn build_glob_strategy<T: Constrainable>(
     rest: &[&Constraint<'_>],
     has_pre_filter: bool,
     items: &[T],
-    arenas: LayerArenas,
+    arenas: LayerViews,
 ) -> GlobStrategy {
     if !contains_glob(rest) {
         return GlobStrategy::None;
@@ -439,13 +434,14 @@ fn build_glob_strategy<T: Constrainable>(
     if has_pre_filter {
         return GlobStrategy::Inline(compile_globs(rest));
     }
-    let mut paths = String::new();
+    let mut paths = Vec::new();
     let mut ends = Vec::with_capacity(items.len() + 1);
     ends.push(0);
     for item in items {
         item.append_relative_path(arenas.get(item.layer_id()), &mut paths);
         ends.push(paths.len());
     }
+    let paths = std::str::from_utf8(&paths).expect("UTF-8 paths");
     let path_refs: Vec<_> = ends
         .windows(2)
         .map(|pair| &paths[pair[0]..pair[1]])
@@ -596,13 +592,13 @@ mod tests {
     }
 
     impl Constrainable for TestItem {
-        fn write_file_name(&self, _arena: ArenaPtr, out: &mut String) {
+        fn write_file_name(&self, _arena: ArenaView, out: &mut String) {
             out.clear();
             out.push_str(self.file_name);
         }
 
-        fn append_relative_path(&self, _arena: ArenaPtr, out: &mut String) {
-            out.push_str(self.relative_path);
+        fn append_relative_path(&self, _arena: ArenaView, out: &mut Vec<u8>) {
+            out.extend_from_slice(self.relative_path.as_bytes());
         }
 
         fn git_status(&self) -> Option<crate::git::Status> {
@@ -824,7 +820,7 @@ mod tests {
 
     #[test]
     fn test_apply_constraints_file_path_with_unicode_suffix() {
-        let arena_ptr = ArenaPtr::null();
+        let arena_ptr = ArenaView::null();
 
         let item = TestItem {
             relative_path: "data/유니코드_파일_테스트.csv",
@@ -835,14 +831,13 @@ mod tests {
         let mismatch = [Constraint::FilePath("트.c")];
 
         let exact_items = [item.clone()];
-        let exact_matches =
-            apply_constraints(&exact_items, &exact, LayerArenas::uniform(arena_ptr))
-                .expect("constraints applied");
+        let exact_matches = apply_constraints(&exact_items, &exact, LayerViews::uniform(arena_ptr))
+            .expect("constraints applied");
         assert_eq!(exact_matches.len(), 1);
 
         let mismatch_items = [item];
         let mismatch_matches =
-            apply_constraints(&mismatch_items, &mismatch, LayerArenas::uniform(arena_ptr))
+            apply_constraints(&mismatch_items, &mismatch, LayerViews::uniform(arena_ptr))
                 .expect("constraints applied");
         assert!(mismatch_matches.is_empty());
     }
@@ -876,7 +871,7 @@ mod tests {
 
     #[test]
     fn test_negated_glob_excludes_matching_files() {
-        let arena_ptr = ArenaPtr::null();
+        let arena_ptr = ArenaView::null();
 
         let items = vec![
             TestItem {
@@ -896,7 +891,7 @@ mod tests {
         // Not(Glob("**/*.rs")) should exclude .rs files
         let constraints = vec![Constraint::Not(Box::new(Constraint::Glob("**/*.rs")))];
         let result =
-            apply_constraints(&items, &constraints, LayerArenas::uniform(arena_ptr)).unwrap();
+            apply_constraints(&items, &constraints, LayerViews::uniform(arena_ptr)).unwrap();
         let paths: Vec<&str> = result.iter().map(|i| i.relative_path).collect();
         assert!(
             !paths.contains(&"src/main.rs"),
@@ -937,7 +932,7 @@ mod tests {
                 vec![Constraint::Glob(pattern), Constraint::Extension("rs")],
             ] {
                 let matches =
-                    apply_constraints(&items, &constraints, LayerArenas::uniform(ArenaPtr::null()))
+                    apply_constraints(&items, &constraints, LayerViews::uniform(ArenaView::null()))
                         .unwrap();
                 let found: Vec<_> = matches.iter().map(|item| item.relative_path).collect();
                 assert_eq!(found, [literal], "{pattern}");
@@ -998,11 +993,11 @@ mod tests {
                     let plan = ConstraintPlan::build_with_prefilter(
                         &constraints,
                         &items,
-                        LayerArenas::uniform(ArenaPtr::null()),
+                        LayerViews::uniform(ArenaView::null()),
                         prefiltered,
                     );
                     let found: Vec<_> = plan
-                        .run(&items, LayerArenas::uniform(ArenaPtr::null()))
+                        .run(&items, LayerViews::uniform(ArenaView::null()))
                         .iter()
                         .map(|item| item.relative_path)
                         .collect();
@@ -1022,7 +1017,7 @@ mod tests {
     fn test_inline_glob_path_matches_prepass() {
         // Mixed (extensions + glob) takes the inline-compiled path.
         // Pure glob takes the prepass bitmap path. Both must give identical results.
-        let arena_ptr = ArenaPtr::null();
+        let arena_ptr = ArenaView::null();
         let items = vec![
             TestItem {
                 relative_path: "src/main.rs",
@@ -1044,7 +1039,7 @@ mod tests {
 
         let mixed = vec![Constraint::Extension("rs"), Constraint::Glob("src/**")];
         let mixed_paths: Vec<&str> =
-            apply_constraints(&items, &mixed, LayerArenas::uniform(arena_ptr))
+            apply_constraints(&items, &mixed, LayerViews::uniform(arena_ptr))
                 .unwrap()
                 .iter()
                 .map(|i| i.relative_path)
@@ -1053,7 +1048,7 @@ mod tests {
 
         let pure_glob = vec![Constraint::Glob("src/**")];
         let glob_paths: Vec<&str> =
-            apply_constraints(&items, &pure_glob, LayerArenas::uniform(arena_ptr))
+            apply_constraints(&items, &pure_glob, LayerViews::uniform(arena_ptr))
                 .unwrap()
                 .iter()
                 .map(|i| i.relative_path)
@@ -1064,12 +1059,12 @@ mod tests {
         let sparse_plan = ConstraintPlan::build_with_prefilter(
             &pure_glob,
             &items,
-            LayerArenas::uniform(arena_ptr),
+            LayerViews::uniform(arena_ptr),
             true,
         );
         assert!(matches!(sparse_plan.glob, GlobStrategy::Inline(_)));
         let sparse_paths: Vec<_> = sparse_plan
-            .run(&items, LayerArenas::uniform(arena_ptr))
+            .run(&items, LayerViews::uniform(arena_ptr))
             .iter()
             .map(|i| i.relative_path)
             .collect();
@@ -1080,7 +1075,7 @@ mod tests {
     fn test_inline_negated_glob_with_extension() {
         // Mixed Not(Glob) on inline path — exercise the negate=true branch in
         // glob_matches_inline through the Not->Glob recursion.
-        let arena_ptr = ArenaPtr::null();
+        let arena_ptr = ArenaView::null();
         let items = vec![
             TestItem {
                 relative_path: "src/main.rs",
@@ -1101,7 +1096,7 @@ mod tests {
             Constraint::Not(Box::new(Constraint::Glob("vendor/**"))),
         ];
         let paths: Vec<&str> =
-            apply_constraints(&items, &constraints, LayerArenas::uniform(arena_ptr))
+            apply_constraints(&items, &constraints, LayerViews::uniform(arena_ptr))
                 .unwrap()
                 .iter()
                 .map(|i| i.relative_path)
@@ -1111,7 +1106,7 @@ mod tests {
 
     #[test]
     fn test_slash_less_glob_matches_basename() {
-        let arena_ptr = ArenaPtr::null();
+        let arena_ptr = ArenaView::null();
         let items = vec![
             TestItem {
                 relative_path: "hash-glibc/lib/libc.so.6",
@@ -1127,7 +1122,7 @@ mod tests {
             },
         ];
         let run = |constraints: Vec<Constraint<'_>>| -> Vec<&str> {
-            apply_constraints(&items, &constraints, LayerArenas::uniform(arena_ptr))
+            apply_constraints(&items, &constraints, LayerViews::uniform(arena_ptr))
                 .unwrap_or_default()
                 .iter()
                 .map(|i| i.relative_path)
@@ -1155,7 +1150,7 @@ mod tests {
 
     #[test]
     fn test_slash_less_glob_does_not_match_directory_names() {
-        let arena_ptr = ArenaPtr::null();
+        let arena_ptr = ArenaView::null();
         let items = vec![
             TestItem {
                 relative_path: "lib/x.rs",
@@ -1169,7 +1164,7 @@ mod tests {
         let got: Vec<&str> = apply_constraints(
             &items,
             &[Constraint::Glob("*lib*")],
-            LayerArenas::uniform(arena_ptr),
+            LayerViews::uniform(arena_ptr),
         )
         .unwrap_or_default()
         .iter()

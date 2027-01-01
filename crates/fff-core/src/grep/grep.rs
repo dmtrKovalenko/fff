@@ -409,7 +409,7 @@ fn extract_grep_text(query: &FFFQuery<'_>) -> String {
 #[derive(Clone, Copy)]
 pub(crate) struct GrepContext<'a, 'b> {
     pub(crate) picker: &'a FilePicker,
-    pub(crate) arenas: crate::index::layers::LayerArenas,
+    pub(crate) arenas: crate::index::layers::LayerViews<'a>,
     pub(crate) overlay: Option<&'b BigramOverlay>,
     pub(crate) abort_signal: &'b AtomicBool,
 }

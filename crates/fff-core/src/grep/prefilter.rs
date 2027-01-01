@@ -93,7 +93,7 @@ pub(super) fn prefilter_with_filepath_retry<'a>(
     bigram_candidates: Option<&[u64]>,
     base_count: usize,
     options: &GrepSearchOptions,
-    arenas: crate::index::layers::LayerArenas,
+    arenas: crate::index::layers::LayerViews,
 ) -> (RankedFiles<'a>, usize) {
     let (files_to_search, filtered_file_count) = prefilter_files(
         files,
@@ -134,7 +134,7 @@ pub(super) fn prefilter_files<'a>(
     bigram_candidates: Option<&[u64]>,
     base_count: usize,
     options: &GrepSearchOptions,
-    arenas: crate::index::layers::LayerArenas,
+    arenas: crate::index::layers::LayerViews,
 ) -> (RankedFiles<'a>, usize) {
     let max_file_size = options.max_file_size;
     let definition_only = options.classify_definitions == super::DefinitionMode::DefinitionOnly;
@@ -152,7 +152,7 @@ pub(super) fn prefilter_files<'a>(
         ))
     };
 
-    let mut scratch = ConstraintsBuffers::new();
+    let mut scratch = ConstraintsBuffers::default();
 
     let candidates = bigram_candidates.unwrap_or_default();
     let boundary = base_count
@@ -215,7 +215,7 @@ fn strip_file_path_constraint_if_present<'a>(
 mod tests {
     use super::*;
     use crate::grep::DefinitionMode;
-    use crate::simd_path::ArenaPtr;
+    use crate::simd_path::ArenaView;
 
     #[test]
     fn equal_rank_runs_keep_the_input_order_across_pages() {
@@ -301,7 +301,7 @@ mod tests {
                 file
             })
             .collect();
-        let arenas = crate::index::layers::LayerArenas::uniform(paths.as_arena_ptr());
+        let arenas = crate::index::layers::LayerViews::uniform(paths.as_arena_ptr());
         for (mask, even_only) in [([u64::MAX; 2], false), ([0x5555_5555_5555_5555, 1], true)] {
             let (mut selected, count) = prefilter_files(
                 &files,
@@ -371,7 +371,7 @@ mod tests {
                         candidates,
                         65,
                         &options,
-                        crate::LayerArenas::uniform(ArenaPtr::null()),
+                        crate::index::layers::LayerViews::uniform(ArenaView::null()),
                     );
                     assert_eq!(count, expected.len());
                     assert_eq!(

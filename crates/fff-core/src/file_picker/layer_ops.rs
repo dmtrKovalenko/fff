@@ -9,10 +9,10 @@ use super::{FilePicker, FileSync, is_indexable};
 use crate::constants::{MAX_OVERFLOW_FILES, PATH_BUF_SIZE};
 use crate::error::Error;
 use crate::frecency::FrecencyTracker;
-use crate::index::layers::{LayerArenas, LayerId, LayerInfo, LayerStack, SESSION_LAYER};
-use crate::index::snapshot::{LayerSnapshot, dir_name_key};
+use crate::index::layers::{LayerId, LayerInfo, LayerStack, LayerViews, SESSION_LAYER};
+use crate::index::snapshot::LayerSnapshot;
 use crate::parallelism::BACKGROUND_THREAD_POOL;
-use crate::simd_path::{ArenaPtr, ChunkedPathStoreBuilder};
+use crate::simd_path::{ArenaView, ChunkedPathStoreBuilder};
 use crate::types::{ContentCacheBudget, DirItem, FileItem};
 
 impl FileSync {
@@ -89,7 +89,7 @@ impl FileSync {
 
         let mut added_indexable = 0;
         let mut path_buf = [0u8; PATH_BUF_SIZE];
-        let mut name = String::new();
+        let mut name = Vec::new();
         for (pos, mut file) in files.into_iter().enumerate() {
             if attach == Attach::Import {
                 file.prepare_for_restore(arena, &mut name);
@@ -142,7 +142,7 @@ impl FileSync {
         let mut register = |global: u32| -> Option<()> {
             if let std::collections::hash_map::Entry::Vacant(slot) = local_of.entry(global) {
                 let dir = self.dirs.get(global as usize)?;
-                local_dirs.push((dir.relative_path(arenas.get(dir.layer_id())), global));
+                local_dirs.push((dir.relative_path_in(arenas.get(dir.layer_id())), global));
                 slot.insert(u32::MAX);
             }
             Some(())
@@ -280,7 +280,7 @@ impl FileSync {
         let arena = store.as_arena_ptr();
 
         // An in-memory snapshot carries the source worktree's status and ranking.
-        let mut name = String::new();
+        let mut name = Vec::new();
         for file in &mut files {
             file.prepare_for_restore(arena, &mut name);
         }
@@ -493,7 +493,7 @@ impl FilePicker {
 fn pack_paths(
     files: &mut [FileItem],
     dirs: &mut [DirItem],
-    arenas: LayerArenas,
+    arenas: LayerViews,
 ) -> ChunkedPathStoreBuilder {
     let mut builder = ChunkedPathStoreBuilder::new(files.len());
     let mut buf = [0; PATH_BUF_SIZE];
@@ -508,30 +508,29 @@ fn pack_paths(
     builder
 }
 
-fn sort_paths(files: &mut [FileItem], arena: ArenaPtr) {
+fn sort_paths(files: &mut [FileItem], arena: ArenaView) {
     let (mut a, mut b) = ([0; PATH_BUF_SIZE], [0; PATH_BUF_SIZE]);
     files.sort_unstable_by(|left, right| {
         let order = is_indexable(right).cmp(&is_indexable(left));
         if !order.is_eq() {
             return order;
         }
-        let lhs = left.path.read_to_buf(arena, &mut a);
-        let rhs = right.path.read_to_buf(arena, &mut b);
-        dir_name_key(lhs, left.path.filename_offset)
-            .cmp(&dir_name_key(rhs, right.path.filename_offset))
+        left.path
+            .dir_name_key(arena, &mut a)
+            .cmp(&right.path.dir_name_key(arena, &mut b))
     });
 }
 
-fn sort_base(files: &mut [FileItem], arena: ArenaPtr) {
-    let (mut left, mut right) = (String::new(), String::new());
+fn sort_base(files: &mut [FileItem], arena: ArenaView) {
+    let (mut left, mut right) = (Vec::new(), Vec::new());
     files.sort_by(|a, b| {
         (!is_indexable(a))
             .cmp(&!is_indexable(b))
             .then_with(|| a.parent_dir_index.cmp(&b.parent_dir_index))
             .then_with(|| {
                 a.path
-                    .filename_str(arena, &mut left)
-                    .cmp(b.path.filename_str(arena, &mut right))
+                    .filename_bytes(arena, &mut left)
+                    .cmp(b.path.filename_bytes(arena, &mut right))
             })
     });
 }

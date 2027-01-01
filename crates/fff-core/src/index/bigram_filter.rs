@@ -832,7 +832,7 @@ pub(crate) const SKIP_INDEX_MIN_DENSITY_PCT: u32 = 12;
 pub(crate) fn build_bigram_index(
     files: &mut [ScanFile],
     base_path: &std::path::Path,
-    arena: crate::simd_path::ArenaPtr,
+    arena: crate::simd_path::ArenaView,
     pool: &rayon::ThreadPool,
     follow_symlinks: bool,
 ) -> BigramFilter {
@@ -923,7 +923,7 @@ pub(crate) fn build_bigram_index(
 pub(crate) fn sniff_binary_for_non_indexable(
     files: &mut [ScanFile],
     base_path: &std::path::Path,
-    arena: crate::simd_path::ArenaPtr,
+    arena: crate::simd_path::ArenaView,
     cancelled: &std::sync::atomic::AtomicBool,
 ) {
     // Non-indexable files are few in a typical repo, so a serial pass with a
