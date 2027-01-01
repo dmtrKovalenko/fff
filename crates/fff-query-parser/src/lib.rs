@@ -39,6 +39,7 @@
 //! }
 //! ```
 
+#![forbid(unsafe_code)]
 mod config;
 mod constraints;
 pub mod glob_detect;
@@ -59,6 +60,30 @@ pub type ConstraintVec<'a> = Vec<Constraint<'a>>;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[allow(deprecated)]
+    fn filename_constraint_boundaries() {
+        for (name, expected) in [
+            ("src/λ.abc1234567", true),
+            (".env", true),
+            ("a.abc12345678", false),
+            ("a.12", false),
+            ("file.rs/", false),
+            ("a/b", false),
+            ("*.rs", false),
+            ("a.r-s", false),
+            ("a.", false),
+            ("", false),
+        ] {
+            assert_eq!(
+                Constraint::is_filename_constraint_token(name),
+                expected,
+                "{name}"
+            );
+            assert_eq!(is_filename_constraint_token(name), expected, "{name}");
+        }
+    }
 
     #[test]
     fn test_empty_query() {

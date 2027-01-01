@@ -100,10 +100,6 @@ impl ParserConfig for FileSearchConfig {}
 pub struct GrepConfig;
 
 impl ParserConfig for GrepConfig {
-    fn enable_path_segments(&self) -> bool {
-        true
-    }
-
     fn enable_git_status(&self) -> bool {
         false
     }
@@ -122,39 +118,22 @@ impl ParserConfig for GrepConfig {
     /// - Contains `/` → path glob (e.g. `src/**/*.rs`, `*/tests/*`)
     /// - Contains `{…}` → brace expansion (e.g. `{src,lib}`)
     fn is_glob_pattern(&self, token: &str) -> bool {
-        // Must contain at least one glob wildcard character
         if !has_wildcards(token) {
             return false;
         }
-
-        let bytes = token.as_bytes();
-
-        // Regex syntax (alternation, escaped slash-star) is never a path glob.
-        if bytes.contains(&b'|') || bytes.windows(3).any(|w| w == b"/\\*") {
+        if token.contains('|') || token.contains(r"/\*") {
             return false;
         }
-
-        // Contains path separator → clearly a path glob
-        if bytes.contains(&b'/') {
+        if token.contains('/') {
             return true;
         }
 
-        // Brace expansion → useful for directory alternatives.
-        // Require a comma between `{` and `}` AND at least one letter to
-        // distinguish real glob expansions like `{src,lib}` or `*.{ts,tsx}`
-        // from code patterns like `format!("{}")` and regex quantifiers `{2,3}`.
-        // Guard `open < close` so reversed braces like `}{` don't panic on slicing.
-        if let Some(open) = bytes.iter().position(|&b| b == b'{')
-            && let Some(close) = bytes.iter().rposition(|&b| b == b'}')
-            && open < close
+        // Distinguish brace alternatives like {src,lib} from quantifiers like {2,3}.
+        if let Some((_, tail)) = token.split_once('{')
+            && let Some((inner, _)) = tail.rsplit_once('}')
         {
-            let inner = &bytes[open + 1..close];
-            if inner.contains(&b',') && inner.iter().any(|b| b.is_ascii_alphabetic()) {
-                return true;
-            }
+            return inner.contains(',') && inner.bytes().any(|b| b.is_ascii_alphabetic());
         }
-
-        // Everything else (?, [, bare * without /) → treat as literal text
         false
     }
 }
@@ -179,10 +158,6 @@ pub struct AiGrepConfig;
 pub struct DirSearchConfig;
 
 impl ParserConfig for AiGrepConfig {
-    fn enable_path_segments(&self) -> bool {
-        true
-    }
-
     fn enable_git_status(&self) -> bool {
         false
     }
@@ -201,18 +176,10 @@ impl ParserConfig for AiGrepConfig {
             return true;
         }
 
-        // AI agents use `*text*` to scope file searches (e.g. `*quote* TODO`).
-        // Recognise tokens that start AND end with `*` with non-empty text
-        // between them as glob constraints. Bare `*` or `**` are excluded.
-        if !has_wildcards(token) {
-            return false;
-        }
-        let bytes = token.as_bytes();
-        bytes.len() >= 3
-            && bytes[0] == b'*'
-            && bytes[bytes.len() - 1] == b'*'
-            && !bytes[1..bytes.len() - 1].contains(&b'*')
-            && !bytes.contains(&b'|')
+        // Accept *text* as a filename glob, keeping bare stars as text.
+        matches!(token.as_bytes(), [b'*', inner @ .., b'*'] if !inner.is_empty() && !inner.contains(&b'*'))
+            && !token.contains('|')
+            && has_wildcards(token)
     }
 }
 

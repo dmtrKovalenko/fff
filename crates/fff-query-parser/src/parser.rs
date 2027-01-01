@@ -16,7 +16,7 @@ pub enum FuzzyQuery<'a> {
 pub struct FFFQuery<'a> {
     /// The original raw query string before parsing
     pub raw_query: &'a str,
-    /// Parsed constraints (stack-allocated for ≤8 constraints)
+    /// Parsed constraints in input order
     pub constraints: ConstraintVec<'a>,
     pub fuzzy_query: FuzzyQuery<'a>,
     /// Parsed location (e.g., file:12:4 -> line 12, col 4)
@@ -32,9 +32,7 @@ impl<'a> FFFQuery<'a> {
     /// let query = FFFQuery::parse("file *.rs", FileSearchConfig);
     /// ```
     pub fn parse(query: &'a str, config: impl ParserConfig) -> Self {
-        let query_parser = QueryParser::new(config);
-
-        query_parser.parse(query.as_ref())
+        QueryParser::new(config).parse(query)
     }
 }
 
@@ -63,36 +61,20 @@ impl<C: ParserConfig> QueryParser<C> {
         let mut constraints = ConstraintVec::new();
         let query = query.trim();
 
-        let whitespace_count = query.chars().filter(|c| c.is_whitespace()).count();
-
-        // Single token - check if it's a constraint or plain text
-        if whitespace_count == 0 {
-            // Try to parse as constraint first
+        if !query.contains(char::is_whitespace) {
             if let Some(constraint) = parse_token(query, config) {
-                // Don't treat filename tokens (FilePath) as constraints in single-token
-                // queries — the user is fuzzy-searching, not filtering. FilePath constraints
-                // are only useful as filters in multi-token queries like "score.rs search".
-                //
-                // Also skip PathSegment constraints when the token looks like an absolute
-                // file path with a location suffix (e.g. /Users/.../file.rs:12). Without
-                // this, the leading `/` causes the entire path to be consumed as a
-                // PathSegment, preventing location parsing from running.
-                let has_location_suffix = matches!(constraint, Constraint::PathSegment(_))
-                    && query.bytes().any(|b| b == b':')
-                    && query
-                        .bytes()
-                        .rev()
-                        .take_while(|&b| b != b':')
-                        .all(|b| b.is_ascii_digit());
-
-                // for grep we don't want to treat a part of path like pathname
-                let treat_as_text = matches!(constraint, Constraint::PathSegment(_))
-                    && config.treat_lone_path_as_text();
-
-                if !matches!(constraint, Constraint::FilePath(_))
-                    && !has_location_suffix
-                    && !treat_as_text
-                {
+                // Lone filenames and absolute paths with a location are search text.
+                let text = match constraint {
+                    Constraint::FilePath(_) => true,
+                    Constraint::PathSegment(_) => {
+                        config.treat_lone_path_as_text()
+                            || query.rsplit_once(':').is_some_and(|(_, suffix)| {
+                                suffix.bytes().all(|b| b.is_ascii_digit())
+                            })
+                    }
+                    _ => false,
+                };
+                if !text {
                     constraints.push(constraint);
                     return FFFQuery {
                         raw_query,
@@ -130,86 +112,41 @@ impl<C: ParserConfig> QueryParser<C> {
         }
 
         let mut text_parts = TextPartsBuffer::new();
-        let tokens = query.split_whitespace();
-
-        let mut has_file_path = false;
-        // Track the FilePath token position in constraints so we can promote
-        // it back to text if the final query ends up with no fuzzy text.
-        let mut file_path_constraint_idx: Option<usize> = None;
-        let mut file_path_token: Option<&str> = None;
-        for token in tokens {
+        let mut filename = None;
+        for token in query.split_whitespace() {
             match parse_token(token, config) {
-                Some(Constraint::FilePath(_)) => {
-                    if has_file_path {
-                        // Only one FilePath constraint allowed; treat extra path
-                        // tokens as literal text (e.g. an import path the user is
-                        // searching for).
-                        text_parts.push(token);
-                    } else {
-                        file_path_constraint_idx = Some(constraints.len());
-                        file_path_token = Some(token);
-                        constraints.push(Constraint::FilePath(token));
-                        has_file_path = true;
-                    }
+                Some(Constraint::FilePath(_)) if filename.is_none() => {
+                    filename = Some((constraints.len(), token));
+                    constraints.push(Constraint::FilePath(token));
                 }
-                Some(constraint) => {
-                    constraints.push(constraint);
-                }
-                None => {
-                    text_parts.push(token);
-                }
+                Some(Constraint::FilePath(_)) | None => text_parts.push(token),
+                Some(constraint) => constraints.push(constraint),
             }
         }
 
-        // If the query produced a single FilePath and no fuzzy text parts, the
-        // user isn't filtering by filename suffix — they're fuzzy-searching
-        // for that name (the only other constraints are path-scoping like
-        // PathSegment/Extension/Glob). Mirror the single-token rule at
-        // parser.rs:48-64: promote FilePath → fuzzy text so e.g. `profile.h`
-        // alongside `chrome/browser/profiles/` fuzzy-matches all `profile*.h`
-        // files instead of only one file literally ending in `/profile.h`.
+        // Promote a lone filename to text even when other filters are present.
         if text_parts.is_empty()
-            && let Some(idx) = file_path_constraint_idx
-            && let Some(tok) = file_path_token
+            && let Some((index, token)) = filename
         {
-            constraints.remove(idx);
-            text_parts.push(tok);
+            constraints.remove(index);
+            text_parts.push(token);
         }
 
-        // Try to extract location from the last fuzzy token
-        // e.g., "search file:12" -> fuzzy="search file", location=Line(12)
-        let location = if config.enable_location() && !text_parts.is_empty() {
-            let last_idx = text_parts.len() - 1;
-            let (without_loc, loc) = parse_location(text_parts[last_idx]);
+        let mut location = None;
+        if config.enable_location()
+            && let Some(last) = text_parts.last_mut()
+        {
+            let (text, loc) = parse_location(last);
             if loc.is_some() {
-                // Update the last part to be without the location suffix
-                text_parts[last_idx] = without_loc;
-                loc
-            } else {
-                None
+                *last = text;
+                location = loc;
             }
-        } else {
-            None
+        }
+        let fuzzy_query = match text_parts.as_slice() {
+            [] | [""] => FuzzyQuery::Empty,
+            [text] => FuzzyQuery::Text(text),
+            _ => FuzzyQuery::Parts(text_parts),
         };
-
-        let fuzzy_query = if text_parts.is_empty() {
-            FuzzyQuery::Empty
-        } else if text_parts.len() == 1 {
-            // If the only remaining text is empty after location extraction, treat as Empty
-            if text_parts[0].is_empty() {
-                FuzzyQuery::Empty
-            } else {
-                FuzzyQuery::Text(text_parts[0])
-            }
-        } else {
-            // Filter out empty parts that might result from location extraction
-            if text_parts.iter().all(|p| p.is_empty()) {
-                FuzzyQuery::Empty
-            } else {
-                FuzzyQuery::Parts(text_parts)
-            }
-        };
-
         FFFQuery {
             raw_query,
             constraints,
@@ -242,22 +179,12 @@ impl<'a> FFFQuery<'a> {
     }
 }
 
-/// Strip the leading `\` from a backslash-escaped constraint token only.
-///
-/// We strip the backslash when the next character is a constraint trigger
-/// (`*`, `/`, `!`) — the user typed `\*.rs` to mean literal `*.rs`, not an
-/// extension constraint. For regex escape sequences like `\w`, `\b`, `\d`,
-/// `\s`, `\n` etc., the backslash is preserved so regex mode works correctly.
 #[inline]
 fn strip_leading_backslash(token: &str) -> &str {
-    if token.len() > 1 && token.starts_with('\\') {
-        let next = token.as_bytes()[1];
-        // Only strip if the backslash is escaping a constraint trigger character
-        if next == b'*' || next == b'/' || next == b'!' {
-            return &token[1..];
-        }
+    match token.as_bytes() {
+        [b'\\', b'*' | b'/' | b'!', ..] => &token[1..],
+        _ => token,
     }
-    token
 }
 
 impl Default for QueryParser<crate::FileSearchConfig> {
@@ -268,222 +195,72 @@ impl Default for QueryParser<crate::FileSearchConfig> {
 
 #[inline]
 fn parse_token<'a, C: ParserConfig>(token: &'a str, config: &C) -> Option<Constraint<'a>> {
-    // Backslash escape: \token → treat as literal text, skip all constraint parsing.
-    // The leading \ is stripped by the caller when building the search text.
-    if token.starts_with('\\') && token.len() > 1 {
-        return None;
+    if let Some(inner) = token.strip_prefix('!')
+        && config.enable_exclude()
+    {
+        let constraint = parse_constraint(inner, config, true).or_else(|| {
+            (inner.len() >= 3 && inner.chars().any(char::is_alphanumeric))
+                .then_some(Constraint::Text(inner))
+        })?;
+        return Some(Constraint::Not(Box::new(constraint)));
     }
-
-    let first_byte = token.as_bytes().first()?;
-
-    match first_byte {
-        b'*' if config.enable_extension() => {
-            // Ignore incomplete patterns like "*" or "*."
-            if token == "*" || token == "*." {
-                return None;
-            }
-
-            // Try extension first (*.rs) - simple patterns without additional wildcards
-            if let Some(constraint) = parse_extension(token) {
-                // Only return Extension if the rest doesn't have wildcards
-                // e.g., *.rs is Extension, but *.test.* should be Glob
-                let ext_part = &token[2..];
-                if !has_wildcards(ext_part) {
-                    return Some(constraint);
-                }
-            }
-            // Has wildcards -> use config-specific glob detection
-            if config.enable_glob() && config.is_glob_pattern(token) {
-                return Some(Constraint::Glob(token));
-            }
-            None
-        }
-        b'!' if config.enable_exclude() => parse_negation(token, config),
-        b'/' if config.enable_path_segments() => parse_path_segment(token),
-        // Handle trailing slash syntax: www/ -> PathSegment("www")
-        _ if config.enable_path_segments() && token.ends_with('/') => {
-            parse_path_segment_trailing(token)
-        }
-        // tokens like `file.rs` *if enabled*
-        _ if config.enable_filename_constraint()
-            && !token.ends_with('/')
-            && Constraint::is_filename_constraint_token(token) =>
-        {
-            Some(Constraint::FilePath(token))
-        }
-        _ => {
-            // Check for glob patterns using config-specific detection
-            if config.enable_glob() && config.is_glob_pattern(token) {
-                return Some(Constraint::Glob(token));
-            }
-
-            // Check for key:value patterns
-            if let Some(colon_idx) = memchr(b':', token.as_bytes()) {
-                let (key, value_with_colon) = token.split_at(colon_idx);
-                let value = &value_with_colon[1..]; // Skip the colon
-
-                match key {
-                    "type" if config.enable_type_filter() => {
-                        return Some(Constraint::FileType(value));
-                    }
-                    "status" | "st" | "g" | "git" if config.enable_git_status() => {
-                        return parse_git_status(value);
-                    }
-                    _ => {}
-                }
-            }
-
-            // Try custom parsers
-            config.parse_custom(token)
-        }
-    }
+    parse_constraint(token, config, false)
 }
 
-/// Scalar byte find. Queries are tiny (<100 bytes), so this stays dependency-free
-/// instead of pulling in the `memchr` crate; fff-core uses `memchr` for real haystacks.
 #[inline]
-fn memchr(needle: u8, haystack: &[u8]) -> Option<usize> {
-    haystack.iter().position(|&b| b == needle)
-}
-
-/// Parse extension pattern: *.rs -> Extension("rs")
-#[inline]
-fn parse_extension(token: &str) -> Option<Constraint<'_>> {
-    if token.len() > 2 && token.starts_with("*.") {
-        Some(Constraint::Extension(&token[2..]))
-    } else {
-        None
-    }
-}
-
-/// Parse negation pattern: !*.rs -> Not(Extension("rs")), !test -> Not(Text("test"))
-/// This allows negating any constraint type
-#[inline]
-fn parse_negation<'a, C: ParserConfig>(token: &'a str, config: &C) -> Option<Constraint<'a>> {
-    if token.len() <= 1 {
-        return None;
-    }
-
-    let inner_token = &token[1..];
-
-    // Try to parse the inner token as any constraint
-    if let Some(inner_constraint) = parse_token_without_negation(inner_token, config) {
-        // Wrap it in a Not constraint
-        return Some(Constraint::Not(Box::new(inner_constraint)));
-    }
-
-    // Negated text (!test) requires ≥3 inner chars with at least one alphanumeric,
-    // so operators like `!=`, `!==`, `!!` stay literal search text.
-    if inner_token.len() < 3 || !inner_token.chars().any(|c| c.is_alphanumeric()) {
-        return None;
-    }
-    Some(Constraint::Not(Box::new(Constraint::Text(inner_token))))
-}
-
-/// Parse a token without checking for negation (to avoid infinite recursion)
-#[inline]
-fn parse_token_without_negation<'a, C: ParserConfig>(
+fn parse_constraint<'a, C: ParserConfig>(
     token: &'a str,
     config: &C,
+    negated: bool,
 ) -> Option<Constraint<'a>> {
-    // Backslash escape applies here too
-    if token.starts_with('\\') && token.len() > 1 {
-        return None;
-    }
-
-    let first_byte = token.as_bytes().first()?;
-
-    match first_byte {
-        b'*' if config.enable_extension() => {
-            // Try extension first (*.rs) - simple patterns without additional wildcards
-            if let Some(constraint) = parse_extension(token) {
-                let ext_part = &token[2..];
-                if !has_wildcards(ext_part) {
-                    return Some(constraint);
-                }
+    let glob = || config.enable_glob() && config.is_glob_pattern(token);
+    match token.as_bytes() {
+        [] | [b'\\', _, ..] => return None,
+        [b'*', ..] if config.enable_extension() => {
+            if !negated && matches!(token, "*" | "*.") {
+                return None;
             }
-            // Has wildcards -> use config-specific glob detection
-            if config.enable_glob() && config.is_glob_pattern(token) {
-                return Some(Constraint::Glob(token));
-            }
-            None
-        }
-        b'/' if config.enable_path_segments() => parse_path_segment(token),
-        _ if config.enable_path_segments() && token.ends_with('/') => {
-            // Handle trailing slash syntax: www/ -> PathSegment("www")
-            parse_path_segment_trailing(token)
-        }
-        _ => {
-            // Check for glob patterns using config-specific detection
-            if config.enable_glob() && config.is_glob_pattern(token) {
-                return Some(Constraint::Glob(token));
-            }
-
-            // Check for key:value patterns
-            if let Some(colon_idx) = memchr(b':', token.as_bytes()) {
-                let (key, value_with_colon) = token.split_at(colon_idx);
-                let value = &value_with_colon[1..]; // Skip the colon
-
-                match key {
-                    "type" if config.enable_type_filter() => {
-                        return Some(Constraint::FileType(value));
-                    }
-                    "status" | "st" | "g" | "git" if config.enable_git_status() => {
-                        return parse_git_status(value);
-                    }
-                    _ => {}
-                }
-            }
-
-            if config.enable_filename_constraint()
-                && Constraint::is_filename_constraint_token(token)
+            if let Some(ext) = token.strip_prefix("*.")
+                && !ext.is_empty()
+                && !has_wildcards(ext)
             {
-                return Some(Constraint::FilePath(token));
+                return Some(Constraint::Extension(ext));
             }
+            return glob().then_some(Constraint::Glob(token));
+        }
+        [b'/', ..] | [.., b'/'] if config.enable_path_segments() => {
+            let segment = token.trim_matches('/');
+            return (!segment.is_empty()).then_some(Constraint::PathSegment(segment));
+        }
+        _ => {}
+    }
 
-            config.parse_custom(token)
+    // A negated type or status filter takes precedence over filename detection.
+    let filename =
+        || config.enable_filename_constraint() && Constraint::is_filename_constraint_token(token);
+    if !negated && filename() {
+        return Some(Constraint::FilePath(token));
+    }
+    if glob() {
+        return Some(Constraint::Glob(token));
+    }
+    if let Some((key, value)) = token.split_once(':') {
+        match key {
+            "type" if config.enable_type_filter() => return Some(Constraint::FileType(value)),
+            "status" | "st" | "g" | "git" if config.enable_git_status() => {
+                return parse_git_status(value);
+            }
+            _ => {}
         }
     }
-}
-
-/// Parse path segment: /src/ -> PathSegment("src")
-#[inline]
-fn parse_path_segment(token: &str) -> Option<Constraint<'_>> {
-    if token.len() > 1 && token.starts_with('/') {
-        let segment = token.trim_start_matches('/').trim_end_matches('/');
-        if !segment.is_empty() {
-            Some(Constraint::PathSegment(segment))
-        } else {
-            None
-        }
-    } else {
-        None
+    if negated && filename() {
+        return Some(Constraint::FilePath(token));
     }
+    config.parse_custom(token)
 }
 
-/// Parse path segment with trailing slash: www/ -> PathSegment("www")
-/// Also supports multi-segment paths: libswscale/aarch64/ -> PathSegment("libswscale/aarch64")
-#[inline]
-fn parse_path_segment_trailing(token: &str) -> Option<Constraint<'_>> {
-    if token.len() > 1 && token.ends_with('/') {
-        let segment = token.trim_end_matches('/');
-        if !segment.is_empty() {
-            Some(Constraint::PathSegment(segment))
-        } else {
-            None
-        }
-    } else {
-        None
-    }
-}
-
-/// Parse git status filter: modified|m|untracked|u|staged|s
 #[inline]
 fn parse_git_status(value: &str) -> Option<Constraint<'_>> {
-    if value == "*" {
-        return None;
-    }
-
     if "modified".starts_with(value) {
         return Some(Constraint::GitStatus(GitStatusFilter::Modified));
     }
@@ -520,13 +297,16 @@ mod tests {
 
     #[test]
     fn test_parse_extension() {
-        assert_eq!(parse_extension("*.rs"), Some(Constraint::Extension("rs")));
         assert_eq!(
-            parse_extension("*.toml"),
+            parse_token("*.rs", &FileSearchConfig),
+            Some(Constraint::Extension("rs"))
+        );
+        assert_eq!(
+            parse_token("*.toml", &FileSearchConfig),
             Some(Constraint::Extension("toml"))
         );
-        assert_eq!(parse_extension("*"), None);
-        assert_eq!(parse_extension("*."), None);
+        assert_eq!(parse_token("*", &FileSearchConfig), None);
+        assert_eq!(parse_token("*.", &FileSearchConfig), None);
     }
 
     #[test]
@@ -540,37 +320,37 @@ mod tests {
     #[test]
     fn test_parse_path_segment() {
         assert_eq!(
-            parse_path_segment("/src/"),
+            parse_token("/src/", &FileSearchConfig),
             Some(Constraint::PathSegment("src"))
         );
         assert_eq!(
-            parse_path_segment("/lib"),
+            parse_token("/lib", &FileSearchConfig),
             Some(Constraint::PathSegment("lib"))
         );
-        assert_eq!(parse_path_segment("/"), None);
+        assert_eq!(parse_token("/", &FileSearchConfig), None);
     }
 
     #[test]
     fn test_parse_path_segment_trailing() {
         assert_eq!(
-            parse_path_segment_trailing("www/"),
+            parse_token("www/", &FileSearchConfig),
             Some(Constraint::PathSegment("www"))
         );
         assert_eq!(
-            parse_path_segment_trailing("src/"),
+            parse_token("src/", &FileSearchConfig),
             Some(Constraint::PathSegment("src"))
         );
         // Multi-segment paths should work
         assert_eq!(
-            parse_path_segment_trailing("src/lib/"),
+            parse_token("src/lib/", &FileSearchConfig),
             Some(Constraint::PathSegment("src/lib"))
         );
         assert_eq!(
-            parse_path_segment_trailing("libswscale/aarch64/"),
+            parse_token("libswscale/aarch64/", &FileSearchConfig),
             Some(Constraint::PathSegment("libswscale/aarch64"))
         );
         // Should not match without trailing slash
-        assert_eq!(parse_path_segment_trailing("www"), None);
+        assert_eq!(parse_token("www", &FileSearchConfig), None);
     }
 
     #[test]
@@ -603,10 +383,127 @@ mod tests {
     }
 
     #[test]
-    fn test_memchr() {
-        assert_eq!(memchr(b':', b"type:rust"), Some(4));
-        assert_eq!(memchr(b':', b"nocolon"), None);
-        assert_eq!(memchr(b':', b":start"), Some(0));
+    fn named_filters_split_only_the_first_colon() {
+        let filters =
+            QueryParser::default().parse_constraints("type:rust type:a:b nocolon :start !type:py");
+        assert_eq!(
+            filters,
+            [
+                Constraint::FileType("rust"),
+                Constraint::FileType("a:b"),
+                Constraint::Not(Box::new(Constraint::FileType("py"))),
+            ]
+        );
+    }
+
+    #[test]
+    fn filenames_only_filter_when_other_text_remains() {
+        let parser = QueryParser::new(AiGrepConfig);
+        let single = parser.parse("main.rs");
+        assert!(single.constraints.is_empty());
+        assert_eq!(single.fuzzy_query, FuzzyQuery::Text("main.rs"));
+        let pair = parser.parse("main.rs lib.rs");
+        assert_eq!(pair.constraints, [Constraint::FilePath("main.rs")]);
+        assert_eq!(pair.fuzzy_query, FuzzyQuery::Text("lib.rs"));
+        let with_text = parser.parse("main.rs lib.rs needle");
+        assert_eq!(with_text.constraints, pair.constraints);
+        assert_eq!(with_text.grep_text(), "lib.rs needle");
+        let only_filters = parser.parse("*.rs /src");
+        assert_eq!(only_filters.fuzzy_query, FuzzyQuery::Empty);
+        assert_eq!(only_filters.constraints.len(), 2);
+    }
+
+    #[test]
+    fn literal_grep_and_directory_filters() {
+        for token in ["foo?.rs", "a[bc]", "a{1,3}", "a{xy}", "x,*.{a}", "*a*b*"] {
+            assert!(!GrepConfig.is_glob_pattern(token), "{token}");
+            assert!(!AiGrepConfig.is_glob_pattern(token), "{token}");
+        }
+        assert!(GrepConfig.is_glob_pattern("*.{ts,js}"));
+        assert!(AiGrepConfig.is_glob_pattern("*a*"));
+        assert_eq!(
+            AiGrepConfig.is_glob_pattern("*x\0*"),
+            has_wildcards("*x\0*")
+        );
+        assert!(!GrepConfig.is_glob_pattern("*a*"));
+        assert_eq!(
+            FFFQuery::parse("git:m localhost:8080", AiGrepConfig).grep_text(),
+            "git:m localhost:8080"
+        );
+        assert_eq!(
+            FFFQuery::parse("git:m localhost:8080", GrepConfig).grep_text(),
+            "git:m localhost:8080"
+        );
+        assert_eq!(FFFQuery::parse("\\", GrepConfig).grep_text(), "\\");
+
+        let dir = QueryParser::new(crate::DirSearchConfig);
+        assert!(dir.parse_constraints("git:m type:rs /src lib/").is_empty());
+        assert_eq!(
+            dir.parse_constraints("*.rs !*.rs"),
+            [
+                Constraint::Glob("*.rs"),
+                Constraint::Not(Box::new(Constraint::Glob("*.rs"))),
+            ]
+        );
+        assert!(
+            QueryParser::new(crate::MixedSearchConfig)
+                .parse_constraints("/src lib/")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn negation_respects_enabled_filters_and_escaping() {
+        use Constraint::*;
+        let tokens = "!/src !src/ !git:m !type:rs !a.rs !\\*.c";
+        let not = |inner| Not(Box::new(inner));
+        assert_eq!(
+            QueryParser::new(AiGrepConfig).parse_constraints(tokens),
+            [
+                not(PathSegment("src")),
+                not(PathSegment("src")),
+                not(Text("git:m")),
+                not(FileType("rs")),
+                not(FilePath("a.rs")),
+                not(Text("\\*.c")),
+            ]
+        );
+        assert_eq!(
+            QueryParser::new(crate::DirSearchConfig).parse_constraints(tokens),
+            [
+                not(Text("/src")),
+                not(Text("src/")),
+                not(Text("git:m")),
+                not(Text("type:rs")),
+                not(Text("a.rs")),
+                not(Text("\\*.c")),
+            ]
+        );
+    }
+
+    #[test]
+    fn lone_path_can_filter_without_swallowing_location() {
+        struct Paths;
+        impl ParserConfig for Paths {
+            fn treat_lone_path_as_text(&self) -> bool {
+                false
+            }
+            fn enable_exclude(&self) -> bool {
+                false
+            }
+        }
+        let parser = QueryParser::new(Paths);
+        assert_eq!(parser.parse("!word").grep_text(), "!word");
+        for path in ["/src", "/src/a:tail", "/src/a:1x"] {
+            assert!(matches!(
+                parser.parse(path).constraints.as_slice(),
+                [Constraint::PathSegment(_)]
+            ));
+        }
+        let query = parser.parse("/src/a:12");
+        assert!(query.constraints.is_empty());
+        assert_eq!(query.location, Some(Location::Line(12)));
+        assert_eq!(query.fuzzy_query, FuzzyQuery::Text("/src/a"));
     }
 
     #[test]
