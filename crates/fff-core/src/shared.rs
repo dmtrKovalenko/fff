@@ -46,6 +46,7 @@ fn poll_until(timeout: Duration, mut done: impl FnMut() -> bool) -> bool {
 #[derive(Clone, Default)]
 pub struct SharedFilePicker(pub(crate) Arc<SharedPickerInner>);
 
+#[derive(Default)]
 pub struct SharedPickerInner {
     picker: parking_lot::RwLock<Option<FilePicker>>,
     /// Watch subscriptions live outside the picker lock so delivery and
@@ -54,18 +55,6 @@ pub struct SharedPickerInner {
     rescans: RescanCounters,
     rescan_throttle: RescanThrottle,
     git_status_paused: Arc<AtomicBool>,
-}
-
-impl Default for SharedPickerInner {
-    fn default() -> Self {
-        Self {
-            picker: parking_lot::RwLock::new(None),
-            watchers: Arc::new(WatchRegistry::default()),
-            rescans: RescanCounters::default(),
-            rescan_throttle: RescanThrottle::default(),
-            git_status_paused: Arc::new(AtomicBool::new(false)),
-        }
-    }
 }
 
 /// Non-owning handle to a [`SharedPicker`].
