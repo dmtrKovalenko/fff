@@ -107,6 +107,8 @@ On Codex versions that support `omit_tools_from`, add `omit_tools_from = ["defer
 
 Once the server is connected, ask the agent to "use fff". The MCP tools are `grep`, `find_files`, and `multi_grep`.
 
+Agent hosts start one `fff-mcp` per session, so sessions in the same repository each build their own index. On Unix, add `--shared` (or set `FFF_MCP_SHARED=1`) to share one server per repository and option set. Each session's `fff-mcp` then relays to that server, which exits after 5 minutes without sessions. Server-to-client requests are not supported in this mode.
+
 ### Recommended agent prompt
 
 Drop this into your project's `CLAUDE.md` or equivalent:

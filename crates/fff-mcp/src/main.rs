@@ -6,6 +6,8 @@ mod output;
 mod parent;
 mod scope;
 mod server;
+#[cfg(unix)]
+mod shared;
 mod update_check;
 
 use std::path::{Path, PathBuf};
@@ -155,10 +157,92 @@ pub(crate) struct Args {
         default_value_t = 60 * 60
     )]
     idle_timeout_secs: u64,
+
+    /// Share one server per repository and options between agent sessions.
+    /// Each session talks to it through this process; Unix only.
+    /// Also settable via FFF_MCP_SHARED=1.
+    #[arg(
+        long = "shared",
+        env = "FFF_MCP_SHARED",
+        num_args = 0..=1,
+        default_missing_value = "true",
+        default_value_t = false,
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
+    shared: bool,
+
+    /// Use the base path as given, without looking for an enclosing Git repository.
+    /// The shared supervisor passes it so a restarted child indexes the same root.
+    #[arg(long = "exact-base-path", hide = true)]
+    exact_base_path: bool,
+
+    #[arg(long = "shared-supervise", hide = true)]
+    shared_supervise: Option<PathBuf>,
 }
 
 /// Resolve default paths for the log file.
 /// Database paths (frecency, history) must be explicitly provided via flags.
+impl Args {
+    // The effective options as explicit flags with absolute paths, so the shared
+    // server and its key do not depend on each session's directory or environment.
+    #[cfg(unix)]
+    fn shared_child_args(&self, base_path: &Path) -> Vec<std::ffi::OsString> {
+        let cwd = std::env::current_dir().unwrap_or_default();
+        let mut out: Vec<std::ffi::OsString> = vec![base_path.into(), "--exact-base-path".into()];
+        let paths = [
+            (
+                "--frecency-db",
+                self.frecency_db_path.as_deref().map(Path::new),
+            ),
+            (
+                "--history-db",
+                self.history_db_path.as_deref().map(Path::new),
+            ),
+            ("--log-file", self.log_file.as_deref()),
+        ];
+        for (flag, path) in paths {
+            if let Some(path) = path {
+                out.extend([flag.into(), cwd.join(path).into()]);
+            }
+        }
+        if let Some(level) = &self.log_level {
+            out.extend(["--log-level".into(), level.into()]);
+        }
+        let switches = [
+            ("--no-update-check", self.no_update_check),
+            ("--no-warmup", self.no_warmup),
+            ("--no-content-indexing", self.no_content_indexing),
+            ("--content-indexing", self.content_indexing),
+            ("--no-watch", self.no_watch),
+            ("--follow-symlinks", self.follow_symlinks),
+        ];
+        out.extend(
+            switches
+                .into_iter()
+                .filter(|(_, on)| *on)
+                .map(|(flag, _)| flag.into()),
+        );
+        let values = [
+            (
+                "--full-parallel-indexing",
+                self.full_parallel_indexing.to_string(),
+            ),
+            ("--enable-home-scan", self.enable_home_scan.to_string()),
+            ("--enable-root-scan", self.enable_root_scan.to_string()),
+            ("--idle-timeout-secs", self.idle_timeout_secs.to_string()),
+        ];
+        out.extend(
+            values
+                .into_iter()
+                .map(|(flag, value)| format!("{flag}={value}").into()),
+        );
+        if let Some(files) = self.max_cached_files {
+            out.push(format!("--max-cached-files={files}").into());
+        }
+        out
+    }
+}
+
 fn resolve_defaults(args: &mut Args) {
     // Ensure parent directories exist for database paths when provided
     for path in [&args.frecency_db_path, &args.history_db_path]
@@ -239,32 +323,60 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ),
     }
 
-    let base_path = args.base_path.unwrap_or_else(|| {
+    let base_path = args.base_path.take().unwrap_or_else(|| {
         std::env::current_dir()
             .unwrap_or_default()
             .to_string_lossy()
             .to_string()
     });
 
-    let base_path = match Repository::discover(&base_path) {
-        Ok(repo) => {
-            if let Some(workdir) = repo.workdir() {
-                let git_root = workdir.to_string_lossy().to_string();
-                tracing::info!("Discovered git root: {}", git_root);
-                git_root
-            } else {
-                tracing::info!("Git repository is bare, using base path: {}", base_path);
+    // The shared supervisor already resolved the root; discovery would only repeat it.
+    let base_path = if args.exact_base_path {
+        base_path
+    } else {
+        match Repository::discover(&base_path) {
+            Ok(repo) => {
+                if let Some(workdir) = repo.workdir() {
+                    let git_root = workdir.to_string_lossy().to_string();
+                    tracing::info!("Discovered git root: {}", git_root);
+                    git_root
+                } else {
+                    tracing::info!("Git repository is bare, using base path: {}", base_path);
+                    base_path
+                }
+            }
+            Err(_) => {
+                tracing::info!(
+                    "No git repository found, indexing from base path: {}",
+                    base_path
+                );
                 base_path
             }
         }
-        Err(_) => {
-            tracing::info!(
-                "No git repository found, indexing from base path: {}",
-                base_path
-            );
-            base_path
-        }
     };
+
+    #[cfg(unix)]
+    if let Some(dir) = args.shared_supervise.take() {
+        return shared::supervise(&dir);
+    }
+    #[cfg(unix)]
+    if args.shared {
+        let base_path =
+            std::fs::canonicalize(&base_path).unwrap_or_else(|_| base_path.clone().into());
+        // The child gets the resolved root, while the home guard compares paths as written.
+        // Compared here in one representation, so shared mode never indexes a home the
+        // local server would refuse; serving locally then applies its own check.
+        let home = dirs::home_dir().and_then(|home| std::fs::canonicalize(home).ok());
+        let refused_home = !args.enable_home_scan && home.as_deref() == Some(base_path.as_path());
+        if !refused_home && shared::proxy_to_daemon(&base_path, args.shared_child_args(&base_path))
+        {
+            return Ok(());
+        }
+    }
+    #[cfg(not(unix))]
+    if args.shared || args.shared_supervise.is_some() {
+        tracing::warn!("--shared is only supported on Unix, serving locally");
+    }
 
     let shared_picker = SharedFilePicker::default();
     let shared_frecency = SharedFrecency::default();
@@ -450,6 +562,46 @@ fn watchdog_interval() -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_child_args_are_absolute_and_explicit() {
+        let mut args = Args::parse_from([
+            "fff-mcp",
+            "--log-file",
+            "rel.log",
+            "--max-cached-files",
+            "3",
+        ]);
+        args.base_path = None;
+        // Options the environment can also set get fixed values, so FFF_* variables in
+        // the test environment cannot change what is expected.
+        args.full_parallel_indexing = true;
+        args.enable_home_scan = false;
+        args.enable_root_scan = true;
+        args.idle_timeout_secs = 7;
+        let child = args.shared_child_args(Path::new("/repo"));
+        let cwd = std::env::current_dir().unwrap();
+        let text: Vec<_> = child
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(text[0], "/repo");
+        let log = text.iter().position(|a| a == "--log-file").unwrap();
+        assert_eq!(Path::new(&text[log + 1]), cwd.join("rel.log"));
+        for flag in [
+            "--max-cached-files=3",
+            "--full-parallel-indexing=true",
+            "--enable-home-scan=false",
+            "--enable-root-scan=true",
+            "--idle-timeout-secs=7",
+        ] {
+            assert!(
+                text.contains(&flag.to_owned()),
+                "{flag} missing from {text:?}"
+            );
+        }
+    }
 
     #[test]
     fn default_log_file_lives_in_own_dir() {
