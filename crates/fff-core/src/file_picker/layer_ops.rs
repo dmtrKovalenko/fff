@@ -122,10 +122,9 @@ impl FileSync {
 
         let mut added_indexable = 0;
         let mut path_buf = [0u8; PATH_BUF_SIZE];
-        let mut name = String::new();
         for (pos, mut file) in files.into_iter().enumerate() {
             if attach == Attach::Import {
-                file.prepare_for_restore(arena, &mut name);
+                file.prepare_for_restore(arena);
             }
             let path = file.path.read_to_buf(arena, &mut path_buf);
             // A rescan leaves out the parents the index already has.
@@ -217,13 +216,15 @@ impl FileSync {
             *slot = dirs.len() as u32;
             dirs.push(dir.clone());
         }
+        for file in &mut files {
+            file.parent_dir_index = local_of[&file.parent_dir_index];
+        }
         let store =
             store.unwrap_or_else(|| Arc::new(pack_paths(&mut files, &mut dirs, arenas).finish()));
         if needs_sort {
             sort_paths(&mut files, store.as_arena_ptr());
         }
         for file in &mut files {
-            file.parent_dir_index = local_of[&file.parent_dir_index];
             file.set_layer(0);
         }
         for dir in &mut dirs {
@@ -314,9 +315,8 @@ impl FileSync {
         let arena = store.as_arena_ptr();
 
         // An in-memory snapshot carries the source worktree's status and ranking.
-        let mut name = String::new();
         for file in &mut files {
-            file.prepare_for_restore(arena, &mut name);
+            file.prepare_for_restore(arena);
         }
         for dir in &dirs {
             dir.reset_frecency();
@@ -537,15 +537,18 @@ fn pack_paths(
     dirs: &mut [DirItem],
     arenas: LayerArenas,
 ) -> ChunkedPathStoreBuilder {
-    let mut builder = ChunkedPathStoreBuilder::new(files.len());
+    let mut builder = ChunkedPathStoreBuilder::with_capacity(files.len(), dirs.len());
     let mut buf = [0; PATH_BUF_SIZE];
-    for file in files {
-        let path = file.path.read_to_buf(arenas.get(file.layer_id()), &mut buf);
-        file.path = builder.add_file_immediate(path, file.path.filename_offset);
-    }
-    for dir in dirs {
+    for dir in dirs.iter_mut() {
         let path = dir.path.read_to_buf(arenas.get(dir.layer_id()), &mut buf);
         dir.path = builder.add_dir_immediate(path);
+    }
+    for file in files {
+        let path = file.path.read_to_buf(arenas.get(file.layer_id()), &mut buf);
+        file.path = match dirs.get(file.parent_dir_index as usize) {
+            Some(parent) => builder.add_file_with_parent(path, &parent.path),
+            None => builder.add_file_immediate(path, file.path.filename_offset),
+        };
     }
     builder
 }
@@ -565,16 +568,11 @@ fn sort_paths(files: &mut [FileItem], arena: ArenaPtr) {
 }
 
 fn sort_base(files: &mut [FileItem], arena: ArenaPtr) {
-    let (mut left, mut right) = (String::new(), String::new());
     files.sort_by(|a, b| {
         (!is_indexable(a))
             .cmp(&!is_indexable(b))
             .then_with(|| a.parent_dir_index.cmp(&b.parent_dir_index))
-            .then_with(|| {
-                a.path
-                    .filename_str(arena, &mut left)
-                    .cmp(b.path.filename_str(arena, &mut right))
-            })
+            .then_with(|| a.path.filename_str(arena).cmp(b.path.filename_str(arena)))
     });
 }
 

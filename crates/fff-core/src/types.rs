@@ -15,9 +15,7 @@ use crate::query_tracker::QueryMatchEntry;
 use crate::simd_path::ArenaPtr;
 use fff_query_parser::{FFFQuery, FuzzyQuery, Location};
 
-/// Different sources of the string storage used by FFF
-/// implements as a deduplicated 16-bytes alined heap
-/// can be stored in RAM or on disk
+/// Resolves file and directory paths in an in-memory or mapped index.
 pub trait FFFStringStorage {
     /// A picker returns a null arena if a clone no longer resolves in its layer.
     fn arena_for(&self, file: &FileItem) -> ArenaPtr;
@@ -376,11 +374,11 @@ impl FileItem {
         base_path.join(rel)
     }
 
-    pub(crate) fn prepare_for_restore(&mut self, arena: ArenaPtr, scratch: &mut String) {
+    pub(crate) fn prepare_for_restore(&mut self, arena: ArenaPtr) {
         // Content may differ between worktrees. Grep checks the current bytes on demand.
         self.set_size_needs_stat(true);
         if self.is_binary() {
-            let name = self.path.filename_str(arena, scratch);
+            let name = self.path.filename_str(arena);
             self.set_binary(crate::file_picker::restored_binary_hint(name));
         }
         self.git_status = None;
@@ -407,20 +405,15 @@ impl FileItem {
     }
 
     pub fn file_name(&self, arena: impl FFFStringStorage) -> String {
-        let mut s = String::with_capacity(32);
         let arena = arena.arena_for(self);
-        if !arena.as_ptr().is_null() {
-            self.path.write_filename_to(arena, &mut s);
+        if arena.as_ptr().is_null() {
+            return String::new();
         }
-        s
-    }
-
-    pub(crate) fn write_file_name_from_arena(&self, arena: ArenaPtr, out: &mut String) {
-        self.path.write_filename_to(arena, out);
+        self.path.filename_str(arena).to_owned()
     }
 
     pub fn relative_path(&self, arena: impl FFFStringStorage) -> String {
-        let mut s = String::with_capacity(64);
+        let mut s = String::new();
         let arena = arena.arena_for(self);
         if !arena.as_ptr().is_null() {
             self.path.write_to_string(arena, &mut s);
@@ -691,8 +684,7 @@ impl FileItem {
     #[cfg(not(target_os = "windows"))]
     pub fn invalidate_mmap(&mut self, budget: &ContentCacheBudget) {
         if self.content.clear() {
-            budget.cached_count.fetch_sub(1, Ordering::Relaxed);
-            budget.cached_bytes.fetch_sub(self.size, Ordering::Relaxed);
+            budget.release(self.size);
         }
     }
 
@@ -753,24 +745,15 @@ impl FileItem {
             return None;
         }
 
-        // Check cache budget before creating a new persistent cache entry.
-        let count = budget.cached_count.load(Ordering::Relaxed);
-        let bytes = budget.cached_bytes.load(Ordering::Relaxed);
-        let max_files = budget.max_files;
-        let max_bytes = budget.max_bytes;
-        if count >= max_files || bytes + self.size > max_bytes {
+        if !budget.reserve(self.size) {
             return None;
         }
 
-        let path = self.absolute_path(arena, base_path);
-        let file = std::fs::File::open(&path).ok()?;
-        // SAFETY: the mmap is backed by the kernel page cache and reflects
-        // file updates; the only risk is SIGBUS on a concurrent truncate,
-        // which the watcher mitigates by invalidating on modification.
-        let mmap = unsafe { memmap2::Mmap::map(&file) }.ok()?;
-        if self.content.install(mmap) {
-            budget.cached_count.fetch_add(1, Ordering::Relaxed);
-            budget.cached_bytes.fetch_add(self.size, Ordering::Relaxed);
+        // The watcher invalidates changed mappings. A concurrent truncate can still cause SIGBUS.
+        let mapped = std::fs::File::open(self.absolute_path(arena, base_path))
+            .and_then(|file| unsafe { memmap2::Mmap::map(&file) });
+        if !mapped.is_ok_and(|map| map.len() as u64 == self.size && self.content.install(map)) {
+            budget.release(self.size);
         }
         self.content.get()
     }
@@ -1252,6 +1235,41 @@ impl ContentCacheBudget {
         self.cached_count.store(0, Ordering::Relaxed);
         self.cached_bytes.store(0, Ordering::Relaxed);
     }
+
+    #[cfg(not(target_os = "windows"))]
+    #[allow(deprecated, reason = "Atomic::try_update requires Rust 1.95")]
+    fn reserve(&self, size: u64) -> bool {
+        let Some(limit) = self.max_bytes.checked_sub(size) else {
+            return false;
+        };
+        if self.cached_bytes.load(Ordering::Relaxed) > limit {
+            return false;
+        }
+        let count = self
+            .cached_count
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n < self.max_files).then(|| n + 1)
+            });
+        if count.is_err() {
+            return false;
+        }
+        let bytes = self
+            .cached_bytes
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n <= limit).then(|| n + size)
+            });
+        if bytes.is_err() {
+            self.cached_count.fetch_sub(1, Ordering::Relaxed);
+            return false;
+        }
+        true
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn release(&self, size: u64) {
+        self.cached_bytes.fetch_sub(size, Ordering::Relaxed);
+        self.cached_count.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl Default for ContentCacheBudget {
@@ -1346,6 +1364,83 @@ mod content_cache_budget_tests {
             assert_eq!(budget.cached_count.load(Ordering::Relaxed), 0);
             assert_eq!(budget.cached_bytes.load(Ordering::Relaxed), 0);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parallel_cache_fills_respect_file_and_byte_limits() {
+        let root = tempfile::tempdir().unwrap();
+        let size = MMAP_THRESHOLD;
+        let names: Vec<_> = (0..16).map(|i| format!("{i}.txt")).collect();
+        let mut files = vec![FileItem::new_raw(0, size, 0, None, false); names.len()];
+        let (store, paths) =
+            crate::simd_path::build_chunked_path_store_from_strings(&names, &files);
+        for ((file, path), name) in files.iter_mut().zip(paths).zip(names) {
+            file.set_path(path);
+            std::fs::File::create(root.path().join(name))
+                .unwrap()
+                .set_len(size)
+                .unwrap();
+        }
+
+        for budget in [
+            ContentCacheBudget::with_max_files(2),
+            ContentCacheBudget::from_overrides(0, 2 * size, 0).unwrap(),
+        ] {
+            let barrier = std::sync::Barrier::new(files.len());
+            std::thread::scope(|scope| {
+                for file in &files {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        file.get_cached_content(store.as_arena_ptr(), root.path(), &budget);
+                    });
+                }
+            });
+            assert_eq!(budget.cached_count.load(Ordering::Relaxed), 2);
+            assert_eq!(budget.cached_bytes.load(Ordering::Relaxed), 2 * size);
+            for file in &mut files {
+                file.invalidate_mmap(&budget);
+            }
+            assert_eq!(budget.cached_count.load(Ordering::Relaxed), 0);
+            assert_eq!(budget.cached_bytes.load(Ordering::Relaxed), 0);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_or_stale_mapping_releases_capacity() {
+        let root = tempfile::tempdir().unwrap();
+        let budget = ContentCacheBudget::with_max_files(1);
+        let size = MMAP_THRESHOLD;
+        let mut file = FileItem::new_raw(0, size, 0, None, false);
+        let (store, paths) = crate::simd_path::build_chunked_path_store_from_strings(
+            &["file.txt".into()],
+            std::slice::from_ref(&file),
+        );
+        file.set_path(paths.into_iter().next().unwrap());
+        let arena = store.as_arena_ptr();
+        assert!(
+            file.get_cached_content(arena, root.path(), &budget)
+                .is_none()
+        );
+        let on_disk = std::fs::File::create(root.path().join("file.txt")).unwrap();
+        on_disk.set_len(size + 1).unwrap();
+        assert!(
+            file.get_cached_content(arena, root.path(), &budget)
+                .is_none()
+        );
+        assert_eq!(budget.cached_count.load(Ordering::Relaxed), 0);
+        assert_eq!(budget.cached_bytes.load(Ordering::Relaxed), 0);
+        file.update_metadata(&budget, None, Some(size + 1));
+        assert!(
+            file.get_cached_content(arena, root.path(), &budget)
+                .is_some()
+        );
+        assert_eq!(budget.cached_count.load(Ordering::Relaxed), 1);
+        assert_eq!(budget.cached_bytes.load(Ordering::Relaxed), size + 1);
+        file.update_metadata(&budget, None, Some(size));
+        assert_eq!(budget.cached_count.load(Ordering::Relaxed), 0);
+        assert_eq!(budget.cached_bytes.load(Ordering::Relaxed), 0);
     }
 
     #[cfg(unix)]

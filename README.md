@@ -957,17 +957,24 @@ try {
 }
 ```
 
-Only map an intact snapshot saved by this build on the same platform. FFF checks the
-archive structure but trusts the path records. Corrupt records can crash the process.
+Only map trusted, intact FFF snapshots from the same platform. Mapping checks the
+archive structure but trusts V5 path records. Corrupt records can crash the process.
+Rust callers can use `LayerSnapshot::load` to validate the paths and load them into memory.
 The mapped finder uses the saved file list without walking or watching the directory.
 Grep reads current file contents under the supplied root. To add a mapped overlay to
 a running Node or Bun finder, use `finder.mapLayer(indexPath)`. The C equivalents
 are `fff_open_mapped_index` and `fff_layer_map`. Rust callers can pass
 `LayerSnapshot::map` to `import_base` or `import_layer`.
 
-The chunked paths and their index table are file-backed. Each finder owns its mutable
-file and directory metadata. Publish changes with `saveLayer`,
-`save_index`, or atomic rename. Writing to or truncating a mapped file can crash the process.
+New snapshots (V5) share directory chunks and store filenames contiguously. Mapping
+keeps this path data file-backed. FFF also reads V4 snapshots, converting their paths
+in memory. Save them again to use V5 mapping. Older builds cannot read V5.
+
+Snapshot mapping works independently of the grep content cache. On Unix, live searches
+can cache eligible files on demand up to the file and byte limits. Eager warming is disabled.
+
+Each finder owns its mutable file and directory metadata. Publish changes with
+`saveLayer`, `save_index`, or atomic rename. Writing to or truncating a mapped file can crash the process.
 An open finder keeps its original snapshot after replacement. Mapped indices require a
 little-endian host.
 
@@ -1099,7 +1106,7 @@ FFF also keeps a content index, around 360 bytes per indexed file, so roughly 36
 
 ### What this means in practice
 
-If you are building an agent, an IDE extension, a pre-commit check, or any long-running tool that searches the same repository many times, calling FFF as a library is dramatically cheaper than shelling out to ripgrep. The tradeoff is real memory: FFF keeps the index in RAM and warms the content cache. On a 14k-file repo that costs about 26 MB resident. On a 500k-file repo like Chromium, expect a few hundred MB. In exchange, every single search is enriched with git status, frecency ranking, file metadata, timestamps of last access and edit and so on.
+If you are building an agent, an IDE extension, a pre-commit check, or any long-running tool that searches the same repository many times, calling FFF as a library is dramatically cheaper than shelling out to ripgrep. FFF keeps the live index in RAM and caches eligible file contents on demand. On a 14k-file repo that costs about 26 MB resident. On a 500k-file repo like Chromium, expect a few hundred MB. In exchange, every single search is enriched with git status, frecency ranking, file metadata, timestamps of last access and edit and so on.
 
 If you are running one grep from a terminal, `rg` is still the right tool. If you run dozens of them inside the same process, FFF will pay for itself starting from the second call. If you work on AI agent fff will finish preparation work before your AI will have a chance to call it.
 
