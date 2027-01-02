@@ -38,6 +38,7 @@ import type {
   WatchEventKind,
 } from "./fff-api";
 import { createGrepCursor, definitionModeToInt, err } from "./fff-api";
+import { createLibraryPathResolver, shouldUseEmbeddedLibrary } from "./library-path";
 
 /**
  * Read a native pointer field exactly.
@@ -407,6 +408,21 @@ type FFFLibrary = ReturnType<typeof dlopen<typeof ffiDefinition>>;
 let lib: FFFLibrary | null = null;
 let mappedLib: ReturnType<typeof dlopen<typeof mappedDefinition>> | null = null;
 
+// Resolve once so both FFI tables dlopen the same native library.
+const libraryPath = createLibraryPathResolver(() => {
+  const isEmbedded = shouldUseEmbeddedLibrary(
+    embeddedLibPath,
+    process.platform,
+    process.env.FFF_C_LIB,
+  );
+  const binaryPath = isEmbedded ? embeddedLibPath : (findBinary() ?? embeddedLibPath);
+  if (!binaryPath) {
+    throw new Error(libNotFoundMessage());
+  }
+
+  return binaryPath;
+});
+
 /**
  * Load the native library
  */
@@ -416,16 +432,6 @@ function loadLibrary(): FFFLibrary {
 
 function mappedLibrary() {
   return (mappedLib ??= dlopen(libraryPath(), mappedDefinition));
-}
-
-function libraryPath(): string {
-  const isEmbedded = embeddedLibPath?.includes("$bunfs") ?? false;
-  const binaryPath = isEmbedded ? embeddedLibPath : (findBinary() ?? embeddedLibPath);
-  if (!binaryPath) {
-    throw new Error(libNotFoundMessage());
-  }
-
-  return binaryPath;
 }
 
 function libNotFoundMessage(): string {

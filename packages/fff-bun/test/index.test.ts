@@ -5,7 +5,13 @@ import os from "node:os";
 import path from "node:path";
 import { findBinary } from "../src/download";
 import { FileFinder } from "../src/index";
-import { getLibExtension, getLibFilename, getTriple } from "../src/platform";
+import { createLibraryPathResolver, shouldUseEmbeddedLibrary } from "../src/library-path";
+import {
+  getLibExtension,
+  getLibFilename,
+  getNpmPackageName,
+  getTriple,
+} from "../src/platform";
 
 // Cross-platform path normalization helpers
 const normalizePath = (path: string | null | undefined): string | null => {
@@ -16,11 +22,48 @@ const normalizePath = (path: string | null | undefined): string | null => {
 
 const testDir = process.cwd();
 
+function withProcessPlatform<T>(platform: string, arch: string, fn: () => T): T {
+  const platformDescriptor = Object.getOwnPropertyDescriptor(process, "platform");
+  const archDescriptor = Object.getOwnPropertyDescriptor(process, "arch");
+
+  Object.defineProperty(process, "platform", { value: platform, configurable: true });
+  Object.defineProperty(process, "arch", { value: arch, configurable: true });
+
+  try {
+    return fn();
+  } finally {
+    if (platformDescriptor) {
+      Object.defineProperty(process, "platform", platformDescriptor);
+    }
+    if (archDescriptor) {
+      Object.defineProperty(process, "arch", archDescriptor);
+    }
+  }
+}
+
 describe("Platform Detection", () => {
   test("getTriple returns valid triple", () => {
     const triple = getTriple();
     expect(triple).toMatch(
-      /^(x86_64|aarch64|arm)-(apple-darwin|unknown-linux-(gnu|musl)|pc-windows-msvc)$/,
+      /^(x86_64|aarch64|arm)-(apple-darwin|unknown-linux-(gnu|musl)|pc-windows-msvc|unknown-freebsd)$/,
+    );
+  });
+
+  test("getTriple supports FreeBSD", () => {
+    expect(withProcessPlatform("freebsd", "x64", () => getTriple())).toBe(
+      "x86_64-unknown-freebsd",
+    );
+    expect(withProcessPlatform("freebsd", "arm64", () => getTriple())).toBe(
+      "aarch64-unknown-freebsd",
+    );
+  });
+
+  test("getNpmPackageName maps FreeBSD architectures to platform packages", () => {
+    expect(withProcessPlatform("freebsd", "x64", () => getNpmPackageName())).toBe(
+      "@ff-labs/fff-bin-freebsd-x64",
+    );
+    expect(withProcessPlatform("freebsd", "arm64", () => getNpmPackageName())).toBe(
+      "@ff-labs/fff-bin-freebsd-arm64",
     );
   });
 
@@ -46,6 +89,52 @@ describe("Platform Detection", () => {
     } else {
       expect(filename).toBe(`libfff_c.${ext}`);
     }
+  });
+});
+
+describe("Embedded Library Selection", () => {
+  const embeddedPath = "/$bunfs/root/libfff_c.so";
+  const customPath = "/usr/local/lib/libfff_c.so";
+
+  test("FreeBSD compiled binaries prefer FFF_C_LIB over the embedded library", () => {
+    expect(shouldUseEmbeddedLibrary(embeddedPath, "freebsd", customPath)).toBe(false);
+  });
+
+  test("FreeBSD compiled binaries use the embedded library without FFF_C_LIB", () => {
+    expect(shouldUseEmbeddedLibrary(embeddedPath, "freebsd", undefined)).toBe(true);
+    expect(shouldUseEmbeddedLibrary(embeddedPath, "freebsd", "")).toBe(true);
+  });
+
+  test("other platforms keep embedded library precedence over FFF_C_LIB", () => {
+    for (const platform of ["darwin", "linux", "win32"]) {
+      expect(shouldUseEmbeddedLibrary(embeddedPath, platform, customPath)).toBe(true);
+    }
+  });
+
+  test("non-embedded paths never select the embedded library", () => {
+    expect(shouldUseEmbeddedLibrary(null, "freebsd", undefined)).toBe(false);
+    expect(
+      shouldUseEmbeddedLibrary("/project/node_modules/libfff_c.so", "freebsd", undefined),
+    ).toBe(false);
+    expect(
+      shouldUseEmbeddedLibrary(
+        "/project/node_modules/libfff_c.so",
+        "freebsd",
+        customPath,
+      ),
+    ).toBe(false);
+  });
+
+  test("library path is resolved once and reused for both loaders", () => {
+    let calls = 0;
+    const resolveLibraryPath = createLibraryPathResolver(() => {
+      calls += 1;
+      return `/lib/${calls}/libfff_c.so`;
+    });
+
+    expect(resolveLibraryPath()).toBe("/lib/1/libfff_c.so");
+    expect(resolveLibraryPath()).toBe("/lib/1/libfff_c.so");
+    expect(calls).toBe(1);
   });
 });
 
