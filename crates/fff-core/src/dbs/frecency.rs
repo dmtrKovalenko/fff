@@ -225,13 +225,12 @@ impl FrecencyTracker {
     }
 
     fn path_to_hash_bytes(path: &Path) -> Result<[u8; 32]> {
-        // On Windows, resolve to the canonical form (short-name/case/symlink)
-        // so the same file always hashes to one key regardless of how the
-        // caller spelled it. Falls back to the raw path when the file no
-        // longer exists (e.g. watcher delete events), so the op is never
-        // dropped. No-op on other platforms.
+        // Keep the canonical parent spelling after a rename or delete.
         #[cfg(windows)]
-        let canonical: Option<std::path::PathBuf> = crate::path_utils::canonicalize(path).ok();
+        let canonical = crate::path_utils::canonicalize(path).ok().or_else(|| {
+            let parent = crate::path_utils::canonicalize(path.parent()?).ok()?;
+            Some(parent.join(path.file_name()?))
+        });
         #[cfg(windows)]
         let path: &Path = canonical.as_deref().unwrap_or(path);
 
@@ -534,9 +533,21 @@ mod tests {
     use super::*;
     use crate::file_picker::FFFMode;
 
-    // A path that doesn't exist on disk must still hash (canonicalize fails on
-    // Windows → falls back to the raw string), so watcher delete events and
-    // raced files never drop their frecency op.
+    #[cfg(windows)]
+    #[test]
+    fn missing_file_keeps_hash_after_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("old.rs");
+        std::fs::write(&old, "").unwrap();
+        let key = FrecencyTracker::path_to_hash_bytes(&old).unwrap();
+        std::fs::rename(&old, dir.path().join("new.rs")).unwrap();
+        let alternate = old.to_str().unwrap().replace('\\', "/");
+        assert_eq!(
+            FrecencyTracker::path_to_hash_bytes(Path::new(&alternate)).unwrap(),
+            key
+        );
+    }
+
     #[test]
     fn hashes_nonexistent_path_without_error() {
         let missing = Path::new("/this/path/definitely/does/not/exist/frecency_test_xyz");

@@ -64,7 +64,7 @@ jobs:
         env:
           RUSTC_WRAPPER: sccache
         # fff-python requires full python o3 machinery which is very slow
-        run: cargo test --locked --no-default-features --features zlob --workspace --exclude fff-nvim --exclude fff-python
+        run: cargo test --locked --no-default-features --features zlob,rescan-stats --workspace --exclude fff-nvim --exclude fff-python
 
       - name: Check Neovim's gitoxide-only build
         if: matrix.os == 'ubuntu-latest'
@@ -219,7 +219,7 @@ jobs:
       - name: Run clippy
         env:
           RUSTC_WRAPPER: sccache
-        run: cargo clippy --workspace --all-targets --locked --no-default-features --features ${{ matrix.backend }},libgit2,gitoxide -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked --no-default-features --features ${{ matrix.backend }},libgit2,gitoxide,rescan-stats -- -D warnings
 
       - name: Lint stress tests
         if: matrix.backend == 'zlob'

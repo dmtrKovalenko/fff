@@ -1,8 +1,11 @@
-#[cfg(rescan_stats)]
+#[cfg(feature = "rescan-stats")]
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Whether rescan accounting is compiled in.
-pub const RESCAN_STATS_ENABLED: bool = cfg!(rescan_stats);
+///
+/// This follows the `rescan-stats` feature only. A debug build does not
+/// record rescans unless that feature is enabled.
+pub const RESCAN_STATS_ENABLED: bool = cfg!(feature = "rescan-stats");
 
 /// Cause recorded for a filesystem rescan request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -126,14 +129,14 @@ impl std::fmt::Display for RescanStats {
     }
 }
 
-#[cfg(rescan_stats)]
+#[cfg(feature = "rescan-stats")]
 #[derive(Default)]
 pub(crate) struct RescanCounters {
     counters: [AtomicUsize; RescanReason::ALL.len()],
     throttled: [AtomicUsize; RescanReason::ALL.len()],
 }
 
-#[cfg(rescan_stats)]
+#[cfg(feature = "rescan-stats")]
 impl RescanCounters {
     pub(crate) fn record(&self, reason: RescanReason) {
         self.counters[reason.slot()].fetch_add(1, Ordering::Relaxed);
@@ -164,12 +167,15 @@ impl RescanCounters {
     }
 }
 
-// Release builds retain the API without counter storage.
-#[cfg(not(rescan_stats))]
+// Builds without `rescan-stats` keep the API and store nothing.
+// A private field avoids a unit struct so `Default` stays clippy-clean.
+#[cfg(not(feature = "rescan-stats"))]
 #[derive(Default)]
-pub(crate) struct RescanCounters;
+pub(crate) struct RescanCounters {
+    _disabled: (),
+}
 
-#[cfg(not(rescan_stats))]
+#[cfg(not(feature = "rescan-stats"))]
 impl RescanCounters {
     pub(crate) fn record(&self, _reason: RescanReason) {}
 
@@ -182,7 +188,26 @@ impl RescanCounters {
     pub(crate) fn reset(&self) {}
 }
 
-#[cfg(all(test, rescan_stats))]
+#[cfg(test)]
+mod gate {
+    use super::*;
+
+    #[test]
+    fn rescan_accounting_follows_only_the_feature_flag() {
+        assert_eq!(RESCAN_STATS_ENABLED, cfg!(feature = "rescan-stats"));
+    }
+
+    #[cfg(not(feature = "rescan-stats"))]
+    #[test]
+    fn debug_builds_do_not_record_rescans_without_the_feature() {
+        let counters = RescanCounters::default();
+        counters.record(RescanReason::Explicit);
+        counters.record_throttled(RescanReason::KernelEventLoss);
+        assert_eq!(counters.snapshot(), RescanStats::default());
+    }
+}
+
+#[cfg(all(test, feature = "rescan-stats"))]
 mod tests {
     use super::*;
 
