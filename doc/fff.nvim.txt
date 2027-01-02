@@ -1,5 +1,5 @@
 *fff.nvim.txt*
-                         For Neovim >= 0.10.0    Last change: 2026 December 15
+                          For Neovim >= 0.10.0    Last change: 2027 January 02
 
 ==============================================================================
 Table of Contents                                 *fff.nvim-table-of-contents*
@@ -100,24 +100,23 @@ PUBLIC API ~
 <
 
 
-GO_TO_DEFINITION(OPTS)                              *fff.go_to_definition()*
+GO_TO_DEFINITION(OPTS)
 
 Searches saved files in the active FFF index for declarations that match the
-word under the cursor. Pass `cwd` to search another directory.
-If the search completes with exactly one match that declares the query as a
-whole name, it jumps there. Otherwise, it opens the definition-only picker
-with the query filled in. An incomplete index or search opens the picker too.
+word under the cursor. Pass `cwd` to search another directory. If the search
+completes with exactly one match that declares the query as a whole name, it
+jumps there. Otherwise, it opens the definition-only picker with the query
+filled in. An incomplete index or search opens the picker too.
 
-Uses FFF's declaration matcher without an LSP server. Picker matches can
+Uses FFF’s declaration matcher without an LSP server. Picker matches can
 include part of a name, so `user_file` can find `fn test_user_file`; a direct
 jump never targets a longer name such as `fn length()` for `len`. Returns
 `true` for a direct jump and `false` otherwise.
 
 >lua
-    vim.keymap.set('n', '<D-g>', function()
-      require('fff').go_to_definition()
-    end, { desc = 'FFF go to definition' })
+    vim.keymap.set('n', '<D-g>', function() require('fff').go_to_definition() end, { desc = 'FFF go to definition' })
 
+    -- Optional query, directory, and picker overrides:
     require('fff').go_to_definition({ query = 'UserFile', cwd = '/path/to/project' })
 <
 
